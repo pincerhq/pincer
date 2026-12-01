@@ -34,6 +34,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from pincer.tools.approval import asks_for_consent
 from pincer.utils.csv_list import split_csv
 
 if TYPE_CHECKING:
@@ -142,6 +143,11 @@ REASON_TOOL_TIMEOUT = "tool_timeout"
 REASON_TOOL_ERROR = "tool_error"
 # The model asked for a call it already made this turn (same tool, same args).
 REASON_REPEATED_CALL = "repeated_call"
+# A calendar write refused because the time overlaps busy events (nothing was written).
+REASON_CALENDAR_OVERLAP = "calendar_overlap"
+# A write that waives a safety check (allow_overlap) asked for by someone other than the owner:
+# only the owner may accept a double-booking of their own calendar.
+REASON_CONSENT_NOT_OWNER = "consent_needs_owner"
 DENY_REASONS: tuple[str, ...] = (
     REASON_TIER_X,
     REASON_NOT_IN_SCOPE,
@@ -151,6 +157,8 @@ DENY_REASONS: tuple[str, ...] = (
     REASON_TOOL_TIMEOUT,
     REASON_TOOL_ERROR,
     REASON_REPEATED_CALL,
+    REASON_CALENDAR_OVERLAP,
+    REASON_CONSENT_NOT_OWNER,
 )
 
 # Per-purpose narrowing (§5.3). The appointment set is fixed. On a generic
@@ -518,6 +526,9 @@ def decide(
     # Step 3 — Tier R executes always
     if tier == TIER_R:
         return ToolDecision("execute", "tier_r", tier, "")
+    # Step 3b — a consent flag (allow_overlap) waives a check made for the owner: only the owner may set it
+    if arguments is not None and asks_for_consent(arguments) and principal_of(state) != PRINCIPAL_OWNER:
+        return ToolDecision("deny", REASON_CONSENT_NOT_OWNER, tier, "")
     # Step 4 — Tier W: write budget first
     if int(state.metadata.get(META_WRITES_USED, 0) or 0) >= max_writes_per_call(settings):
         return ToolDecision("deny", REASON_WRITE_BUDGET, tier, "")

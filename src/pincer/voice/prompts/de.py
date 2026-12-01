@@ -395,6 +395,10 @@ TOOL_SPEECH = {
     "google__list_events.some": "Es stehen {count} Termin(e) an: {events}.",
     "google__create_event.ok": "Der Termin ist eingetragen.",
     "google__create_event.exists": "Der Termin stand bereits im Kalender.",
+    "calendar.overlap": "Die Zeit überschneidet sich mit einem anderen Termin, daher wurde nichts eingetragen.",
+    "calendar.overlap_at": (
+        "Die Zeit überschneidet sich mit einem anderen Termin um {times}, daher wurde nichts eingetragen."
+    ),
     "google__update_event.ok": "Der Termin ist aktualisiert.",
     "send_owner_message.ok": "Die Nachricht ist weitergegeben.",
     "memory_note.ok": "Notiert.",

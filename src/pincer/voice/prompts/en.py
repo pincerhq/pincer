@@ -365,6 +365,8 @@ TOOL_SPEECH = {
     "google__list_events.some": "There are {count} appointment(s): {events}.",
     "google__create_event.ok": "The appointment is in the calendar.",
     "google__create_event.exists": "That appointment was already in the calendar.",
+    "calendar.overlap": "That time overlaps another appointment, so nothing was booked.",
+    "calendar.overlap_at": "That time overlaps another appointment at {times}, so nothing was booked.",
     "google__update_event.ok": "The appointment has been updated.",
     "send_owner_message.ok": "The message has been passed on.",
     "memory_note.ok": "Noted.",

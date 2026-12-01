@@ -384,6 +384,8 @@ TOOL_SPEECH = {
     "google__list_events.some": "Заплановано {count} зустріч(ей): {events}.",
     "google__create_event.ok": "Зустріч внесено до календаря.",
     "google__create_event.exists": "Ця зустріч уже була в календарі.",
+    "calendar.overlap": "Цей час перетинається з іншою зустріччю, тож нічого не записано.",
+    "calendar.overlap_at": "Цей час перетинається з іншою зустріччю о {times}, тож нічого не записано.",
     "google__update_event.ok": "Зустріч оновлено.",
     "send_owner_message.ok": "Повідомлення передано.",
     "memory_note.ok": "Занотовано.",

@@ -1647,3 +1647,46 @@ async def test_owner_write_budget_still_applies():
     assert len(agent.executed) == 1
     assert agent.gate_results[1].deny_reason == "write_budget_exhausted"
     await channel.stop()
+
+
+# ── #307: calendar overlap refusals ──────────────────────────────────
+
+
+OVERLAP_REFUSAL = (
+    "NOT SAVED — the requested time overlaps 1 existing event(s), times in Europe/Berlin:\n"
+    "  2026-08-18T14:00:00+02:00 → 2026-08-18T15:00:00+02:00 — Zahnarzt Krause\n"
+    "  ID: ev9\nTell the user about the overlap and ask ..."
+)
+
+
+async def test_an_overlap_refusal_is_not_a_write():
+    """The tool wrote nothing: no write budget used, the confirmation does not carry over,
+    and the caller hears when — never what — the colliding appointment is."""
+    agent = ToolAgent([[Tool("google__create_event", CREATE_ARGS, result=OVERLAP_REFUSAL)]])
+    settings = _settings(voice_guests_tools_allowed="google__*")
+    channel, engine, state = await _start(agent, settings=settings, tools=_Registry(), owner=False)
+    await engine.on_speech_input(CALL, "Trag Dienstag 14 Uhr ein.")
+    await engine.on_speech_input(CALL, "Ja.")
+
+    result = agent.gate_results[-1]
+    assert result.deny_reason == tp.REASON_CALENDAR_OVERLAP
+    assert result.executed is False
+    assert "Die Zeit überschneidet sich mit einem anderen Termin um" in result.content
+    assert "Zahnarzt" not in result.content
+    assert int(state.metadata.get(tp.META_WRITES_USED, 0) or 0) == 0
+    assert state.metadata.get(tp.META_VERBAL_CONFIRMED) is None
+    assert not [a for a in channel.get_transcript(CALL).actions if a.action_type == "tool_execute"]
+    await channel.stop()
+
+
+async def test_a_caller_who_is_not_the_owner_cannot_accept_an_overlap():
+    """allow_overlap double-books the owner's calendar: only the owner may set it."""
+    args = {**CREATE_ARGS, "allow_overlap": True}
+    agent = ToolAgent([[Tool("google__create_event", args, result=CREATE_RESULT)]])
+    settings = _settings(voice_guests_tools_allowed="google__*")
+    channel, engine, state = await _start(agent, settings=settings, tools=_Registry(), owner=False)
+    await engine.on_speech_input(CALL, "Trag es trotzdem ein.")
+
+    assert agent.executed == []
+    assert agent.gate_results[0].deny_reason == tp.REASON_CONSENT_NOT_OWNER
+    await channel.stop()

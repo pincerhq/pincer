@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from pincer.core.clock import load_zone
+from pincer.integrations.google.calendar_conflicts import CONFLICT_MARKER, listed_conflicts
 from pincer.integrations.google.calendar_tz import is_date_only, localize_bound
 from pincer.voice.prompts import get_prompt
 
@@ -300,6 +301,28 @@ def _render_list_events(result: str, language: str) -> str:
     return _tpl("google__list_events.some", language).format(count=len(events), events=shown)
 
 
+#: Calendar writes that refuse an overlapping time (calendar_conflicts.CONFLICT_MARKER).
+OVERLAP_GUARDED_TOOLS = frozenset({"google__create_event", "google__update_event", "google__move_event"})
+
+
+def is_overlap_refusal(tool_name: str, result: str) -> bool:
+    """A calendar write that wrote nothing because the time overlaps busy events."""
+    return tool_name in OVERLAP_GUARDED_TOOLS and result.startswith(CONFLICT_MARKER)
+
+
+def _render_overlap(result: str, language: str) -> str:
+    """The refusal out loud: when the colliding events start — never their titles (the caller
+    on the phone may be a third party; free/busy reveals as much)."""
+    starts = []
+    for shown, _title in listed_conflicts(result):
+        start = parse_iso(shown)
+        if start is not None:
+            starts.append(spoken_datetime(start, language))
+    if not starts:
+        return _tpl("calendar.overlap", language)
+    return _tpl("calendar.overlap_at", language).format(times=_join(starts[:MAX_LIST_ITEMS], language))
+
+
 def _render_create_event(result: str, language: str) -> str:
     if "already exists" in result.lower():
         return _tpl("google__create_event.exists", language)
@@ -436,6 +459,8 @@ def render(
             text = _render_websearch(result, language)
         elif _is_error(result):
             text = str(get_prompt("TOOL_ERROR", language) or "")
+        elif is_overlap_refusal(tool_name, result):
+            text = _render_overlap(result, language)
         elif tool_name == "google__check_freebusy":
             text = _render_freebusy(result, args, language, zone)
         elif tool_name == "google__list_events":

@@ -27,13 +27,37 @@ deliberately classifies it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pincer.utils.csv_list import split_csv
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 ApprovalMode = Literal["all", "critical", "none"]
 
 APPROVAL_MODES: frozenset[str] = frozenset({"all", "critical", "none"})
+
+# Tool arguments that waive a write's own safety check (``allow_overlap``: book over
+# busy calendar time). The model may set one only after asking the user, so a call
+# setting one is gated even when the tool itself is non-critical, and a run with no
+# user to ask (headless/scheduled) may not set one at all.
+CONSENT_FLAGS: frozenset[str] = frozenset({"allow_overlap"})
+
+
+def asks_for_consent(arguments: Mapping[str, Any] | None) -> bool:
+    """Whether a tool call sets one of :data:`CONSENT_FLAGS`.
+
+    Args:
+        arguments: The tool call's arguments.
+
+    Returns:
+        True when any consent flag is set to a true value.
+    """
+    if not arguments:
+        return False
+    return any(arguments.get(flag) is True for flag in CONSENT_FLAGS)
+
 
 # Tools that declare require_approval=True but whose effects are reversible and
 # confined to the user's own workspace: creating and editing documents, filing
@@ -174,12 +198,14 @@ class ApprovalPolicy:
     always: frozenset[str] = field(default_factory=frozenset)
     never: frozenset[str] = field(default_factory=frozenset)
 
-    def requires_approval(self, name: str, *, declared: bool) -> bool:
+    def requires_approval(self, name: str, *, declared: bool, arguments: Mapping[str, Any] | None = None) -> bool:
         """Effective approval decision for ``name``.
 
         ``declared`` is the tool's registration-time flag.  A tool that never
         declared approval is never escalated here — a deployment that wants to
-        gate one anyway lists it in ``always``.
+        gate one anyway lists it in ``always``.  A declared tool called with a
+        consent flag set (``arguments``, see :data:`CONSENT_FLAGS`) is gated in
+        modes ``all`` and ``critical`` even when it is non-critical.
         """
         if name in self.never:
             return False
@@ -189,7 +215,7 @@ class ApprovalPolicy:
             return False
         if not declared:
             return False
-        if self.mode == "all":
+        if self.mode == "all" or asks_for_consent(arguments):
             return True
         return is_critical(name)
 

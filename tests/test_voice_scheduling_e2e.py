@@ -356,6 +356,34 @@ class TestFinalizeAppointment:
         assert args["start"] == CANDIDATES[0]
         assert args["end"] == "2026-08-25T14:30:00+02:00"
         assert args["timezone"] == "Europe/Berlin"
+        assert "allow_overlap" not in args  # first through the tool's overlap check
+
+    @pytest.mark.parametrize(
+        ("lang", "warning"),
+        [
+            ("en", "⚠️ It overlaps: Steuerberater (Tuesday, August 25, 2026 at 14:15). Booked as agreed on the call"),
+            ("de", "⚠️ Überschneidet sich mit: Steuerberater (Dienstag, 25.08.2026 um 14:15 Uhr)."),
+        ],
+    )
+    async def test_an_agreed_slot_that_now_overlaps_is_booked_and_reported(self, lang, warning):
+        """The slot was free when offered; by the time it was agreed something else landed there.
+        The other party agreed, so it is booked — and the owner is told what it collides with."""
+        refusal = (
+            "NOT SAVED — the requested time overlaps 1 existing event(s), times in Europe/Berlin:\n"
+            "  2026-08-25T14:15:00+02:00 → 2026-08-25T15:00:00+02:00 — Steuerberater\n"
+            "  ID: evX\nTell the user about the overlap ..."
+        )
+        registry, calls = _google_registry(
+            create_results=[refusal, "Event created: 'x'\nID: ev1\nLink: https://cal.example/ev1"]
+        )
+        task = _task(status="confirmed", agreed_start=CANDIDATES[0])
+
+        note = await scheduling.finalize_appointment(registry, _settings(), task, "CA1", lang)
+
+        assert [c.get("allow_overlap") for c in calls["create"]] == [None, True]
+        assert note.startswith("📅")
+        assert "https://cal.example/ev1" in note
+        assert warning in note
 
     async def test_meet_keyword_requests_meet_link(self):
         registry, calls = _google_registry()
@@ -473,7 +501,8 @@ class TestCreateEventIdempotency:
 
     async def test_existing_key_returns_the_existing_event_without_a_duplicate(self):
         """Same key + same details = same client-supplied event ID: Google answers the
-        insert with 409 and the existing event is returned (no list lookup any more)."""
+        insert with 409 and the existing event is returned (no list lookup any more). Booked
+        as the voice path books it — allow_overlap, so the overlap guard lists nothing either."""
         import httplib2
         from googleapiclient.errors import HttpError
 
@@ -497,6 +526,7 @@ class TestCreateEventIdempotency:
             end="2026-08-25T14:30:00+02:00",
             timezone="Europe/Berlin",
             idempotency_key="pincer-appointment-task-1",
+            allow_overlap=True,
         )
         assert "already exists" in result
         assert "old-ev" in result

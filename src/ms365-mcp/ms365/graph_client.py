@@ -180,10 +180,14 @@ class GraphClient:
         path: str,
         params: dict[str, Any] | None = None,
         max_items: int = 100,
+        headers: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Follow @odata.nextLink until all results are fetched or max_items reached."""
+        """Follow @odata.nextLink until all results are fetched or max_items reached.
+
+        ``headers`` (e.g. ``Prefer: outlook.timezone``) go with every page, the first and the next ones.
+        """
         all_items: list[dict[str, Any]] = []
-        result = await self.get(path, params=params)
+        result = await self.get(path, params=params, headers=headers)
         all_items.extend(result.get("value", []))
 
         while len(all_items) < max_items:
@@ -192,8 +196,8 @@ class GraphClient:
                 break
             # nextLink is a full URL — use it directly
             client = await self._ensure_client()
-            headers = await self._get_headers()
-            resp = await client.get(next_link, headers=headers)
+            page_headers = {**(await self._get_headers()), **(headers or {})}
+            resp = await client.get(next_link, headers=page_headers)
             if resp.status_code >= 400:
                 break
             result = resp.json()

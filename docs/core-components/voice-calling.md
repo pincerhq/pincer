@@ -490,6 +490,25 @@ tools. The allowlist is a tier table in `src/pincer/voice/tool_policy.py`
 | **W** reversible writes | `google__create_event`, `google__update_event`, `send_owner_message`, `memory_note` | Approved per caller (below); counted against `PINCER_VOICE_MAX_WRITES_PER_CALL` |
 | **X** never on a call | `email_send`, `google__delete_event`, `make_phone_call`, `schedule_appointment_call`, `file_*`, `config_*`, `memory_dump`, `do_not_call_*`, **and every unlisted tool** | Not callable — its schema is never passed to the model. No setting can change this. |
 
+#### Calendar overlaps on a call
+
+`google__create_event` and `google__update_event` refuse a time that overlaps
+busy events on the owner's calendars (`NOT SAVED`; see
+[Tools: overlap check](tools.md#google-calendar-12)). On a call:
+
+- A refused write is not a write: it does not use up
+  `PINCER_VOICE_MAX_WRITES_PER_CALL`, the caller's spoken yes does not carry
+  over to another time, and the caller hears when the other appointment is —
+  never its title.
+- Only the owner may accept an overlap (`allow_overlap`); for anyone else the
+  gate denies it (`consent_needs_owner`).
+- The receptionist offers the next free slot when the tool refuses one its own
+  free/busy re-check passed (an event on another of the owner's calendars, or a
+  failed re-check).
+- An appointment call books the agreed slot even if it has become busy since it
+  was offered (the other party agreed), and the post-call report names the
+  events it overlaps.
+
 #### Registered users and guests
 
 At call start Pincer looks up the other party's number — the caller on an

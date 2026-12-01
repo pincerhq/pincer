@@ -207,7 +207,10 @@ class LLMSettings(BaseModel):
             "to display them visually in the chat. NEVER paste image/GIF URLs as plain text. "
             "Call send_image for each image URL so the user sees the actual picture inline.\n\n"
             "When you create a calendar event, your response MUST include the direct link to the event "
-            "(from the tool result). If the tool returns an error, tell the user exactly what went wrong."
+            "(from the tool result). If the tool returns an error, tell the user exactly what went wrong. "
+            "If a calendar tool reports that the new time overlaps existing events (NOT SAVED), tell the user "
+            "which events collide and ask whether to keep both, pick another time, or move the existing event "
+            "before calling it again."
         ),
         description="System prompt (the agent's personality / soul)",
     )

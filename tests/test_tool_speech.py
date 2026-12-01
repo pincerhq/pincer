@@ -117,6 +117,31 @@ def test_create_update_and_owner_tools():
     assert ts.render("unknown_tool", "whatever {json}", "en") == "Done."
 
 
+def test_an_overlap_refusal_is_not_spoken_as_a_booking():
+    refusal = "NOT SAVED — the requested time overlaps 1 existing event(s), times in Europe/Berlin:\n  ..."
+    for tool in ("google__create_event", "google__update_event"):
+        assert ts.render(tool, refusal, "en") == "That time overlaps another appointment, so nothing was booked."
+        assert ts.render(tool, refusal, "de").startswith("Die Zeit überschneidet sich")
+        assert ts.render(tool, refusal, "uk").startswith("Цей час перетинається")
+
+
+def test_an_overlap_refusal_names_when_but_not_what():
+    refusal = (
+        "NOT SAVED — the requested time overlaps 1 existing event(s), times in Europe/Berlin:\n"
+        "  2026-08-18T14:00:00+02:00 → 2026-08-18T15:00:00+02:00 — Zahnarzt Krause | Praxis\n"
+        "  ID: ev9\nTell the user ..."
+    )
+    for tool in ("google__create_event", "google__update_event", "google__move_event"):
+        text = ts.render(tool, refusal, "de")
+        assert text.startswith("Die Zeit überschneidet sich mit einem anderen Termin um ")
+        assert "vierzehn Uhr" in text or "14" in text
+        assert "Zahnarzt" not in text and "Praxis" not in text
+
+
+def test_only_calendar_writes_read_the_overlap_marker():
+    assert ts.render("memory_note", "NOT SAVED — the requested time overlaps", "en") == "Noted."
+
+
 def test_contact_and_memory_search():
     contacts = '[{"name": "Dr. Müller", "phone_number": "+49301234"}, {"name": "Dr. Meier", "phone_number": "+4930"}]'
     text = ts.render("contact_lookup", contacts, "de")

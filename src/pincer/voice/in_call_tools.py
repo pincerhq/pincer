@@ -41,7 +41,7 @@ import secrets
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache, cached_property
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +54,7 @@ from pincer.voice.safety_gates import ConfirmationStatus, parse_confirmation
 from pincer.voice.state_machine import CallPhase
 from pincer.voice.tool_speech import (
     describe_action,
+    is_overlap_refusal,
     render,
     render_denied,
     render_duplicate,
@@ -627,6 +628,18 @@ class InCallToolGate:
             return result
 
         spoken = render(tool_name, content, lang, args, self.call_zone)
+        if is_overlap_refusal(tool_name, content):
+            # Nothing was written: not a write against the budget, and the confirmation was for that time.
+            refused = await self._deny(
+                tool_name, args, decision, tool_policy.REASON_CALENDAR_OVERLAP, approval_mode=approval_mode
+            )
+            tool_policy.clear_verbal_confirmation(self.state)
+            self.pending = None
+            return replace(
+                refused,
+                content=f"[TOOL DENIED: {tool_policy.REASON_CALENDAR_OVERLAP}] {spoken} "
+                "Tell the caller and offer another time; do not book over it.",
+            )
         if decision.tier == tool_policy.TIER_W:
             self.state.metadata[tool_policy.META_WRITES_USED] = self.writes_used + 1
             tool_policy.clear_verbal_confirmation(self.state)

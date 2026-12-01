@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
+from pincer.integrations.google.calendar_conflicts import CONFLICT_MARKER, listed_conflicts
 from pincer.observability.bookings import BookingResult
 from pincer.voice.localtime import get_voice_timezone
 
@@ -642,7 +643,7 @@ async def finalize_appointment(
                 "not connected — please add it manually."
             )
         try:
-            result = await _write_calendar_event(tools, settings, task, call_sid)
+            result, overlaps = await _write_calendar_event(tools, settings, task, call_sid)
         except Exception as e:
             logger.exception("Calendar write failed after verbal confirmation [%s]", call_sid)
             await _record_booking(settings, task, call_sid, BookingResult.CALENDAR_FAILED, str(e))
@@ -668,12 +669,22 @@ async def finalize_appointment(
                 note += f" Einladungen gesendet an: {invited}."
             if link:
                 note += f"\n🔗 {link}"
+            if overlaps:
+                note += (
+                    f"\n⚠️ Überschneidet sich mit: {_overlap_list(overlaps, lang)}. Wie am Telefon vereinbart "
+                    "eingetragen — bitte einen der Termine verschieben, falls nötig."
+                )
             return note
         note = f"📅 Event created: {slot} with {contact}."
         if invited:
             note += f" Invitations sent to: {invited}."
         if link:
             note += f"\n🔗 {link}"
+        if overlaps:
+            note += (
+                f"\n⚠️ It overlaps: {_overlap_list(overlaps, lang)}. Booked as agreed on the call — "
+                "move one of them if needed."
+            )
         return note
 
     if task.status == "out_of_candidates":
@@ -698,12 +709,23 @@ async def finalize_appointment(
     return f"ℹ️ No appointment was agreed. Offered slots: {slots}."
 
 
-async def _write_calendar_event(tools: ToolRegistry, settings: Any, task: AppointmentTask, call_sid: str) -> str:
+async def _write_calendar_event(
+    tools: ToolRegistry, settings: Any, task: AppointmentTask, call_sid: str
+) -> tuple[str, list[tuple[str, str]]]:
     """Idempotent, retried calendar write. The idempotency key is the task id
     (stable across dial attempts), stored in the event's extended properties —
     a retry after a timeout that actually wrote never duplicates. The event
     description carries the call SID so the event links back to the call
-    (/transcript <sid>)."""
+    (/transcript <sid>).
+
+    The slot was free when it was offered, but the calendar may have changed since
+    (redials can take hours). The write first runs the tool's overlap check; if the
+    agreed time now collides, it is booked anyway — the other party already agreed —
+    and the collisions are returned for the owner's report.
+
+    Returns:
+        The tool's result, and the (start, title) of each event the booking overlaps.
+    """
     start = datetime.fromisoformat(task.agreed_start)
     end = start + timedelta(minutes=task.duration_minutes)
     tz = get_voice_timezone(settings)
@@ -726,12 +748,32 @@ async def _write_calendar_event(tools: ToolRegistry, settings: Any, task: Appoin
     elif location:
         args["location"] = location
 
+    result = await _create_with_retry(tools, args, task)
+    if not result.startswith(CONFLICT_MARKER):
+        return result, []
+    logger.warning("Agreed slot overlaps busy events; booking as agreed [task=%s]", task.task_id)
+    return await _create_with_retry(tools, {**args, "allow_overlap": True}, task), listed_conflicts(result)
+
+
+def _overlap_list(overlaps: list[tuple[str, str]], lang: str) -> str:
+    """The events a booking overlaps, for the owner's report: "Title (slot), ..."."""
+    parts = []
+    for shown, title in overlaps:
+        try:
+            when = describe_slot(datetime.fromisoformat(shown), lang)
+        except ValueError:
+            when = shown
+        parts.append(f"{title} ({when})")
+    return ", ".join(parts)
+
+
+async def _create_with_retry(tools: ToolRegistry, args: dict[str, Any], task: AppointmentTask) -> str:
     last_error: Exception | None = None
     for attempt, delay in enumerate((0.0, *CALENDAR_RETRY_DELAYS_S)):
         if delay:
             await asyncio.sleep(delay)
         try:
-            result = await tools.execute("google__create_event", dict(args))
+            result = str(await tools.execute("google__create_event", dict(args)))
             if attempt:
                 logger.info("Calendar write succeeded on retry %d [task=%s]", attempt, task.task_id)
             return result

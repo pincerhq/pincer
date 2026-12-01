@@ -10,9 +10,21 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from pincer.core.clock import CALL_TIMEZONE_KEY, load_zone
 from pincer.integrations.google import calendar_writer
+from pincer.integrations.google.calendar_conflicts import (
+    ALLOW_OVERLAP_DESCRIPTION,
+    OVERLAP_RULE,
+    OwnEvent,
+    Span,
+    calendars_to_check,
+    event_span,
+    find_conflicts,
+    render_conflicts,
+    series_spans,
+)
 from pincer.integrations.google.calendar_render import (
     CALENDAR_ZONE_LABEL,
     CONFIGURED_ZONE_LABEL,
@@ -43,12 +55,13 @@ from pincer.utils.csv_list import split_csv
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from zoneinfo import ZoneInfo
 
     from pincer.integrations.google.service_factory import GoogleServiceFactory
     from pincer.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+_UTC = ZoneInfo("UTC")
 
 #: Google's ``sendUpdates`` values; anything else leaves the API default.
 SEND_UPDATES_MODES = ("all", "externalOnly", "none")
@@ -349,30 +362,37 @@ async def google__check_freebusy(
     return "\n".join(lines) if lines else "No free/busy data returned."
 
 
-class _UpdateZones:
-    """An update's zones, each resolved at most once: the working zone (offset-less input is
-    read in it) and the calendar's own (kept by an event without a stored zone). Off a call
-    they are the same lookup."""
+class _CalendarZones:
+    """A write's calendar and its zones, each resolved at most once: the working zone
+    (offset-less input is read in it) and the calendar's own (kept by an event without a
+    stored zone; all-day dates are read in it). Off a call they are the same lookup."""
 
     def __init__(
         self, factory: GoogleServiceFactory, svc: Any, calendar_id: str, context: dict[str, Any] | None
     ) -> None:
+        self.svc = svc
+        self.calendar_id = calendar_id
+        self.context = context
         self._args = (factory, svc, calendar_id)
-        self._context = context
         self._working: tuple[ZoneInfo, str] | None = None
         self._calendar: ZoneInfo | None = None
 
     async def working(self) -> tuple[ZoneInfo, str]:
         if self._working is None:
-            self._working = await _working_zone(*self._args, self._context)
+            self._working = await _working_zone(*self._args, self.context)
         return self._working
+
+    @property
+    def known_calendar_zone(self) -> ZoneInfo | None:
+        """The calendar's zone if already resolved (no lookup)."""
+        return self._calendar
 
     async def calendar(self) -> ZoneInfo:
         if self._calendar is None:
-            if _call_zone(self._context) is None:
+            if _call_zone(self.context) is None:
                 self._calendar = (await self.working())[0]
             else:
-                self._calendar = await _calendar_zone(*self._args, self._context)
+                self._calendar = await _calendar_zone(*self._args, self.context)
         return self._calendar
 
 
@@ -435,6 +455,7 @@ async def google__create_event(
     meet_link: str = "",
     send_updates: str = "",
     idempotency_key: str = "",
+    allow_overlap: bool = False,
     context: dict[str, Any] | None = None,
 ) -> str:
     """Create a new calendar event, optionally with a Google Meet link.
@@ -452,6 +473,9 @@ async def google__create_event(
     Two bare dates make an all-day event. Google's end date is exclusive (the
     schema tells the model to pass the day after the last day); an end equal to
     the start means that one day, an end before it is refused.
+
+    Unless ``allow_overlap``, a span overlapping busy events on the calendar is
+    not written: the collisions are returned for the model to ask the user about.
     """
     require_real_dates(start, end)
     if is_date_only(start) != is_date_only(end):
@@ -495,11 +519,21 @@ async def google__create_event(
     if send_mode in SEND_UPDATES_MODES:
         insert_kw["sendUpdates"] = send_mode
 
+    seed = _dedup_seed(idempotency_key, context)
+    if not allow_overlap:
+        zones = _CalendarZones(factory, svc, calendar_id, context)
+        span = await _span_of(zones, body)
+        # A dedup re-call finds its own event (one of its client IDs) — not a conflict.
+        own = OwnEvent(ids=frozenset(calendar_writer.candidate_event_ids(seed, calendar_id, body)))
+        refusal = await _overlap_refusal(zones, [span] if span else [], own)
+        if refusal:
+            return refusal
+
     outcome = await calendar_writer.create(
         svc,
         calendar_id,
         body,
-        seed=_dedup_seed(idempotency_key, context),
+        seed=seed,
         trace=calendar_writer.Trace.from_context(context),
         **insert_kw,
     )
@@ -579,6 +613,56 @@ def _unapplied_fields(requested: dict[str, Any], existing: dict[str, Any]) -> li
     return fields
 
 
+async def _span_of(zones: _CalendarZones, body: dict[str, Any]) -> Span | None:
+    """The [start, end) a body or stored event occupies. Timed bounds carry offsets once
+    localized, so this costs no zone lookup; all-day dates (and an offset-less time, left by
+    an unknown zone name) are read in the calendar's own zone, as Google does."""
+    values = [
+        str((body.get(key) or {}).get("dateTime") or (body.get(key) or {}).get("date") or "")
+        for key in ("start", "end")
+    ]
+    needs_calendar = any(is_date_only(v) or needs_zone(v) for v in values)
+    return event_span(body, await zones.calendar() if needs_calendar else _UTC)
+
+
+def _own(event_id: str, event: dict[str, Any]) -> OwnEvent:
+    """An existing event as the one being written: its ID, and its iCalUID (copies, occurrences)."""
+    uid = str(event.get("iCalUID") or "")
+    return OwnEvent(ids=frozenset({event_id}), ical_uids=frozenset({uid}) if uid else frozenset())
+
+
+async def _new_spans(zones: _CalendarZones, event_id: str, before: dict[str, Any], after: dict[str, Any]) -> list[Span]:
+    """Where an updated event will be: its new span, or for a moved recurring series the new
+    span of each upcoming occurrence (each shifted as the series' first one is)."""
+    span = await _span_of(zones, after)
+    if span is None or not after.get("recurrence"):
+        return [span] if span else []
+    old = await _span_of(zones, before)
+    if old is None:
+        return [span]
+    return await series_spans(
+        zones.svc, zones.calendar_id, event_id, span.start - old.start, span.end - span.start, await zones.calendar()
+    )
+
+
+async def _overlap_refusal(
+    zones: _CalendarZones, spans: list[Span], own: OwnEvent, *, other_calendars: bool = True
+) -> str | None:
+    """The refusal for ``spans`` overlapping busy events, or None when the time is free.
+
+    Checked on the target calendar and, with ``other_calendars``, on the user's other
+    writable calendars (``calendars_to_check``).
+    """
+    if not spans:
+        return None
+    calendars = await calendars_to_check(zones.svc, zones.calendar_id) if other_calendars else [(zones.calendar_id, "")]
+    conflicts = await find_conflicts(zones.svc, calendars, spans, own, zones.known_calendar_zone or _UTC)
+    if not conflicts:
+        return None
+    zone, label = await zones.working()
+    return render_conflicts(conflicts, zone, clock_zone=_clock(zones.context), zone_label=label)
+
+
 def _dedup_seed(idempotency_key: str, context: dict[str, Any] | None) -> str:
     """The create dedup seed: the explicit key, else this chat turn's ID. Outside any
     turn (no context) a fresh seed still keeps the retry wrapper's resends safe."""
@@ -639,6 +723,7 @@ async def google__update_event(
     description: str = "",
     location: str = "",
     timezone: str = "",
+    allow_overlap: bool = False,
     context: dict[str, Any] | None = None,
 ) -> str:
     """Update fields on an existing calendar event.
@@ -651,6 +736,7 @@ async def google__update_event(
     Given only a new start, the end moves with it (the stored duration is kept);
     given only a new end, the start stays. An impossible date or time is refused
     before the event is read; a reversed all-day range after it, before any write.
+    A new time overlapping other busy events is refused unless ``allow_overlap`` (as on create).
     """
     require_real_dates(start, end)
     svc = await factory.get("calendar")
@@ -666,7 +752,8 @@ async def google__update_event(
         event["description"] = description
     if location:
         event["location"] = location
-    zones = _UpdateZones(factory, svc, calendar_id, context)
+    before = {"start": dict(event.get("start") or {}), "end": dict(event.get("end") or {})}
+    zones = _CalendarZones(factory, svc, calendar_id, context)
     changed: dict[str, dict[str, Any]] = dict(all_day or {})
     for key, value in (("start", start), ("end", end)):
         if not value or key in changed:
@@ -689,6 +776,10 @@ async def google__update_event(
     if ("date" in (event.get("start") or {})) != ("date" in (event.get("end") or {})):
         # A mixed all-day/timed body is a raw 400 from Google; say what to do instead.
         raise ValueError(KIND_CHANGE_MESSAGE)
+    if changed and not allow_overlap:
+        refusal = await _overlap_refusal(zones, await _new_spans(zones, event_id, before, event), _own(event_id, event))
+        if refusal:
+            return refusal
     updated = await calendar_writer.update(
         svc, calendar_id, event_id, event, trace=calendar_writer.Trace.from_context(context)
     )
@@ -719,10 +810,27 @@ async def google__move_event(
     event_id: str,
     destination_calendar_id: str,
     source_calendar_id: str = "primary",
+    allow_overlap: bool = False,
     context: dict[str, Any] | None = None,
 ) -> str:
-    """Move an event to a different calendar."""
+    """Move an event to a different calendar.
+
+    Unless ``allow_overlap``, a move onto a calendar where the event (or, for a series,
+    one of its upcoming occurrences) overlaps busy events is refused, as on create.
+    """
     svc = await factory.get("calendar")
+    if not allow_overlap:
+        event = await with_backoff(lambda: svc.events().get(calendarId=source_calendar_id, eventId=event_id).execute())
+        source = _CalendarZones(factory, svc, source_calendar_id, context)
+        if event.get("recurrence"):
+            spans = await series_spans(svc, source_calendar_id, event_id, timedelta(0), None, await source.calendar())
+        else:
+            span = await _span_of(source, event)
+            spans = [span] if span else []
+        destination = _CalendarZones(factory, svc, destination_calendar_id, context)
+        refusal = await _overlap_refusal(destination, spans, _own(event_id, event), other_calendars=False)
+        if refusal:
+            return refusal
     result = await calendar_writer.move(
         svc,
         source_calendar_id,
@@ -927,7 +1035,7 @@ def register_calendar_tools(registry: ToolRegistry, factory: GoogleServiceFactor
             "an existing event — call google__update_event with the event's ID for that (find the ID with "
             "google__search_events or google__list_events). "
             "Set add_meet_link=True to auto-create a new Google Meet conference. "
-            "Or set meet_link to the URI of an existing Meet space."
+            "Or set meet_link to the URI of an existing Meet space." + OVERLAP_RULE
         ),
         handler=_h(google__create_event),
         parameters={
@@ -976,6 +1084,7 @@ def register_calendar_tools(registry: ToolRegistry, factory: GoogleServiceFactor
                     "It does not match an event whose details differ — a changed time creates a new event",
                     "default": "",
                 },
+                "allow_overlap": {"type": "boolean", "description": ALLOW_OVERLAP_DESCRIPTION, "default": False},
             },
             "required": ["summary", "start", "end"],
         },
@@ -990,7 +1099,7 @@ def register_calendar_tools(registry: ToolRegistry, factory: GoogleServiceFactor
             "event keeps its ID. Use this — not google__create_event — for any change to an event; without "
             "the ID, find it first with google__search_events (and calendar_id, if not primary). "
             "Times without a UTC offset are read in the calendar's timezone, as listed; the event keeps "
-            "its own timezone."
+            "its own timezone." + OVERLAP_RULE
         ),
         handler=_h(google__update_event),
         parameters={
@@ -1023,6 +1132,7 @@ def register_calendar_tools(registry: ToolRegistry, factory: GoogleServiceFactor
                     "timezone). Leave empty unless the user names another zone",
                     "default": "",
                 },
+                "allow_overlap": {"type": "boolean", "description": ALLOW_OVERLAP_DESCRIPTION, "default": False},
             },
             "required": ["event_id"],
         },
@@ -1046,7 +1156,7 @@ def register_calendar_tools(registry: ToolRegistry, factory: GoogleServiceFactor
         name="google__move_event",
         description=(
             "Move a calendar event to a different calendar. This is not for changing the time: "
-            "to reschedule an event, use google__update_event."
+            "to reschedule an event, use google__update_event." + OVERLAP_RULE
         ),
         handler=_h(google__move_event),
         parameters={
@@ -1055,6 +1165,7 @@ def register_calendar_tools(registry: ToolRegistry, factory: GoogleServiceFactor
                 "event_id": {"type": "string"},
                 "destination_calendar_id": {"type": "string"},
                 "source_calendar_id": {"type": "string", "default": "primary"},
+                "allow_overlap": {"type": "boolean", "description": ALLOW_OVERLAP_DESCRIPTION, "default": False},
             },
             "required": ["event_id", "destination_calendar_id"],
         },

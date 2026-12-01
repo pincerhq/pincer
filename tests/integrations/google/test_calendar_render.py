@@ -39,7 +39,11 @@ KIEV_NOTE = (
 LINK1 = "https://calendar.google.com/calendar/event?eid=evt1"
 PATCH_TOOLS = {"google__accept_event", "google__decline_event", "google__add_google_meet"}
 UNCONFIRMED_WRITES = [
-    ("google__create_event", {"summary": "Dentist", "start": "2026-11-12T10:00:00", "end": "2026-11-12T11:00:00"}),
+    (
+        "google__create_event",
+        # Over the seeded event on purpose: these tests are about the write itself, not the overlap guard.
+        {"summary": "Dentist", "start": "2026-11-12T10:00:00", "end": "2026-11-12T11:00:00", "allow_overlap": True},
+    ),
     ("google__update_event", {"event_id": "evt1", "summary": "Dentist (moved)", "start": "2026-11-12T17:00:00"}),
     ("google__accept_event", {"event_id": "evt1"}),
     ("google__decline_event", {"event_id": "evt1"}),

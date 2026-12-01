@@ -931,6 +931,20 @@ class ReceptionSession:
         )
         return self._handled()
 
+    async def _slot_taken(self, remaining: list[datetime]) -> TurnPlan:
+        """The chosen slot turned out busy: offer the next free one, or take a message."""
+        self.booking.candidates = remaining
+        self.booking.chosen = None
+        self._to_phase(CallPhase.INBOUND_BOOKING, "slot_taken")
+        if not remaining:
+            self._start_message("message")
+            await self.speak(f"{self.line('no_slots')} {self.line('ask_matter')}")
+            self.step = "matter"
+            return self._handled()
+        self.step = "b_choose"
+        await self.speak(self.line("slot_taken", alternative=spoken_datetime(remaining[0], self.language)))
+        return self._handled()
+
     async def _write_booking(self) -> TurnPlan:
         chosen = self.booking.chosen
         assert chosen is not None
@@ -946,20 +960,9 @@ class ReceptionSession:
         )
         if busy_now is not None and not bk.is_slot_free(chosen, duration, busy_now, buffer):
             self.booking.busy = busy_now
-            remaining = [
-                c for c in self.booking.candidates if c != chosen and bk.is_slot_free(c, duration, busy_now, buffer)
-            ]
-            self.booking.candidates = remaining
-            self.booking.chosen = None
-            self._to_phase(CallPhase.INBOUND_BOOKING, "slot_taken")
-            if not remaining:
-                self._start_message("message")
-                await self.speak(f"{self.line('no_slots')} {self.line('ask_matter')}")
-                self.step = "matter"
-                return self._handled()
-            self.step = "b_choose"
-            await self.speak(self.line("slot_taken", alternative=spoken_datetime(remaining[0], self.language)))
-            return self._handled()
+            return await self._slot_taken(
+                [c for c in self.booking.candidates if c != chosen and bk.is_slot_free(c, duration, busy_now, buffer)]
+            )
 
         title = self.profile.booking.event_title_template.format(caller_name=self.slots.caller_name or "-")
         args: dict[str, Any] = {
@@ -973,11 +976,15 @@ class ReceptionSession:
             ),
             "timezone": self.profile.business.timezone,
             "idempotency_key": f"pincer-reception-{self.call_sid}",
+            # No allow_overlap: the tool's own overlap check also covers a failed re-check above
+            # (busy_now None) and the owner's other calendars.
         }
         if self.slots.email:
             args["attendees"] = self.slots.email
             args["send_updates"] = "all"
         result = await self._run_tool("google__create_event", args)
+        if result is not None and getattr(result, "deny_reason", "") == tool_policy.REASON_CALENDAR_OVERLAP:
+            return await self._slot_taken([c for c in self.booking.candidates if c != chosen])
         if result is None or not result.executed:
             self._to_phase(CallPhase.INBOUND_BOOKING, "booking_failed")
             self._start_message("message")

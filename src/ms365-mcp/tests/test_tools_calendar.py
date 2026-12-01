@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from ms365.tools_calendar import (
@@ -171,3 +172,186 @@ async def test_create_online_meeting(mock_client: MagicMock) -> None:
     )
     assert "Team Sync" in result
     assert "teams.microsoft.com" in result
+
+
+# ── Overlap guard (#307) ──────────────────────────────────────────────────────
+
+_BUSY = {
+    "id": "evt-busy",
+    "subject": "Dentist",
+    "start": {"dateTime": "2026-03-28T14:30:00.0000000", "timeZone": "Europe/Berlin"},
+    "end": {"dateTime": "2026-03-28T15:30:00.0000000", "timeZone": "Europe/Berlin"},
+    "showAs": "busy",
+    "isCancelled": False,
+}
+_WORK = {"id": "cal-work", "name": "Work", "isDefaultCalendar": False, "canEdit": True}
+
+
+Events = Iterable[dict[str, Any]]
+
+
+def _graph(
+    mock_client: MagicMock,
+    *,
+    default: Events = (),
+    work: Events = (),
+    calendars: Events = (),
+    instances: Events = (),
+) -> list[tuple[str, Any, Any]]:
+    """Route ``paginate`` by path; returns the list of (path, params, headers) it was asked for."""
+    asked: list[tuple[str, Any, Any]] = []
+
+    async def paginate(
+        path: str, params: Any = None, max_items: int = 100, headers: Any = None
+    ) -> list[dict[str, Any]]:
+        asked.append((path, params, headers))
+        if path == "/me/calendars":
+            return list(calendars)
+        if path == "/me/calendarView":
+            return list(default)
+        if path == "/me/calendars/cal-work/calendarView":
+            return list(work)
+        if path.endswith("/instances"):
+            return list(instances)
+        raise AssertionError(path)
+
+    mock_client.paginate.side_effect = paginate
+    return asked
+
+
+async def test_create_over_a_busy_event_is_refused_and_not_written(mock_client: MagicMock) -> None:
+    asked = _graph(mock_client, default=[_BUSY])
+    result = await outlook__create_event(
+        mock_client, subject="Review", start="2026-03-28T14:00:00", end="2026-03-28T15:00:00", timezone="Europe/Berlin"
+    )
+    assert result.startswith("NOT SAVED")
+    assert "Dentist" in result
+    assert "allow_overlap=true" in result
+    mock_client.post.assert_not_called()
+    path, params, headers = asked[-1]
+    assert headers == {"Prefer": 'outlook.timezone="Europe/Berlin"'}  # times come back as Berlin wall clock
+    assert params["startDateTime"] < "2026-03-28T14:00:00" < "2026-03-28T15:00:00" < params["endDateTime"]
+
+
+async def test_a_windows_zone_name_is_compared_in_that_zone(mock_client: MagicMock) -> None:
+    """Graph accepts Windows zone names; the guard compares wall clocks, so it needs no conversion."""
+    asked = _graph(mock_client, default=[_BUSY])
+    result = await outlook__create_event(
+        mock_client,
+        subject="Review",
+        start="2026-03-28T14:00:00",
+        end="2026-03-28T15:00:00",
+        timezone="W. Europe Standard Time",
+    )
+    assert result.startswith("NOT SAVED")
+    assert asked[-1][2] == {"Prefer": 'outlook.timezone="W. Europe Standard Time"'}
+
+
+async def test_an_event_ending_when_the_new_one_starts_is_not_a_conflict(mock_client: MagicMock) -> None:
+    _graph(mock_client, default=[_BUSY])
+    mock_client.post.return_value = {"id": "new-evt"}
+    result = await outlook__create_event(
+        mock_client, subject="Review", start="2026-03-28T15:30:00", end="2026-03-28T16:00:00", timezone="Europe/Berlin"
+    )
+    assert result.startswith("Event created")
+
+
+async def test_a_busy_event_on_another_editable_calendar_blocks(mock_client: MagicMock) -> None:
+    _graph(mock_client, work=[_BUSY], calendars=[{"id": "def", "isDefaultCalendar": True, "canEdit": True}, _WORK])
+    result = await outlook__create_event(
+        mock_client, subject="Review", start="2026-03-28T14:00:00", end="2026-03-28T15:00:00", timezone="Europe/Berlin"
+    )
+    assert result.startswith("NOT SAVED")
+    assert "Dentist [calendar: Work]" in result
+
+
+async def test_a_read_only_calendar_is_not_checked(mock_client: MagicMock) -> None:
+    asked = _graph(mock_client, calendars=[{**_WORK, "canEdit": False}])
+    mock_client.post.return_value = {"id": "new-evt"}
+    await outlook__create_event(mock_client, subject="Review", start="2026-03-28T14:00", end="2026-03-28T15:00")
+    assert [path for path, _p, _h in asked] == ["/me/calendars", "/me/calendarView"]
+
+
+async def test_create_with_allow_overlap_writes_without_checking(mock_client: MagicMock) -> None:
+    mock_client.post.return_value = {"id": "new-evt"}
+    result = await outlook__create_event(
+        mock_client, subject="Review", start="2026-03-28T14:00:00", end="2026-03-28T15:00:00", allow_overlap=True
+    )
+    assert result.startswith("Event created")
+    mock_client.paginate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        {**_BUSY, "showAs": "free"},
+        {**_BUSY, "isCancelled": True},
+        {**_BUSY, "responseStatus": {"response": "declined"}},
+    ],
+    ids=["free", "cancelled", "declined"],
+)
+async def test_free_cancelled_or_declined_events_do_not_block(mock_client: MagicMock, listed: dict[str, Any]) -> None:
+    _graph(mock_client, default=[listed])
+    mock_client.post.return_value = {"id": "new-evt"}
+    result = await outlook__create_event(
+        mock_client, subject="Review", start="2026-03-28T14:00", end="2026-03-28T15:00", timezone="Europe/Berlin"
+    )
+    assert result.startswith("Event created")
+
+
+_STORED = {
+    "start": {"dateTime": "2026-03-28T09:00:00.0000000"},
+    "end": {"dateTime": "2026-03-28T10:00:00.0000000"},
+    "type": "singleInstance",
+}
+
+
+async def test_update_with_only_a_start_keeps_the_events_length(mock_client: MagicMock) -> None:
+    _graph(mock_client)
+    mock_client.get.return_value = _STORED
+    await outlook__update_event(mock_client, event_id="evt-1", start="2026-03-28T16:00:00", timezone="Europe/Berlin")
+    patch = mock_client.patch.call_args.kwargs["json"]
+    assert patch["start"] == {"dateTime": "2026-03-28T16:00:00", "timeZone": "Europe/Berlin"}
+    assert patch["end"] == {"dateTime": "2026-03-28T17:00:00", "timeZone": "Europe/Berlin"}
+
+
+async def test_update_onto_a_busy_event_is_refused(mock_client: MagicMock) -> None:
+    _graph(mock_client, default=[_BUSY])
+    mock_client.get.return_value = _STORED
+    result = await outlook__update_event(
+        mock_client, event_id="evt-1", start="2026-03-28T14:00:00", timezone="Europe/Berlin"
+    )
+    assert result.startswith("NOT SAVED")
+    mock_client.patch.assert_not_called()
+
+
+async def test_update_does_not_collide_with_itself_or_its_copies(mock_client: MagicMock) -> None:
+    _graph(
+        mock_client,
+        default=[{**_BUSY, "id": "evt-1"}, {**_BUSY, "id": "copy", "iCalUId": "uid-1"}],
+    )
+    mock_client.get.return_value = {**_STORED, "iCalUId": "uid-1"}
+    result = await outlook__update_event(
+        mock_client, event_id="evt-1", start="2026-03-28T14:00:00", end="2026-03-28T15:00:00", timezone="Europe/Berlin"
+    )
+    assert "updated" in result
+
+
+async def test_moving_a_series_checks_each_upcoming_occurrence(mock_client: MagicMock) -> None:
+    """09:00 → 14:00: the first occurrence's new time is free, the second one's is not."""
+    busy_next_week = {
+        **_BUSY,
+        "start": {"dateTime": "2026-04-04T14:30:00.0000000"},
+        "end": {"dateTime": "2026-04-04T15:30:00.0000000"},
+    }
+    occurrences = [
+        {"start": {"dateTime": "2026-03-28T09:00:00.0000000"}, "end": {"dateTime": "2026-03-28T10:00:00.0000000"}},
+        {"start": {"dateTime": "2026-04-04T09:00:00.0000000"}, "end": {"dateTime": "2026-04-04T10:00:00.0000000"}},
+    ]
+    _graph(mock_client, default=[busy_next_week], instances=occurrences)
+    mock_client.get.return_value = {**_STORED, "type": "seriesMaster"}
+    result = await outlook__update_event(
+        mock_client, event_id="evt-1", start="2026-03-28T14:00:00", timezone="Europe/Berlin"
+    )
+    assert result.startswith("NOT SAVED")
+    mock_client.patch.assert_not_called()

@@ -214,6 +214,25 @@ def test_always_override_gates_a_non_critical_tool() -> None:
     assert reg.requires_approval("google__create_event") is True
 
 
+def test_a_consent_flag_gates_a_non_critical_write() -> None:
+    """allow_overlap double-books: the user confirms it, even for a non-critical booking tool."""
+    reg = _registry()
+    assert reg.requires_approval("google__create_event", {"allow_overlap": True}) is True
+    assert reg.requires_approval("google__create_event", {"allow_overlap": False}) is False
+    assert reg.requires_approval("google__create_event", {}) is False
+
+
+def test_a_consent_flag_respects_mode_none_and_never() -> None:
+    args = {"allow_overlap": True}
+    assert _registry(ApprovalPolicy(mode="none")).requires_approval("google__create_event", args) is False
+    never = ApprovalPolicy(never=frozenset({"google__create_event"}))
+    assert _registry(never).requires_approval("google__create_event", args) is False
+
+
+def test_a_consent_flag_does_not_gate_a_read() -> None:
+    assert _registry().requires_approval("file_read", {"allow_overlap": True}) is False
+
+
 def test_always_override_can_gate_an_undeclared_tool() -> None:
     reg = _registry(ApprovalPolicy(always=frozenset({"file_read"})))
     assert reg.requires_approval("file_read") is True
