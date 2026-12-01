@@ -364,9 +364,16 @@ ACTION_DESCRIPTIONS = {
     "default": "виконаю {tool}",
 }
 
-# The grammatical case of {when} in ACTION_DESCRIPTIONS["google__update_event.from_day"],
-# e.g. "у середу, 11 листопада".
-FROM_DAY_CASE: GrammaticalCase = "accusative"
+# The grammatical case of {when} in each ACTION_DESCRIPTIONS template, set by the preposition before it:
+# "на середу, 11 листопада", "у середу, 11 листопада". A template not listed gets the nominative.
+ACTION_WHEN_CASES: dict[str, GrammaticalCase] = {
+    "google__create_event": "accusative",
+    "google__update_event": "accusative",
+    "google__update_event.from_day": "accusative",
+}
+
+# The case of the last day of an all-day range, after "до": "до четверга, 5 листопада".
+RANGE_END_CASE: GrammaticalCase = "genitive"
 
 TOOL_SPEECH = {
     "when.all_day": "{days}, на весь день",

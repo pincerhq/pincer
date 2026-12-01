@@ -40,13 +40,15 @@ _RANGE_JOINERS = {"de": " bis ", "uk": " до ", "en": " to "}
 # Tool results whose first line starts like this are failures.
 _ERROR_PREFIXES = ("error", "[error", "failed", "exception")
 
-_WEEKDAYS = {
-    "en": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
-    "uk": ["понеділок", "вівторок", "середа", "четвер", "п'ятниця", "субота", "неділя"],
-}
-# Accusative, after a preposition: "у середу", "у п'ятницю".
-_WEEKDAYS_ACCUSATIVE = {
-    "uk": ["понеділок", "вівторок", "середу", "четвер", "п'ятницю", "суботу", "неділю"],
+_WEEKDAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+# Ukrainian weekdays by the case the preposition before them needs. No Ukrainian date sentence needs the
+# dative, so it has no row.
+_WEEKDAYS_UK: dict[GrammaticalCase, list[str]] = {
+    "nominative": ["понеділок", "вівторок", "середа", "четвер", "п'ятниця", "субота", "неділя"],
+    # After "у"/"на": "у середу", "на п'ятницю".
+    "accusative": ["понеділок", "вівторок", "середу", "четвер", "п'ятницю", "суботу", "неділю"],
+    # After "до", at the end of a range: "до середи", "до четверга".
+    "genitive": ["понеділка", "вівторка", "середи", "четверга", "п'ятниці", "суботи", "неділі"],
 }
 _MONTHS = {
     "en": [
@@ -138,21 +140,22 @@ def spoken_datetime(
 
 
 def _render_datetime_uk(dt: datetime, include_time: bool, case: GrammaticalCase) -> str:
-    """'вівторок, 18 серпня о 14:30'; accusative 'середу, 11 листопада' (after "у"/"на").
+    """'вівторок, 18 серпня о 14:30'; accusative 'середу, 11 листопада' (after "у"/"на");
+    genitive 'середи, 11 листопада' (after "до").
 
     Only the weekday changes with the case; the day-month part is genitive in every case.
     No Ukrainian sentence needs a dative date, so "dative" is refused rather than spoken as nominative.
     """
-    if case == "dative":
-        raise ValueError("Ukrainian dates have no dative form")
-    weekdays = _WEEKDAYS_ACCUSATIVE["uk"] if case == "accusative" else _WEEKDAYS["uk"]
+    weekdays = _WEEKDAYS_UK.get(case)
+    if weekdays is None:
+        raise ValueError(f"Ukrainian dates have no {case!r} form")
     text = f"{weekdays[dt.weekday()]}, {dt.day} {_MONTHS['uk'][dt.month - 1]}"
     return f"{text} о {dt.strftime('%H:%M')}" if include_time else text
 
 
 def _render_datetime_en(dt: datetime, include_time: bool) -> str:
     """'Tuesday, August 18 at 2:30 PM'. English dates have no case."""
-    text = f"{_WEEKDAYS['en'][dt.weekday()]}, {_MONTHS['en'][dt.month - 1]} {dt.day}"
+    text = f"{_WEEKDAYS_EN[dt.weekday()]}, {_MONTHS['en'][dt.month - 1]} {dt.day}"
     if not include_time:
         return text
     hour12 = dt.hour % 12 or 12
@@ -474,7 +477,7 @@ def render_duplicate(language: str) -> str:
 
 def describe_action(tool_name: str, args: dict[str, Any] | None, language: str) -> str:
     """The exact commitment spoken before a write: 'den Termin Beratung am
-    Dienstag, der achtzehnte August um vierzehn Uhr eintragen'."""
+    Dienstag, dem achtzehnten August um vierzehn Uhr eintragen'."""
     args = args or {}
     table = get_prompt("ACTION_DESCRIPTIONS", language) or {}
     start = parse_iso(args.get("start"))
@@ -483,22 +486,25 @@ def describe_action(tool_name: str, args: dict[str, Any] | None, language: str) 
     new_first_day = all_day and tool_name == "google__update_event" and not args.get("end")
     key = f"{tool_name}.from_day" if new_first_day else tool_name
     template = str(table.get(key) or table.get(tool_name) or table.get("default") or "{tool}")
-    if new_first_day:
-        case: GrammaticalCase = get_prompt("FROM_DAY_CASE", language) or "nominative"
+    case = _when_case(key, language)
+    if start is None:
+        when = _spoken_fallback_when(args, language, case)
+    elif new_first_day:
         try:
             when = spoken_datetime(start, language, include_time=False, case=case)
         except ValueError:
-            # A broken pack constant must not break the call turn. The from-day sentence puts the date
-            # after a case-bearing "am"/"у", so a nominative date there is ungrammatical: use the generic
-            # sentence with the nominative date instead.
-            logger.exception("FROM_DAY_CASE %r cannot be rendered for %s", case, language)
+            # A broken pack constant must not break the call turn. The from-day sentence puts the date after a
+            # case-bearing "am"/"у", so a nominative date there is ungrammatical: use the generic move sentence,
+            # in its own case.
+            logger.exception("Date case %r for %r cannot be rendered in %s", case, key, language)
             template = str(table.get(tool_name) or table.get("default") or "{tool}")
-            when = spoken_datetime(start, language, include_time=False)
+            when = _spoken_date(start, language, _when_case(tool_name, language), include_time=False)
     elif all_day:
         end = parse_iso(args.get("end")) if _is_date_only(args.get("end")) else None
-        when = _spoken_all_day(start, end, language)
+        when = _spoken_all_day(start, end, language, case)
     else:
-        when = spoken_datetime(start, language) if start else _spoken_fallback_when(args, language)
+        end = parse_iso(args.get("end")) if not _is_date_only(args.get("end")) else None
+        when = _spoken_timed(start, end, language, case)
     title = str(args.get("summary") or args.get("title") or "").strip()
     text = str(args.get("text") or args.get("message") or "").strip()
     note = str(args.get("note") or args.get("content") or text).strip()
@@ -520,20 +526,59 @@ def _is_date_only(value: Any) -> bool:
     return isinstance(value, str) and is_date_only(value)
 
 
-def _spoken_all_day(first: datetime, end: datetime | None, language: str) -> str:
-    """Bare dates (an all-day event): the days it covers. Google's end date is exclusive."""
+def _when_case(key: str, language: str) -> GrammaticalCase:
+    """The case of {when} in ACTION_DESCRIPTIONS[key]: the preposition before it decides ("am" -> dative).
+    A language without case tables (English) gets the nominative."""
+    cases = get_prompt("ACTION_WHEN_CASES", language) or {}
+    return cases.get(key) or "nominative"
+
+
+def _range_end_case(language: str) -> GrammaticalCase:
+    """The case of the last date of a range, after the joiner ("bis" -> accusative, "до" -> genitive)."""
+    return get_prompt("RANGE_END_CASE", language) or "nominative"
+
+
+def _spoken_date(dt: datetime, language: str, case: GrammaticalCase, *, include_time: bool = True) -> str:
+    """``dt`` in ``case``. A broken pack constant must not break the call turn: a case the language can't
+    render is logged and this one date is spoken in the nominative."""
+    try:
+        return spoken_datetime(dt, language, include_time=include_time, case=case)
+    except ValueError:
+        logger.exception("Date case %r cannot be rendered in %s", case, language)
+        return spoken_datetime(dt, language, include_time=include_time)
+
+
+def _range_phrase(first: str, last: str, language: str) -> str:
+    return first + _RANGE_JOINERS.get(_lang(language), " to ") + last
+
+
+def _spoken_all_day(first: datetime, end: datetime | None, language: str, case: GrammaticalCase) -> str:
+    """Bare dates (an all-day event): the days it covers. Google's end date is exclusive.
+    The first day takes ``case``; the last day, after the range joiner, the pack's RANGE_END_CASE."""
     last = end - timedelta(days=1) if end is not None and end - first > timedelta(days=1) else first
-    days = spoken_datetime(first, language, include_time=False)
+    days = _spoken_date(first, language, case, include_time=False)
     if last.date() != first.date():
-        days += _RANGE_JOINERS.get(_lang(language), " to ") + spoken_datetime(last, language, include_time=False)
+        last_day = _spoken_date(last, language, _range_end_case(language), include_time=False)
+        days = _range_phrase(days, last_day, language)
     return _tpl("when.all_day", language).format(days=days)
 
 
-def _spoken_fallback_when(args: dict[str, Any], language: str) -> str:
+def _spoken_timed(start: datetime, end: datetime | None, language: str, case: GrammaticalCase) -> str:
+    """A timed event: its start, and its end too when that falls on a later day ("Tuesday at 10:00 AM to
+    Thursday at 4:00 PM"), since a start alone would hide that the event runs over several days. A same-day
+    end stays unsaid, as before."""
+    when = _spoken_date(start, language, case)
+    if end is not None and end.date() > start.date():
+        when = _range_phrase(when, _spoken_date(end, language, _range_end_case(language)), language)
+    return when
+
+
+def _spoken_fallback_when(args: dict[str, Any], language: str, case: GrammaticalCase) -> str:
+    """A date under another argument name. A bare date names the day, not its midnight."""
     for key in ("when", "date", "time", "datetime"):
         dt = parse_iso(args.get(key))
         if dt is not None:
-            return spoken_datetime(dt, language)
+            return _spoken_date(dt, language, case, include_time=not _is_date_only(args.get(key)))
     return ""
 
 

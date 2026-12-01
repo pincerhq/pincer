@@ -1349,6 +1349,16 @@ mounting a directory. Install the new `remote-skills` extra
   "перенесу зустріч 'X' так, щоб вона починалась у вівторок, 10 листопада",
   with the dative date in German and the accusative weekday in Ukrainian
   ("у середу", "у п'ятницю").
+- **Voice: every create and move confirmation puts its dates in the right case
+  in German and Ukrainian (#434).** The caller used to hear "den Termin „X“ auf
+  Mittwoch, der elfte November um zehn Uhr verschieben" and "створю зустріч 'X'
+  на вівторок, 10 листопада до четвер, 12 листопада, на весь день". Now it is
+  "auf Mittwoch, den elften November", "am Mittwoch, dem elften November",
+  "bis Donnerstag, den zwölften November", and "на середу", "до четверга". Each
+  language pack names the case of every confirmation sentence in
+  `ACTION_WHEN_CASES` (replacing `FROM_DAY_CASE`) and the case of a range's last
+  day in `RANGE_END_CASE`. A timed event over several days now names its end
+  too, and a bare date is read as a day, not as midnight.
 - **Unknown `/api/*` paths answer 404 instead of the dashboard page (#382).**
   When the dashboard build is served, its catch-all route answered every unknown
   `GET` with `index.html` and status 200, `/api/*` included. A client calling a

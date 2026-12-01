@@ -258,7 +258,7 @@ async def test_verbal_flow_yes():
     await engine.on_speech_input(CALL, "Dienstag 14 Uhr passt.")
     spoken = engine.spoken[CALL]
     # The exact commitment was spoken by the gate, the model's "Erledigt." was suppressed
-    assert spoken[-1].startswith("Zur Bestätigung: Ich würde jetzt den Termin „Beratung“ am Dienstag, der achtzehnte")
+    assert spoken[-1].startswith("Zur Bestätigung: Ich würde jetzt den Termin „Beratung“ am Dienstag, dem achtzehnten")
     assert "Erledigt." not in spoken
     assert sm.phase == CallPhase.VERIFY
     assert agent.executed == []  # nothing ran yet

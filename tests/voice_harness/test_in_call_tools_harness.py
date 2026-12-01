@@ -194,6 +194,56 @@ async def test_verbal_unclear_twice(language):
     await channel.stop()
 
 
+# ── #434: the spoken commitment puts each date in its case ───────────
+
+
+@pytest.mark.parametrize(
+    ("language", "tool", "args", "action"),
+    [
+        (
+            "uk",
+            "google__create_event",
+            {"summary": "X", "start": "2026-11-11T10:00:00+01:00"},
+            "створю зустріч 'X' на середу, 11 листопада о 10:00",
+        ),
+        (
+            "uk",
+            "google__update_event",
+            {"event_id": "e", "summary": "X", "start": "2026-11-10", "end": "2026-11-12"},
+            "перенесу зустріч 'X' на вівторок, 10 листопада до середи, 11 листопада, на весь день",
+        ),
+        (
+            "de",
+            "google__create_event",
+            {"summary": "X", "start": "2026-11-11T10:00:00+01:00"},
+            "den Termin „X“ am Mittwoch, dem elften November um zehn Uhr eintragen",
+        ),
+        (
+            "de",
+            "google__update_event",
+            {"event_id": "e", "summary": "X", "start": "2026-11-10", "end": "2026-11-12"},
+            "den Termin „X“ auf Dienstag, den zehnten November bis Mittwoch, den elften November, ganztägig "
+            "verschieben",
+        ),
+    ],
+)
+async def test_verify_speaks_each_date_in_its_case(language, tool, args, action):
+    """#434: what the caller hears at VERIFY, through the real in-call gate. After "на"/"у" a Ukrainian
+    weekday is accusative and after "до" genitive; after "am" a German date is dative, after "auf"/"bis"
+    accusative."""
+    channel, engine, _, state = await _start(language, _settings(language))
+    # An appointment call allows creating, not moving; widen it the way a purpose with a move would.
+    state.metadata[tp.META_ALLOWED_TOOLS] = state.metadata[tp.META_ALLOWED_TOOLS] | {tool}
+    agent = ToolAgent([[Tool(tool, args, result="ok")]])
+    channel.set_stream_agent(agent)
+
+    await engine.on_speech_input(CALL, "Запишіть, будь ласка." if language == "uk" else "Bitte eintragen.")
+
+    assert engine.spoken[CALL][-1] == _p("VERIFY_ACTION", language).format(action=action)
+    assert agent.executed == []
+    await channel.stop()
+
+
 # ── §6.3 user ────────────────────────────────────────────────────────
 
 

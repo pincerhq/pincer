@@ -374,9 +374,17 @@ ACTION_DESCRIPTIONS = {
     "default": "{tool} ausführen",
 }
 
-# The grammatical case of {when} in ACTION_DESCRIPTIONS["google__update_event.from_day"],
-# e.g. "am Dienstag, dem zehnten November".
-FROM_DAY_CASE: GrammaticalCase = "dative"
+# The grammatical case of {when} in each ACTION_DESCRIPTIONS template, set by the preposition before it:
+# "am Dienstag, dem zehnten November", "auf Dienstag, den zehnten November". A template not listed gets
+# the nominative.
+ACTION_WHEN_CASES: dict[str, GrammaticalCase] = {
+    "google__create_event": "dative",
+    "google__update_event": "accusative",
+    "google__update_event.from_day": "dative",
+}
+
+# The case of the last day of an all-day range, after "bis": "bis Donnerstag, den fünften November".
+RANGE_END_CASE: GrammaticalCase = "accusative"
 
 TOOL_SPEECH = {
     "when.all_day": "{days}, ganztägig",

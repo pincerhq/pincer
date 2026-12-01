@@ -129,7 +129,7 @@ def test_ensure_speakable_blocks_braces_and_iso():
 def test_describe_action_verify_commitment():
     args = {"summary": "Beratung", "start": "2026-08-18T14:00:00+02:00", "end": "2026-08-18T14:30:00+02:00"}
     de = ts.describe_action("google__create_event", args, "de")
-    assert de == "den Termin „Beratung“ am Dienstag, der achtzehnte August um vierzehn Uhr eintragen"
+    assert de == "den Termin „Beratung“ am Dienstag, dem achtzehnten August um vierzehn Uhr eintragen"
     en = ts.describe_action("google__create_event", args, "en")
     assert en == "create the appointment 'Beratung' on Tuesday, August 18 at 2:00 PM"
     assert ts.describe_action("send_owner_message", {"text": "Sie ruft zurück"}, "de") == (
@@ -151,14 +151,14 @@ def test_describe_action_verify_commitment():
         ),
         (
             "de",
-            "den Termin „Vacation“ am Donnerstag, der fünfte November, ganztägig eintragen",
-            "den Termin „Vacation“ am Dienstag, der dritte November bis Donnerstag, der fünfte November, "
+            "den Termin „Vacation“ am Donnerstag, dem fünften November, ganztägig eintragen",
+            "den Termin „Vacation“ am Dienstag, dem dritten November bis Donnerstag, den fünften November, "
             "ganztägig eintragen",
         ),
         (
             "uk",
             "створю зустріч 'Vacation' на четвер, 5 листопада, на весь день",
-            "створю зустріч 'Vacation' на вівторок, 3 листопада до четвер, 5 листопада, на весь день",
+            "створю зустріч 'Vacation' на вівторок, 3 листопада до четверга, 5 листопада, на весь день",
         ),
     ],
 )
@@ -215,14 +215,86 @@ def test_an_all_day_update_start_reads_naturally_on_every_weekday(start, uk_day,
     )
 
 
-def test_each_pack_declares_the_case_its_from_day_sentence_needs():
-    """PR #426 review: a pack that drops or mistypes FROM_DAY_CASE would quietly speak the nominative.
-    "am" takes the dative in German, "у" the accusative in Ukrainian; English dates have no case."""
+def test_each_pack_declares_the_case_its_sentences_need():
+    """PR #426 review, #434: a pack that drops or mistypes a case would quietly speak the nominative.
+    "am" takes the dative and "auf"/"bis" the accusative in German; "на"/"у" take the accusative and "до"
+    the genitive in Ukrainian. English dates have no case."""
     from pincer.voice.prompts import de, en, uk
 
-    assert de.FROM_DAY_CASE == "dative"
-    assert uk.FROM_DAY_CASE == "accusative"
-    assert not hasattr(en, "FROM_DAY_CASE")
+    assert de.ACTION_WHEN_CASES == {
+        "google__create_event": "dative",
+        "google__update_event": "accusative",
+        "google__update_event.from_day": "dative",
+    }
+    assert de.RANGE_END_CASE == "accusative"
+    assert uk.ACTION_WHEN_CASES == {
+        "google__create_event": "accusative",
+        "google__update_event": "accusative",
+        "google__update_event.from_day": "accusative",
+    }
+    assert uk.RANGE_END_CASE == "genitive"
+    assert not hasattr(en, "ACTION_WHEN_CASES")
+    assert not hasattr(en, "RANGE_END_CASE")
+
+
+@pytest.mark.parametrize("language", ["de", "uk"])
+def test_every_template_that_speaks_a_date_has_a_case(language):
+    """#434 review: a template key missing from ACTION_WHEN_CASES (a typo, or a new template added without
+    one) would quietly speak the nominative. Every template with {when} needs a case, and every case a template."""
+    import importlib
+
+    pack = importlib.import_module(f"pincer.voice.prompts.{language}")
+    with_date = {key for key, template in pack.ACTION_DESCRIPTIONS.items() if "{when}" in template}
+
+    assert set(pack.ACTION_WHEN_CASES) == with_date
+
+
+# Sunday 2026-11-08 to Sunday 2026-11-15, by day of month: the uk weekday in the accusative and the
+# genitive, the German weekday and the ordinal after "dem"/"den".
+_DAYS = {
+    8: ("неділю", "неділі", "Sonntag", "achten"),
+    9: ("понеділок", "понеділка", "Montag", "neunten"),
+    10: ("вівторок", "вівторка", "Dienstag", "zehnten"),
+    11: ("середу", "середи", "Mittwoch", "elften"),
+    12: ("четвер", "четверга", "Donnerstag", "zwölften"),
+    13: ("п'ятницю", "п'ятниці", "Freitag", "dreizehnten"),
+    14: ("суботу", "суботи", "Samstag", "vierzehnten"),
+    15: ("неділю", "неділі", "Sonntag", "fünfzehnten"),
+}
+
+
+@pytest.mark.parametrize("day", range(9, 16))
+def test_create_and_update_confirmations_read_naturally_on_every_weekday(day):
+    """#434: after "на" a Ukrainian weekday is accusative ("на середу") and after "до" genitive ("до середи");
+    after "am" a German date is dative ("am Mittwoch, dem elften November"), after "auf"/"bis" accusative
+    ("auf Mittwoch, den elften November"). The range runs from the day before to ``day``."""
+    uk_acc, uk_gen, de_day, de_ord = _DAYS[day]
+    prev_uk_acc, _, prev_de_day, prev_de_ord = _DAYS[day - 1]
+    timed = {"event_id": "e", "summary": "X", "start": f"2026-11-{day:02d}T10:00:00+01:00"}
+    one_day = {"event_id": "e", "summary": "X", "start": f"2026-11-{day:02d}", "end": f"2026-11-{day + 1:02d}"}
+    two_days = {"event_id": "e", "summary": "X", "start": f"2026-11-{day - 1:02d}", "end": f"2026-11-{day + 1:02d}"}
+    uk_date = f"{uk_acc}, {day} листопада"
+    de_dat = f"{de_day}, dem {de_ord} November"
+    de_acc = f"{de_day}, den {de_ord} November"
+
+    assert ts.describe_action("google__create_event", timed, "uk") == f"створю зустріч 'X' на {uk_date} о 10:00"
+    assert ts.describe_action("google__update_event", timed, "uk") == f"перенесу зустріч 'X' на {uk_date} о 10:00"
+    assert ts.describe_action("google__create_event", one_day, "uk") == f"створю зустріч 'X' на {uk_date}, на весь день"
+    assert ts.describe_action("google__update_event", two_days, "uk") == (
+        f"перенесу зустріч 'X' на {prev_uk_acc}, {day - 1} листопада до {uk_gen}, {day} листопада, на весь день"
+    )
+    assert ts.describe_action("google__create_event", timed, "de") == (
+        f"den Termin „X“ am {de_dat} um zehn Uhr eintragen"
+    )
+    assert ts.describe_action("google__update_event", timed, "de") == (
+        f"den Termin „X“ auf {de_acc} um zehn Uhr verschieben"
+    )
+    assert ts.describe_action("google__create_event", one_day, "de") == (
+        f"den Termin „X“ am {de_dat}, ganztägig eintragen"
+    )
+    assert ts.describe_action("google__update_event", two_days, "de") == (
+        f"den Termin „X“ auf {prev_de_day}, den {prev_de_ord} November bis {de_acc}, ganztägig verschieben"
+    )
 
 
 def test_an_unsupported_language_case_pair_is_refused():
@@ -232,6 +304,8 @@ def test_an_unsupported_language_case_pair_is_refused():
 
     with pytest.raises(ValueError, match="dative"):
         ts.spoken_datetime(datetime(2026, 11, 11), "uk", include_time=False, case="dative")
+    with pytest.raises(ValueError, match="genitive"):
+        ts.spoken_datetime(datetime(2026, 11, 11), "de", include_time=False, case="genitive")
     with pytest.raises(ValueError, match="datve"):
         ts.spoken_datetime(datetime(2026, 11, 11), "de", include_time=False, case="datve")  # type: ignore[arg-type]
 
@@ -239,22 +313,116 @@ def test_an_unsupported_language_case_pair_is_refused():
 @pytest.mark.parametrize(
     ("language", "bad_case", "spoken"),
     [
-        ("uk", "dative", "перенесу зустріч 'X' на середа, 11 листопада"),
-        ("de", "datve", "den Termin „X“ auf Mittwoch, der elfte November verschieben"),
+        ("uk", "dative", "перенесу зустріч 'X' на середу, 11 листопада"),
+        ("de", "datve", "den Termin „X“ auf Mittwoch, den elften November verschieben"),
     ],
 )
 def test_a_broken_from_day_case_falls_back_to_the_generic_sentence(monkeypatch, caplog, language, bad_case, spoken):
     """PR #426 review: describe_action runs inside the approval gate with no try around it, so a bad pack
     constant must not raise mid-turn. After "am"/"у" the from-day sentence needs the case it can't get,
-    so the caller hears the generic move sentence instead, and the error is logged."""
+    so the caller hears the generic move sentence instead, in its own case, and the error is logged."""
     import importlib
 
-    monkeypatch.setattr(importlib.import_module(f"pincer.voice.prompts.{language}"), "FROM_DAY_CASE", bad_case)
+    pack = importlib.import_module(f"pincer.voice.prompts.{language}")
+    monkeypatch.setitem(pack.ACTION_WHEN_CASES, "google__update_event.from_day", bad_case)
     args = {"event_id": "e", "summary": "X", "start": "2026-11-11"}
 
     with caplog.at_level("ERROR", logger="pincer.voice.tool_speech"):
         assert ts.describe_action("google__update_event", args, language) == spoken
     assert any(bad_case in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("language", "bad_case", "spoken"),
+    [
+        ("uk", "dative", "створю зустріч 'X' на середа, 11 листопада о 10:00"),
+        ("de", "datve", "den Termin „X“ am Mittwoch, der elfte November um zehn Uhr eintragen"),
+    ],
+)
+def test_a_broken_when_case_speaks_the_nominative(monkeypatch, caplog, language, bad_case, spoken):
+    """#434: a create/update template has no other sentence to fall back to, so a case the language can't
+    render gives the nominative date rather than an exception mid-turn, and the error is logged."""
+    import importlib
+
+    pack = importlib.import_module(f"pincer.voice.prompts.{language}")
+    monkeypatch.setitem(pack.ACTION_WHEN_CASES, "google__create_event", bad_case)
+    args = {"summary": "X", "start": "2026-11-11T10:00:00+01:00"}
+
+    with caplog.at_level("ERROR", logger="pincer.voice.tool_speech"):
+        assert ts.describe_action("google__create_event", args, language) == spoken
+    assert any(bad_case in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("language", "bad_case", "spoken"),
+    [
+        ("uk", "dative", "створю зустріч 'X' на вівторок, 10 листопада до середа, 11 листопада, на весь день"),
+        (
+            "de",
+            "datve",
+            "den Termin „X“ am Dienstag, dem zehnten November bis Mittwoch, der elfte November, ganztägig eintragen",
+        ),
+    ],
+)
+def test_a_broken_range_end_case_speaks_only_the_last_day_in_the_nominative(
+    monkeypatch, caplog, language, bad_case, spoken
+):
+    """#434 review: a broken RANGE_END_CASE must not take the first day's valid case down with it. Only the
+    day after "до"/"bis" falls back to the nominative, and the error is logged."""
+    import importlib
+
+    monkeypatch.setattr(importlib.import_module(f"pincer.voice.prompts.{language}"), "RANGE_END_CASE", bad_case)
+    args = {"summary": "X", "start": "2026-11-10", "end": "2026-11-12"}
+
+    with caplog.at_level("ERROR", logger="pincer.voice.tool_speech"):
+        assert ts.describe_action("google__create_event", args, language) == spoken
+    assert any(bad_case in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("language", "several_days", "same_day"),
+    [
+        (
+            "en",
+            "move the appointment 'X' to Tuesday, November 10 at 10:00 AM to Thursday, November 12 at 4:00 PM",
+            "move the appointment 'X' to Tuesday, November 10 at 10:00 AM",
+        ),
+        (
+            "de",
+            "den Termin „X“ auf Dienstag, den zehnten November um zehn Uhr bis Donnerstag, den zwölften November "
+            "um sechzehn Uhr verschieben",
+            "den Termin „X“ auf Dienstag, den zehnten November um zehn Uhr verschieben",
+        ),
+        (
+            "uk",
+            "перенесу зустріч 'X' на вівторок, 10 листопада о 10:00 до четверга, 12 листопада о 16:00",
+            "перенесу зустріч 'X' на вівторок, 10 листопада о 10:00",
+        ),
+    ],
+)
+def test_a_timed_event_over_several_days_names_its_end(language, several_days, same_day):
+    """#434 review: a start alone would hide that a timed event runs over several days. A same-day end stays
+    unsaid, as before."""
+    args = {"event_id": "e", "summary": "X", "start": "2026-11-10T10:00:00+01:00", "end": "2026-11-12T16:00:00+01:00"}
+
+    assert ts.describe_action("google__update_event", args, language) == several_days
+    args["end"] = "2026-11-10T11:00:00+01:00"
+    assert ts.describe_action("google__update_event", args, language) == same_day
+
+
+@pytest.mark.parametrize(
+    ("language", "spoken"),
+    [
+        ("en", "create the appointment 'X' on Wednesday, November 11"),
+        ("de", "den Termin „X“ am Mittwoch, dem elften November eintragen"),
+        ("uk", "створю зустріч 'X' на середу, 11 листопада"),
+    ],
+)
+def test_a_bare_date_under_another_name_names_the_day_not_its_midnight(language, spoken):
+    """#434 review: {"date": "2026-11-11"} without a start used to be spoken as "о 00:00" / "um null Uhr"."""
+    assert ts.describe_action("google__create_event", {"summary": "X", "date": "2026-11-11"}, language) == spoken
+    timed = {"summary": "X", "when": "2026-11-11T10:00:00+01:00"}
+    assert ts.describe_action("google__create_event", timed, language).startswith(spoken.removesuffix(" eintragen"))
 
 
 def test_spoken_datetime_forms():

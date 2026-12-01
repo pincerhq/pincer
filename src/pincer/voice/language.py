@@ -14,7 +14,7 @@ from typing import Any, Literal
 DEFAULT_LANGUAGE = "en"
 
 # The grammatical case a spoken date is rendered in, set by the sentence around it.
-GrammaticalCase = Literal["nominative", "dative", "accusative"]
+GrammaticalCase = Literal["nominative", "dative", "accusative", "genitive"]
 KNOWN_LANGUAGES = ("en", "de", "uk")
 
 # Twilio ConversationRelay attributes
