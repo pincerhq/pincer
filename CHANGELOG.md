@@ -1269,6 +1269,18 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
+- **An error inside an OpenAI-wire stream now fails over (#432).** When a
+  Chat Completions stream sent an `{"error": ...}` chunk, the openai SDK's raw
+  `APIError` escaped the provider, so the router neither failed over nor gave
+  the caller an `LLMError`. It now becomes an `LLMError` like an HTTP error
+  (a rate-limit chunk is retried like a 429). On both Chat Completions and the
+  Responses API, a failure inside a stream counts as transient, so the primary
+  gets its last retried try when every failover fails, when its error type or
+  code (case, `_` and `-` ignored) is `server_error`, `internal_server_error`,
+  `service_unavailable`, `service_unavailable_error`, `overloaded`,
+  `overloaded_error` or `timeout`, or a numeric 5xx code. `rate_limit_exceeded`,
+  `too_many_requests` and the code `429` count as a rate limit. Any other code
+  is permanent.
 - **A call's memory notes, the thread note included, belong to the call's user
   (#253, migration 0037).** The thread note (`thread:{id}`) was stored under
   `PINCER_DEFAULT_USER_ID`, or under `voice` when that was unset, so the user

@@ -14,11 +14,13 @@ import pytest
 from openai_wire import (
     FIXTURES,
     GOLDEN_SCENARIOS,
+    OPENAI_SLEEP,
     PARTIAL_ENCRYPTED,
     Call,
     RawStream,
     ScriptedOpenAI,
     Turn,
+    drain_stream,
     function_call_item,
     golden_chat_request,
     message_item,
@@ -28,7 +30,7 @@ from openai_wire import (
 )
 from pydantic import SecretStr
 
-from pincer.exceptions import LLMError, LLMRateLimitError
+from pincer.exceptions import LLMRateLimitError
 from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, StreamTurnEvent
 
 _HI = [LLMMessage(role=MessageRole.USER, content="hi")]
@@ -164,17 +166,6 @@ async def test_the_final_message_holds_the_items_of_the_done_events_not_the_in_p
 # ── Failures inside a stream ─────────────────────────────────────────────────
 
 
-async def _drain(provider) -> tuple[list[StreamTurnEvent], LLMError | None]:
-    """The events a stream gave before it raised (or all of them) and the LLMError, if any."""
-    seen: list[StreamTurnEvent] = []
-    try:
-        async for event in provider.stream_turn(_HI):
-            seen.append(event)
-    except LLMError as error:
-        return seen, error
-    return seen, None
-
-
 def _up_to_the_text() -> list[dict[str, object]]:
     """A reply's events up to and including its first text delta."""
     events = responses_events([message_item("Hello")])
@@ -200,6 +191,9 @@ _FAILURES = {
     "response.failed, not worth asking again": (_failed("invalid_prompt"), False),
     "error event": (_error_event("server_error"), True),
     "Azure error payload": (_azure_error("server_error"), True),
+    "error event, service unavailable": (_error_event("ServiceUnavailable"), True),
+    "Azure error payload, overloaded": (_azure_error("overloaded_error"), True),
+    "error event, a 503 code": (_error_event("503"), True),
 }
 
 
@@ -208,7 +202,7 @@ async def test_a_stream_that_fails_raises_an_llm_error_after_the_text_it_already
     openai_settings, failure, retryable
 ):
     llm = ScriptedOpenAI(openai_settings, [RawStream([*_up_to_the_text(), failure])])
-    events, error = await _drain(llm.provider)
+    events, error = await drain_stream(llm.provider)
 
     assert [e.text for e in events] == ["Hello"]  # precondition: the text reached the caller first
     assert error is not None
@@ -218,7 +212,7 @@ async def test_a_stream_that_fails_raises_an_llm_error_after_the_text_it_already
 
 async def test_a_stream_that_ends_without_a_final_event_raises_a_retryable_error(openai_settings):
     llm = ScriptedOpenAI(openai_settings, [RawStream(_up_to_the_text())])
-    events, error = await _drain(llm.provider)
+    events, error = await drain_stream(llm.provider)
 
     assert [e.text for e in events] == ["Hello"]  # precondition
     assert error is not None and error.retryable
@@ -227,7 +221,6 @@ async def test_a_stream_that_ends_without_a_final_event_raises_a_retryable_error
 
 # ── 429: retried before the first event, never after ─────────────────────────
 
-_SLEEP = "pincer.llm.openai_common.asyncio.sleep"
 _RATE_LIMIT_SIGNALS = {
     "response.failed": _failed("rate_limit_exceeded"),
     "Azure too_many_requests": _azure_error("too_many_requests"),
@@ -236,8 +229,8 @@ _RATE_LIMIT_SIGNALS = {
 
 async def test_a_429_before_the_first_event_is_retried_after_a_wait(openai_settings):
     llm = ScriptedOpenAI(openai_settings, [429, Turn(text=["Back."])])
-    with patch(_SLEEP, new=AsyncMock()) as sleep:
-        events, error = await _drain(llm.provider)
+    with patch(OPENAI_SLEEP, new=AsyncMock()) as sleep:
+        events, error = await drain_stream(llm.provider)
 
     assert llm.paths == ["/v1/responses", "/v1/responses"]
     assert error is None
@@ -247,7 +240,7 @@ async def test_a_429_before_the_first_event_is_retried_after_a_wait(openai_setti
 
 async def test_a_429_that_lasts_raises_after_the_attempts(openai_settings):
     llm = ScriptedOpenAI(openai_settings, [429, 429, 429])
-    with patch(_SLEEP, new=AsyncMock()), pytest.raises(LLMRateLimitError):
+    with patch(OPENAI_SLEEP, new=AsyncMock()), pytest.raises(LLMRateLimitError):
         [e async for e in llm.provider.stream_turn(_HI)]
 
     assert llm.paths == ["/v1/responses"] * 3
@@ -258,8 +251,8 @@ async def test_a_rate_limit_inside_the_stream_before_any_text_is_retried(openai_
     """Inferred, not documented for OpenAI: a stream that fails with a rate-limit code is treated as a 429."""
     first = RawStream([responses_events([message_item("x")])[0], signal])
     llm = ScriptedOpenAI(openai_settings, [first, Turn(text=["Back."])])
-    with patch(_SLEEP, new=AsyncMock()) as sleep:
-        events, error = await _drain(llm.provider)
+    with patch(OPENAI_SLEEP, new=AsyncMock()) as sleep:
+        events, error = await drain_stream(llm.provider)
 
     assert llm.paths == ["/v1/responses", "/v1/responses"]
     assert error is None
@@ -271,7 +264,7 @@ async def test_a_rate_limit_inside_the_stream_before_any_text_is_retried(openai_
 async def test_a_rate_limit_after_the_first_text_is_not_retried(openai_settings, signal):
     llm = ScriptedOpenAI(openai_settings, [RawStream([*_up_to_the_text(), signal]), Turn(text=["Again."])])
     seen: list[StreamTurnEvent] = []
-    with patch(_SLEEP, new=AsyncMock()) as sleep, pytest.raises(LLMRateLimitError):
+    with patch(OPENAI_SLEEP, new=AsyncMock()) as sleep, pytest.raises(LLMRateLimitError):
         async for event in llm.provider.stream_turn(_HI):
             seen.append(event)
 
