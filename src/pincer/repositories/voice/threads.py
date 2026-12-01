@@ -14,6 +14,7 @@ from sqlmodel import col, select
 
 from pincer.db.dialect import dialect_of, upsert
 from pincer.db.ids import is_id
+from pincer.models.identity import profile_id_of
 from pincer.models.voice import CallThread, CallThreadMember, VoiceCall
 from pincer.repositories.base import BaseRepository
 
@@ -29,6 +30,17 @@ class ThreadRepository(BaseRepository[CallThread, str]):
         if not is_id(thread_id):
             return 0
         stmt = update(CallThread).where(col(CallThread.id) == thread_id).values(**values)
+        return int((await self.session.exec(stmt)).rowcount)
+
+    async def claim_owner(self, thread_id: str, owner_user_id: str) -> int:
+        """Set the owner of a thread that has none; an owned thread keeps its owner."""
+        if not is_id(thread_id) or not owner_user_id:
+            return 0
+        stmt = (
+            update(CallThread)
+            .where(col(CallThread.id) == thread_id, col(CallThread.owner_user_id) == "")
+            .values(owner_user_id=owner_user_id, profile_id=profile_id_of(owner_user_id))
+        )
         return int((await self.session.exec(stmt)).rowcount)
 
     async def for_number(

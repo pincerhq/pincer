@@ -434,3 +434,208 @@ async def test_thread_note_update_keeps_the_calls_linked_notes(threaded, memory)
     notes = await memory.list_memories(user_id=None, limit=20, tags=[tag])
     assert any("Pizza arrives" in n.content for n in notes)
     assert len([n for n in notes if "thread" in n.tags]) == 1
+
+
+# ── Issue #253: the thread note belongs to the call's user ────────────
+
+
+@pytest.fixture
+async def unowned(tmp_path, memory):
+    """A thread nobody owns yet, no default user, nothing tracked."""
+    status_notify._reset_for_tests()
+    settings = _settings(tmp_path)
+    settings.default_user_id = ""
+    manager = ThreadManager(settings.db_path, settings=settings)
+    manager.set_memory(memory)
+    th.set_thread_manager(manager)
+    thread = await manager.create("Termin Dr. Müller", primary_number="+4930111222", language="de")
+    await manager.attach(CALL_SID, thread.thread_id, KIND_ORIGIN)
+    yield SimpleNamespace(settings=settings, manager=manager, thread=thread)
+    status_notify._reset_for_tests()
+
+
+def _inbound_state(pincer_user_id: str = "") -> CallState:
+    state = CallState(
+        call_sid=CALL_SID,
+        direction=CallDirection.INBOUND,
+        caller_number="+4930111222",
+        language="de",
+        pincer_user_id=pincer_user_id,
+    )
+    state.metadata["answered_at"] = datetime.now(UTC)
+    return state
+
+
+async def _run(ctx, memory, state: CallState) -> None:
+    processor = PostCallProcessor(
+        ctx.settings, llm=SequencedLLM(OUTCOME_JSON, MERGE_JSON), memory=memory, db_path=ctx.settings.db_path
+    )
+    await processor.process(CALL_SID, state, _transcript(), completed=True)
+
+
+async def _thread_note_users(memory, thread_id: str) -> set[str]:
+    notes = await memory.list_memories(user_id=None, limit=50, tags=[f"thread:{thread_id}"])
+    return {n.user_id for n in notes if "thread" in n.tags}
+
+
+async def _call_note_users(memory) -> set[str]:
+    """The users of every note the call left: the thread note, the outcome notes."""
+    notes = await memory.list_memories(user_id=None, limit=100)
+    assert any("thread" in n.tags for n in notes) and any("thread" not in n.tags for n in notes)
+    return {n.user_id for n in notes}
+
+
+async def test_create_keeps_only_a_real_identity_as_owner(unowned):
+    owned = await unowned.manager.create("Rechnung", owner_user_id="alice")
+    synthetic = await unowned.manager.create("Demo", owner_user_id="dashboard")
+
+    assert (await unowned.manager.get(owned.thread_id)).owner_user_id == "alice"
+    assert (await unowned.manager.get(synthetic.thread_id)).owner_user_id == ""
+
+
+async def test_claim_owner_never_replaces_an_owner(unowned):
+    assert await unowned.manager.claim_owner(unowned.thread.thread_id, "alice") is True
+    assert await unowned.manager.claim_owner(unowned.thread.thread_id, "bob") is False
+    assert await unowned.manager.claim_owner(unowned.thread.thread_id, "dashboard") is False
+    assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == "alice"
+
+
+async def test_outbound_call_puts_the_thread_note_under_the_initiator(unowned, memory):
+    """Case 1: a chat user's call, no PINCER_DEFAULT_USER_ID."""
+    status_notify.register_outbound_call(CALL_SID, user_id="12345", channel="telegram", pincer_user_id="alice")
+
+    await _run(unowned, memory, _state())
+
+    assert await _call_note_users(memory) == {"alice"}
+    assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == "alice"
+
+
+async def test_each_owner_gets_their_own_threads_note(unowned, memory):
+    """Case 2: the owner, not the default user, keys each thread's note."""
+    other = await unowned.manager.create("Rechnung Praxis", primary_number="+4930999", owner_user_id="bob")
+    await unowned.manager.attach("CA_bob", other.thread_id, KIND_ORIGIN)
+    status_notify.register_outbound_call(CALL_SID, user_id="12345", channel="telegram", pincer_user_id="alice")
+    await _run(unowned, memory, _state())
+    await unowned.manager.update_after_call("CA_bob", outcome=None, llm=SequencedLLM(MERGE_JSON), language="de")
+
+    assert await _thread_note_users(memory, unowned.thread.thread_id) == {"alice"}
+    assert await _thread_note_users(memory, other.thread_id) == {"bob"}
+
+
+async def test_thread_owner_wins_over_the_calls_identity(unowned, memory):
+    """bob places a call on alice's thread: the matter is alice's, so every
+    note of the call is, and the thread keeps its owner."""
+    await unowned.manager.claim_owner(unowned.thread.thread_id, "alice")
+    status_notify.register_outbound_call(CALL_SID, user_id="777", channel="telegram", pincer_user_id="bob")
+
+    await _run(unowned, memory, _state())
+
+    assert await _call_note_users(memory) == {"alice"}
+    assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == "alice"
+
+
+async def test_registered_caller_on_an_owned_thread_writes_to_the_owner(unowned, memory):
+    await unowned.manager.claim_owner(unowned.thread.thread_id, "alice")
+
+    await _run(unowned, memory, _inbound_state(pincer_user_id="bob"))
+
+    assert await _call_note_users(memory) == {"alice"}
+
+
+async def test_registered_inbound_caller_claims_the_thread(unowned, memory):
+    """Case 4: the caller's number is a confirmed phone of alice."""
+    await _run(unowned, memory, _inbound_state(pincer_user_id="alice"))
+
+    assert await _call_note_users(memory) == {"alice"}
+    assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == "alice"
+
+
+async def test_unknown_callback_on_an_owned_thread_goes_to_the_owner(unowned, memory):
+    """Case 5: the practice calls back from an unknown number."""
+    await unowned.manager.claim_owner(unowned.thread.thread_id, "alice")
+
+    await _run(unowned, memory, _inbound_state())
+
+    assert await _call_note_users(memory) == {"alice"}
+
+
+@pytest.mark.parametrize("default_user", ["", "owner"])
+async def test_unknown_caller_with_no_thread_owner_is_a_guest_and_logged(unowned, memory, caplog, default_user):
+    """Case 5 without an owned thread: a guest bucket, never the default user,
+    so a stranger's call does not write into the owner's memory."""
+    caplog.set_level("INFO", logger="pincer.voice.note_user")
+    unowned.settings.default_user_id = default_user
+
+    await _run(unowned, memory, _inbound_state())
+
+    assert await _call_note_users(memory) == {"voice:+4930111222"}
+    # The number is masked in the log.
+    assert f"call {CALL_SID}: notes stored as guest voice:+49…22" in caplog.text
+    assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == ""
+
+
+async def test_untracked_outbound_call_uses_the_default_user_and_logs(unowned, memory, caplog):
+    """Case 6: a single-user install, a call with no initiator on record."""
+    caplog.set_level("INFO", logger="pincer.voice.note_user")
+    unowned.settings.default_user_id = "owner"
+
+    await _run(unowned, memory, _state())
+
+    assert await _call_note_users(memory) == {"owner"}
+    assert f"call {CALL_SID}: notes stored under the default user" in caplog.text
+
+
+async def test_untracked_outbound_call_to_a_registered_callee_is_theirs(unowned, memory):
+    """A reminder call to the user's own phone, no initiator on record: the
+    callee's identity is the call's user, and claims the thread."""
+    from pincer.voice.tool_policy import META_REMOTE_USER
+
+    state = _state()
+    state.metadata[META_REMOTE_USER] = "alice"
+
+    await _run(unowned, memory, state)
+
+    assert await _call_note_users(memory) == {"alice"}
+    assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == "alice"
+
+
+async def test_synthetic_initiator_keeps_its_notes_even_to_a_registered_callee(unowned, memory):
+    """A demo visitor calling alice's number: nothing lands in alice's memory,
+    and nobody owns the thread."""
+    from pincer.voice.tool_policy import META_REMOTE_USER
+
+    status_notify.register_outbound_call(CALL_SID, user_id="website-demo", channel="web")
+    state = _state()
+    state.metadata[META_REMOTE_USER] = "alice"
+
+    await _run(unowned, memory, state)
+
+    assert await _call_note_users(memory) == {"website-demo"}
+    assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == ""
+
+
+async def test_initiator_survives_a_restart_before_post_call(unowned, memory):
+    status_notify.set_report_store(unowned.settings.db_path)
+    await status_notify.track_outbound_call(CALL_SID, "12345", channel="telegram", pincer_user_id="alice")
+    status_notify._outbound_calls.clear()  # the restart
+    assert await status_notify.hydrate(600) == [CALL_SID]
+
+    await _run(unowned, memory, _state())
+
+    assert await _call_note_users(memory) == {"alice"}
+
+
+async def test_placed_call_owns_its_new_thread_and_claims_an_unowned_one(unowned):
+    """Cases 1 and 3: chat and scheduled calls both reach `_attach_thread` with
+    the initiator's `pincer_user_id`."""
+    from pincer.voice.outbound import _attach_thread
+
+    common = {"kind": "", "subject": "Termin Zahnarzt", "number": "+4930555", "contact_name": "", "language": "de"}
+    await _attach_thread(unowned.settings, "CA_new", thread_id="", owner_user_id="alice", **common)
+    new_id = await unowned.manager.thread_for_call("CA_new")
+    assert (await unowned.manager.get(new_id)).owner_user_id == "alice"
+
+    await _attach_thread(
+        unowned.settings, "CA_followup", thread_id=unowned.thread.thread_id, owner_user_id="bob", **common
+    )
+    assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == "bob"

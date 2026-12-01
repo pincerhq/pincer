@@ -26,6 +26,7 @@ from pincer.voice.briefing import briefing_from_state, report_adherence
 from pincer.voice.engine import END_CODE_KEY, PROVIDER_STATUS_KEY, CallDirection
 from pincer.voice.in_call_tools import draft_in_call_zone
 from pincer.voice.localtime import get_voice_timezone
+from pincer.voice.note_user import NoteUser, note_user_for_call
 from pincer.voice.outcome import (
     CallOutcome,
     extract_outcome,
@@ -34,7 +35,6 @@ from pincer.voice.outcome import (
     render_not_connected_report,
     render_report,
 )
-from pincer.voice.tool_policy import is_owner_identity
 from pincer.voice.transcript import Speaker
 
 if TYPE_CHECKING:
@@ -47,6 +47,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MEMORY_CATEGORY = "voice_call"
+
+
+# Where the call's resolved NoteUser is kept for the rest of its post-call run.
+NOTE_USER_KEY = "note_user"
 
 
 def _talk_time_context(call_analytics: an.CallAnalytics) -> str:
@@ -102,17 +106,16 @@ class PostCallProcessor:
         """Run the full pipeline; returns the report text that was sent."""
         info = status_notify.get_call_info(call_sid)
         language = (info.language if info and info.language else "") or state.language or "en"
-        user_id = (info.user_id if info else "") or state.pincer_user_id or state.caller_number
-        # Memory is keyed by the canonical id the owner's chat recall searches
-        # under (#252), not the channel-native id the status push uses.
-        # A synthetic initiator (demo, dashboard, canary) is no identity:
-        # those calls keep the pre-#252 key.
-        memory_user_id = info.pincer_user_id if info and is_owner_identity(info.pincer_user_id) else user_id
         target_label = state.target_name or state.target_number or state.caller_number or "unknown"
 
         # Sprint 12: receptionist calls report to the OWNER with the §12 template
         if isinstance(state.metadata, dict) and state.metadata.get("receptionist") is True:
             return await self._process_receptionist(call_sid, state, transcript, completed)
+
+        # Memory is keyed by the canonical id the owner's chat recall searches
+        # under (#252), not the channel-native id the status push uses. Every
+        # note of the call, the thread's included, goes to one user (#253).
+        memory_user_id = (await self._note_user(call_sid, state)).user_id
 
         failure_code = str(state.metadata.get("failure_code") or "")
         conversational = an.was_conversational(failure_code=failure_code)
@@ -363,13 +366,26 @@ class PostCallProcessor:
 
     # ── Call threads (Sprint 13) ──────────────────────────
 
+    async def _note_user(self, call_sid: str, state: CallState) -> NoteUser:
+        """Whose memory this call's notes go to, resolved (and a fallback
+        logged) once per post-call run."""
+        cached = state.metadata.get(NOTE_USER_KEY)
+        if isinstance(cached, NoteUser):
+            return cached
+        resolved = await note_user_for_call(call_sid, self._settings, state)
+        state.metadata[NOTE_USER_KEY] = resolved
+        return resolved
+
     async def _update_thread(
         self,
         call_sid: str,
         outcome: CallOutcome | None,
         language: str,
+        note_user: NoteUser,
     ) -> threads.ThreadUpdate | None:
         """Fold the finished call into its thread; None when threadless.
+
+        The thread note goes to ``note_user``, as the call's other notes do (#253).
 
         Best effort on purpose: thread bookkeeping is a convenience layer over
         the call, and a failure in it must never cost the user the report they
@@ -377,7 +393,9 @@ class PostCallProcessor:
         """
         try:
             manager = threads.get_thread_manager(self._settings)
-            return await manager.update_after_call(call_sid, outcome=outcome, llm=self._llm, language=language)
+            return await manager.update_after_call(
+                call_sid, outcome=outcome, llm=self._llm, language=language, note_user=note_user
+            )
         except Exception:
             logger.exception("Thread update failed for call %s", call_sid)
             return None
@@ -466,7 +484,7 @@ class PostCallProcessor:
         Returns (opt_out_note, thread_update) for the caller's report.
         """
         opt_out_note = await self._honor_opt_out(call_sid, state, transcript, outcome, language)
-        thread_update = await self._update_thread(call_sid, outcome, language)
+        thread_update = await self._update_thread(call_sid, outcome, language, await self._note_user(call_sid, state))
         # Sentiment rides on the extraction that already ran — no second LLM call.
         an.apply_sentiment(call_analytics, outcome)
         await an.save_analytics(self._db_path, call_sid, call_analytics)

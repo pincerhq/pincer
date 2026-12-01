@@ -1269,6 +1269,24 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
+- **A call's memory notes, the thread note included, belong to the call's user
+  (#253, migration 0037).** The thread note (`thread:{id}`) was stored under
+  `PINCER_DEFAULT_USER_ID`, or under `voice` when that was unset, so the user
+  who placed the call never found it in a memory search from their own chat.
+  The other notes of the same call went elsewhere: the in-call `memory_note`
+  could fall back to `voice` too, and an unknown caller's notes went under the
+  raw phone number. A call thread now has an owner
+  (`pincer_call_threads.owner_user_id`, with a `profile_id` beside it, so a
+  rename or merge moves it): the user who placed the call that opened it, the
+  signed-in user of `POST /api/voice/threads`, or the first call with a known
+  identity on an unowned thread (threads from before this release included).
+  Every note of a call goes to one user, in this order: the thread's owner (an
+  unknown number calling back on a thread included), the call's identity (the
+  user who placed it, else a registered caller, else a registered callee when
+  nobody is recorded as placing the call), for an outbound call the
+  initiator as tracked or `PINCER_DEFAULT_USER_ID`, and last the guest id
+  `voice:<number>`. An unknown caller's notes never fall to the default user.
+  The default-user and guest fallbacks are logged.
 - **A Google 429 for an exhausted daily quota is no longer retried (#333, #436).**
   A 429 `RESOURCE_EXHAUSTED` whose reason is `QUOTA_EXCEEDED` or
   `dailyLimitExceeded` was retried five times (about 31 s of back-off) on a

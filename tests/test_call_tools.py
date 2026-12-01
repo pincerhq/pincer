@@ -472,3 +472,70 @@ def test_synthetic_owner_ids_match_their_sources():
     assert {CANARY_USER_ID, api_voice._DASHBOARD_USER, "website-demo", "unknown"} <= SYNTHETIC_OWNER_IDS
     assert not is_owner_identity("") and not is_owner_identity(None) and not is_owner_identity("  ")
     assert is_owner_identity("owner-1")
+
+
+class _OwnedThreads:
+    """The call's thread and its owner (issue #253)."""
+
+    def __init__(self, owner: str = ""):
+        self.owner = owner
+
+    async def thread_for_call(self, call_sid):
+        return "th_7"
+
+    async def owner_for_call(self, call_sid):
+        return self.owner
+
+
+class _Engine:
+    def __init__(self, state):
+        self.state = state
+
+    def get_call_state(self, call_sid):
+        return self.state if self.state is not None and self.state.call_sid == call_sid else None
+
+
+def _inbound(pincer_user_id: str = ""):
+    from pincer.voice.engine import CallDirection, CallState
+
+    return CallState(
+        call_sid="CA_in", direction=CallDirection.INBOUND, caller_number="+4930111222", pincer_user_id=pincer_user_id
+    )
+
+
+@pytest.mark.parametrize(
+    ("caller_identity", "thread_owner", "default_user", "expected"),
+    [
+        ("", "alice", "", "alice"),  # an unknown number calling back on alice's thread
+        ("bob", "alice", "", "alice"),  # the matter is alice's, whoever calls
+        ("bob", "", "", "bob"),  # a registered caller with no owned thread
+        ("", "", "owner", "voice:+4930111222"),  # a stranger: a guest, never the default user
+    ],
+)
+async def test_inbound_memory_note_user(settings, monkeypatch, caller_identity, thread_owner, default_user, expected):
+    """The turn context on a call carries the caller's raw number, as the
+    streaming path sends it: the note's user never comes from it."""
+    from pincer.voice import threads, twiml_server
+
+    monkeypatch.setattr(threads, "get_thread_manager", lambda settings=None: _OwnedThreads(thread_owner))
+    monkeypatch.setattr(twiml_server, "_engine", _Engine(_inbound(caller_identity)))
+    monkeypatch.setattr(settings, "default_user_id", default_user, raising=False)
+    mem = _Mem()
+    registry = ToolRegistry()
+    register_call_tools(registry, settings, memory=mem)
+    with call_context("CA_in"):
+        ctx = {"pincer_user_id": caller_identity or "+4930111222"}
+        assert await registry.execute("memory_note", {"note": "Rückruf Freitag"}, context=ctx) == "Note stored."
+    assert mem.stored[0]["user_id"] == expected
+
+
+async def test_memory_note_with_nothing_known_is_an_explicit_guest(settings, monkeypatch):
+    from pincer.voice import threads
+
+    monkeypatch.setattr(threads, "get_thread_manager", lambda settings=None: _OwnedThreads(""))
+    mem = _Mem()
+    registry = ToolRegistry()
+    register_call_tools(registry, settings, memory=mem)
+    with call_context("CA_gone"):
+        assert await registry.execute("memory_note", {"note": "x"}) == "Note stored."
+    assert mem.stored[0]["user_id"] == "voice:unknown"

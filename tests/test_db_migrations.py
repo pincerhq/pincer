@@ -600,6 +600,41 @@ def test_voice_threads_schema_is_alembic_managed(tmp_path: Path) -> None:
         con.close()
 
 
+def test_0037_adds_the_thread_owner_and_keeps_existing_threads(tmp_path: Path) -> None:
+    """Issue #253: a thread from before the owner column reads as unowned."""
+    db_path = tmp_path / "pincer.db"
+    cfg = build_config(db_path)
+    command.upgrade(cfg, "0036")
+    thread_id = str(uuid.uuid4())
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "INSERT INTO pincer_call_threads (id, subject, origin, created_at, updated_at) "
+            "VALUES (?, 'Termin', 'user_task', '2026-11-01T00:00:00+00:00', '2026-11-01T00:00:00+00:00')",
+            (thread_id,),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    command.upgrade(cfg, "0037")
+    con = sqlite3.connect(str(db_path))
+    try:
+        owner = con.execute("SELECT owner_user_id FROM pincer_call_threads WHERE id = ?", (thread_id,)).fetchone()
+    finally:
+        con.close()
+    assert owner == ("",)
+
+    command.downgrade(cfg, "0036")
+    con = sqlite3.connect(str(db_path))
+    try:
+        cols = {row[1] for row in con.execute("PRAGMA table_info(pincer_call_threads)").fetchall()}
+        assert con.execute("SELECT COUNT(*) FROM pincer_call_threads").fetchone() == (1,)
+    finally:
+        con.close()
+    assert "owner_user_id" not in cols
+
+
 def test_voice_briefing_schema_is_alembic_managed(tmp_path: Path) -> None:
     db_path = tmp_path / "pincer.db"
     cfg = build_config(db_path)

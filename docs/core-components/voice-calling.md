@@ -573,7 +573,9 @@ with a short "I can't find that out right now".
 
 An **inbound** call from a confirmed phone belongs to that identity: its call
 row, transcript, memory and threads. An outbound call stays with the user who
-placed it, even when the callee is registered. A registered user's write that
+placed it, even when the callee is registered. A call on a thread that already
+has an owner writes its memory notes to that owner (see
+[call threads](#call-threads-sprint-13)). A registered user's write that
 ran without confirmation is listed in the post-call report under "Executed
 autonomously during the call:".
 
@@ -702,6 +704,27 @@ Stand bei Dr. Müller?" is answered by ordinary memory search from any channel;
 the `thread_lookup` tool finds the `thread_id` to pass to the next call. That
 tool is Tier X on calls — the person on the phone must never be able to
 enumerate the user's open matters.
+
+**Whose a thread is.** A thread has an owner, the Pincer identity the matter
+belongs to: the user who placed the call that opened it, or the signed-in user
+who created it through `POST /api/voice/threads`. A thread without one (opened
+by the dashboard or the website demo, or before owners existed) is claimed by
+the first call on it with a known identity; an owner is never replaced. Every
+memory note of a call (the thread note, the post-call outcome and follow-up
+notes, and in-call `memory_note`s) goes to one user, in this order:
+
+1. The thread's owner, whoever is on the line: the practice calling back from
+   an unknown number lands in the owner's memory.
+2. The call's identity: the user who placed it, else a caller whose number is a
+   confirmed phone, else, when nobody is recorded as placing the call, a
+   registered callee (a reminder to the user's own phone).
+3. Outbound calls only: the initiator as tracked (the website demo and the
+   dashboard keep their notes to themselves), then `PINCER_DEFAULT_USER_ID`.
+4. The guest id `voice:<number>`.
+
+An unknown caller with no owned thread is a guest even when
+`PINCER_DEFAULT_USER_ID` is set: a stranger's call does not write into the
+owner's memory. The default-user and guest fallbacks are logged.
 
 ### Conversation analytics — talk ratio & sentiment
 

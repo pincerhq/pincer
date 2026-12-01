@@ -211,10 +211,14 @@ async def _attach_thread(
     number: str,
     contact_name: str,
     language: str,
+    owner_user_id: str,
 ) -> None:
     """Sprint 13 §2/§4: put the new call in its thread, creating the thread for
     a fresh task call. Best effort — thread bookkeeping must never turn a
-    placed call into a reported failure."""
+    placed call into a reported failure.
+
+    ``owner_user_id`` is the Pincer identity that placed the call: it owns a
+    new thread, and claims an existing one that has no owner yet (#253)."""
     from pincer.voice.threads import KIND_ORIGIN, ORIGIN_USER_TASK, get_thread_manager
 
     manager = get_thread_manager(settings)
@@ -226,8 +230,11 @@ async def _attach_thread(
                 primary_number=number,
                 contact_name=contact_name,
                 language=language,
+                owner_user_id=owner_user_id,
             )
             thread_id, kind = thread.thread_id, KIND_ORIGIN
+        else:
+            await manager.claim_owner(thread_id, owner_user_id)
         await manager.attach(call_sid, thread_id, kind or KIND_ORIGIN)
     except Exception:
         logger.exception("Thread attach failed for call %s — the call itself is unaffected", call_sid)
@@ -384,6 +391,7 @@ class _OutboundDial:
             number=self.number,
             contact_name=self.target_name,
             language=self.language,
+            owner_user_id=self.pincer_user_id,
         )
 
         # T1.5: live status updates back to the initiating user (max 3/call)

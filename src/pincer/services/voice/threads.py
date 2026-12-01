@@ -80,6 +80,11 @@ class ThreadsService(DatabaseService):
         async with session_scope(self._url) as session:
             return await ThreadRepository(session).set_fields(thread_id, values)
 
+    async def claim_owner(self, thread_id: str, owner_user_id: str) -> bool:
+        """True when the thread had no owner and now has this one."""
+        async with session_scope(self._url) as session:
+            return await ThreadRepository(session).claim_owner(thread_id, owner_user_id) > 0
+
     async def attach(self, values: dict[str, Any], *, touched_at: str) -> None:
         """Attach a call to a thread: the member row, the call's own columns
         and the thread's activity stamp, together."""

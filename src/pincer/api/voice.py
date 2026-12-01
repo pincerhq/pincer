@@ -1286,8 +1286,11 @@ async def list_threads(
 
 
 @router.post("/threads", response_model=ThreadOut, status_code=201)
-async def create_thread(body: ThreadCreateIn) -> ThreadOut:
-    """Manually open an empty thread (§4.4) — calls are assigned to it after."""
+async def create_thread(body: ThreadCreateIn, identity: OptionalIdentity) -> ThreadOut:
+    """Manually open an empty thread (§4.4) — calls are assigned to it after.
+
+    The signed-in user owns it (#253); with auth disabled it has no owner
+    until a call with a known user claims it."""
     from pincer.voice.threads import ORIGIN_USER_TASK
 
     async with _thread_errors():
@@ -1297,6 +1300,7 @@ async def create_thread(body: ThreadCreateIn) -> ThreadOut:
             primary_number=body.primary_number,
             contact_name=body.contact_name,
             language=body.language,
+            owner_user_id=identity.pincer_user_id if identity is not None else "",
         )
     return _thread_out(thread)
 
