@@ -2051,7 +2051,8 @@ itself before a customer does; nothing here required a customer to notice first.
   free, cancelled or declined don't count, and neither does the event itself
   (its copies on other calendars included). Moving a recurring series checks
   each upcoming occurrence (90 days, up to 25). An update that takes no new
-  time (the same times sent again, or an event only shortened) is not checked.
+  time is not checked: the same times sent again or, for a single event, only
+  shortened. A recurring series is skipped only when its times are unchanged.
 - The check fails closed. If a calendar can't be read completely (an error, more
   than 1000 events, or no answer within 6 seconds on Google), nothing is written
   and the model asks whether to try again or save without a complete check.
