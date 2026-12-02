@@ -20,13 +20,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from pincer.core.log_once import LogOnce
-
-try:  # the Google integration is optional: without it, nothing raises GoogleScopeError
-    from pincer.integrations.google.auth import GoogleScopeError
-
-    _GOOGLE_SCOPE_ERRORS: tuple[type[Exception], ...] = (GoogleScopeError,)
-except ImportError:
-    _GOOGLE_SCOPE_ERRORS = ()
+from pincer.integrations.google.auth import GoogleScopeError
 
 if TYPE_CHECKING:
     from pincer.config import Settings
@@ -378,7 +372,7 @@ def _register_google_workspace(tools: ToolRegistry, report: dict[str, int]) -> N
         _TOKEN_MISSING_LOG.clear()
     # A guard for an eager credentials check: today the scope check runs only in get_credentials(),
     # at tool-call time (GoogleServiceFactory.get), so nothing in this try raises GoogleScopeError.
-    except _GOOGLE_SCOPE_ERRORS as e:  # as repeating as any other failure, but needs no traceback
+    except GoogleScopeError as e:  # as repeating as any other failure, but needs no traceback
         _SCOPE_FAILURE_LOG.log("Google Workspace tools disabled: %s", e)
     except Exception as e:
         _REGISTRATION_FAILURE_LOG.log("Google Workspace tools not loaded: %s", e, exc_info=True)
