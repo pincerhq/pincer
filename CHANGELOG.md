@@ -1357,8 +1357,9 @@ mounting a directory. Install the new `remote-skills` extra
   "bis Donnerstag, den zwölften November", and "на середу", "до четверга". Each
   language pack names the case of every confirmation sentence in
   `ACTION_WHEN_CASES` (replacing `FROM_DAY_CASE`) and the case of a range's last
-  day in `RANGE_END_CASE`. A timed event over several days now names its end
-  too, and a bare date is read as a day, not as midnight.
+  day in `RANGE_END_CASE`. In every language, English included, the confirmation
+  of a timed event over several days now names its end too ("… to Tuesday,
+  November 10 at 10:00 AM until Thursday, November 12 at 4:00 PM").
 - **Unknown `/api/*` paths answer 404 instead of the dashboard page (#382).**
   When the dashboard build is served, its catch-all route answered every unknown
   `GET` with `index.html` and status 200, `/api/*` included. A client calling a

@@ -218,6 +218,13 @@ async def test_verbal_unclear_twice(language):
             {"summary": "X", "start": "2026-11-11T10:00:00+01:00"},
             "den Termin „X“ am Mittwoch, dem elften November um zehn Uhr eintragen",
         ),
+        (  # over the clock change: the end is spoken in the call's zone (Berlin), not at the start's offset
+            "de",
+            "google__create_event",
+            {"summary": "X", "start": "2026-10-24T10:00:00+02:00", "end": "2026-10-26T16:00:00+01:00"},
+            "den Termin „X“ am Samstag, dem vierundzwanzigsten Oktober um zehn Uhr bis Montag, den "
+            "sechsundzwanzigsten Oktober um sechzehn Uhr eintragen",
+        ),
         (
             "de",
             "google__update_event",

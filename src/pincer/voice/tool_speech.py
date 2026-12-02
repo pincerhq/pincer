@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from pincer.core.clock import load_zone
 from pincer.integrations.google.calendar_tz import is_date_only, localize_bound
 from pincer.voice.prompts import get_prompt
 
@@ -36,6 +37,8 @@ logger = logging.getLogger(__name__)
 ISO_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
 RAW_DATA_RE = re.compile(r"[{}]|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
 _RANGE_JOINERS = {"de": " bis ", "uk": " до ", "en": " to "}
+# Before the end of a timed event: "move … to Tuesday … to Thursday" would be ambiguous in English.
+_TIMED_END_JOINERS = {**_RANGE_JOINERS, "en": " until "}
 
 # Tool results whose first line starts like this are failures.
 _ERROR_PREFIXES = ("error", "[error", "failed", "exception")
@@ -475,9 +478,10 @@ def render_duplicate(language: str) -> str:
 # ── Action description for VERIFY_ACTION ─────────────────────────────
 
 
-def describe_action(tool_name: str, args: dict[str, Any] | None, language: str) -> str:
+def describe_action(tool_name: str, args: dict[str, Any] | None, language: str, zone: ZoneInfo | None = None) -> str:
     """The exact commitment spoken before a write: 'den Termin Beratung am
-    Dienstag, dem achtzehnten August um vierzehn Uhr eintragen'."""
+    Dienstag, dem achtzehnten August um vierzehn Uhr eintragen'. On a call, ``zone`` is the call's zone;
+    a ``timezone`` in ``args`` wins over it, as it does in the calendar tools."""
     args = args or {}
     table = get_prompt("ACTION_DESCRIPTIONS", language) or {}
     start = parse_iso(args.get("start"))
@@ -487,16 +491,14 @@ def describe_action(tool_name: str, args: dict[str, Any] | None, language: str) 
     key = f"{tool_name}.from_day" if new_first_day else tool_name
     template = str(table.get(key) or table.get(tool_name) or table.get("default") or "{tool}")
     case = _when_case(key, language)
+    when: str | None
     if start is None:
-        when = _spoken_fallback_when(args, language, case)
+        when = ""  # the calendar tools take a date only as start/end
     elif new_first_day:
-        try:
-            when = spoken_datetime(start, language, include_time=False, case=case)
-        except ValueError:
-            # A broken pack constant must not break the call turn. The from-day sentence puts the date after a
-            # case-bearing "am"/"у", so a nominative date there is ungrammatical: use the generic move sentence,
-            # in its own case.
-            logger.exception("Date case %r for %r cannot be rendered in %s", case, key, language)
+        when = _date_in_case(start, language, case, include_time=False)
+        if when is None:
+            # The from-day sentence puts the date after a case-bearing "am"/"у", so a nominative date there is
+            # ungrammatical: use the generic move sentence, in its own case.
             template = str(table.get(tool_name) or table.get("default") or "{tool}")
             when = _spoken_date(start, language, _when_case(tool_name, language), include_time=False)
     elif all_day:
@@ -504,7 +506,8 @@ def describe_action(tool_name: str, args: dict[str, Any] | None, language: str) 
         when = _spoken_all_day(start, end, language, case)
     else:
         end = parse_iso(args.get("end")) if not _is_date_only(args.get("end")) else None
-        when = _spoken_timed(start, end, language, case)
+        own_zone = load_zone(str(args.get("timezone") or ""))
+        when = _spoken_timed(start, end, language, case, own_zone or zone)
     title = str(args.get("summary") or args.get("title") or "").strip()
     text = str(args.get("text") or args.get("message") or "").strip()
     note = str(args.get("note") or args.get("content") or text).strip()
@@ -538,18 +541,20 @@ def _range_end_case(language: str) -> GrammaticalCase:
     return get_prompt("RANGE_END_CASE", language) or "nominative"
 
 
-def _spoken_date(dt: datetime, language: str, case: GrammaticalCase, *, include_time: bool = True) -> str:
-    """``dt`` in ``case``. A broken pack constant must not break the call turn: a case the language can't
-    render is logged and this one date is spoken in the nominative."""
+def _date_in_case(dt: datetime, language: str, case: GrammaticalCase, *, include_time: bool = True) -> str | None:
+    """``dt`` in ``case``, or None (logged) when the language can't render it: a broken pack constant must
+    not break the call turn."""
     try:
         return spoken_datetime(dt, language, include_time=include_time, case=case)
     except ValueError:
         logger.exception("Date case %r cannot be rendered in %s", case, language)
-        return spoken_datetime(dt, language, include_time=include_time)
+        return None
 
 
-def _range_phrase(first: str, last: str, language: str) -> str:
-    return first + _RANGE_JOINERS.get(_lang(language), " to ") + last
+def _spoken_date(dt: datetime, language: str, case: GrammaticalCase, *, include_time: bool = True) -> str:
+    """``dt`` in ``case``, or in the nominative when the language can't render that case."""
+    spoken = _date_in_case(dt, language, case, include_time=include_time)
+    return spoken if spoken is not None else spoken_datetime(dt, language, include_time=include_time)
 
 
 def _spoken_all_day(first: datetime, end: datetime | None, language: str, case: GrammaticalCase) -> str:
@@ -559,27 +564,36 @@ def _spoken_all_day(first: datetime, end: datetime | None, language: str, case: 
     days = _spoken_date(first, language, case, include_time=False)
     if last.date() != first.date():
         last_day = _spoken_date(last, language, _range_end_case(language), include_time=False)
-        days = _range_phrase(days, last_day, language)
+        days += _RANGE_JOINERS.get(_lang(language), " to ") + last_day
     return _tpl("when.all_day", language).format(days=days)
 
 
-def _spoken_timed(start: datetime, end: datetime | None, language: str, case: GrammaticalCase) -> str:
-    """A timed event: its start, and its end too when that falls on a later day ("Tuesday at 10:00 AM to
+def _spoken_timed(
+    start: datetime, end: datetime | None, language: str, case: GrammaticalCase, zone: ZoneInfo | None
+) -> str:
+    """A timed event: its start, and its end too when that falls on a later day ("Tuesday at 10:00 AM until
     Thursday at 4:00 PM"), since a start alone would hide that the event runs over several days. A same-day
-    end stays unsaid, as before."""
+    end stays unsaid."""
     when = _spoken_date(start, language, case)
+    end = _on_starts_clock(start, end, zone) if end is not None else None
     if end is not None and end.date() > start.date():
-        when = _range_phrase(when, _spoken_date(end, language, _range_end_case(language)), language)
+        joiner = _TIMED_END_JOINERS.get(_lang(language), " until ")
+        when += joiner + _spoken_date(end, language, _range_end_case(language))
     return when
 
 
-def _spoken_fallback_when(args: dict[str, Any], language: str, case: GrammaticalCase) -> str:
-    """A date under another argument name. A bare date names the day, not its midnight."""
-    for key in ("when", "date", "time", "datetime"):
-        dt = parse_iso(args.get(key))
-        if dt is not None:
-            return _spoken_date(dt, language, case, include_time=not _is_date_only(args.get(key)))
-    return ""
+def _on_starts_clock(start: datetime, end: datetime, zone: ZoneInfo | None) -> datetime | None:
+    """``end`` on the wall clock ``start`` is spoken in, so the two can be compared and said together.
+
+    A start in ``zone`` puts the end in ``zone`` as well: its offset may differ by then (a clock change). A
+    start in another offset keeps that offset. None when only one of them has an offset and no zone is known."""
+    if zone is not None:
+        start, end = (t if t.tzinfo else t.replace(tzinfo=zone) for t in (start, end))
+        if start.utcoffset() == start.astimezone(zone).utcoffset():
+            return end.astimezone(zone)
+    if start.tzinfo and end.tzinfo:
+        return end.astimezone(start.tzinfo)
+    return None if start.tzinfo or end.tzinfo else end
 
 
 __all__ = [

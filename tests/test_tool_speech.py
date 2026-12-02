@@ -13,6 +13,18 @@ FREEBUSY = (
     "    2026-08-18T15:00:00+02:00 → 2026-08-18T16:00:00+02:00"
 )
 ARGS = {"emails": "primary", "time_min": "2026-08-18T08:00:00+02:00", "time_max": "2026-08-18T18:00:00+02:00"}
+# Sunday 2026-11-08 to Sunday 2026-11-15, by day of month: the uk weekday in the accusative and the
+# genitive, the German weekday and the ordinal after "dem"/"den".
+_DAYS = {
+    8: ("неділю", "неділі", "Sonntag", "achten"),
+    9: ("понеділок", "понеділка", "Montag", "neunten"),
+    10: ("вівторок", "вівторка", "Dienstag", "zehnten"),
+    11: ("середу", "середи", "Mittwoch", "elften"),
+    12: ("четвер", "четверга", "Donnerstag", "zwölften"),
+    13: ("п'ятницю", "п'ятниці", "Freitag", "dreizehnten"),
+    14: ("суботу", "суботи", "Samstag", "vierzehnten"),
+    15: ("неділю", "неділі", "Sonntag", "fünfzehnten"),
+}
 
 
 @pytest.mark.parametrize("language", ["en", "de", "uk"])
@@ -249,20 +261,6 @@ def test_every_template_that_speaks_a_date_has_a_case(language):
     assert set(pack.ACTION_WHEN_CASES) == with_date
 
 
-# Sunday 2026-11-08 to Sunday 2026-11-15, by day of month: the uk weekday in the accusative and the
-# genitive, the German weekday and the ordinal after "dem"/"den".
-_DAYS = {
-    8: ("неділю", "неділі", "Sonntag", "achten"),
-    9: ("понеділок", "понеділка", "Montag", "neunten"),
-    10: ("вівторок", "вівторка", "Dienstag", "zehnten"),
-    11: ("середу", "середи", "Mittwoch", "elften"),
-    12: ("четвер", "четверга", "Donnerstag", "zwölften"),
-    13: ("п'ятницю", "п'ятниці", "Freitag", "dreizehnten"),
-    14: ("суботу", "суботи", "Samstag", "vierzehnten"),
-    15: ("неділю", "неділі", "Sonntag", "fünfzehnten"),
-}
-
-
 @pytest.mark.parametrize("day", range(9, 16))
 def test_create_and_update_confirmations_read_naturally_on_every_weekday(day):
     """#434: after "на" a Ukrainian weekday is accusative ("на середу") and after "до" genitive ("до середи");
@@ -384,7 +382,7 @@ def test_a_broken_range_end_case_speaks_only_the_last_day_in_the_nominative(
     [
         (
             "en",
-            "move the appointment 'X' to Tuesday, November 10 at 10:00 AM to Thursday, November 12 at 4:00 PM",
+            "move the appointment 'X' to Tuesday, November 10 at 10:00 AM until Thursday, November 12 at 4:00 PM",
             "move the appointment 'X' to Tuesday, November 10 at 10:00 AM",
         ),
         (
@@ -411,18 +409,45 @@ def test_a_timed_event_over_several_days_names_its_end(language, several_days, s
 
 
 @pytest.mark.parametrize(
-    ("language", "spoken"),
+    ("start", "end", "zone", "spoken_end"),
     [
-        ("en", "create the appointment 'X' on Wednesday, November 11"),
-        ("de", "den Termin „X“ am Mittwoch, dem elften November eintragen"),
-        ("uk", "створю зустріч 'X' на середу, 11 листопада"),
+        # 30 minutes, in two offsets: one evening on the start's clock.
+        ("2026-11-10T23:00:00-05:00", "2026-11-11T04:30:00+00:00", None, ""),
+        ("2026-11-10T23:00:00-05:00", "2026-11-11T04:30:00+00:00", "Europe/Berlin", ""),
+        # Over several days, the end given in UTC: spoken on the start's clock.
+        ("2026-11-10T10:00:00+01:00", "2026-11-12T15:00:00Z", None, " until Thursday, November 12 at 4:00 PM"),
+        # Over the clock change (2026-10-25) the zone's offset differs at the end: still 4 PM in Berlin.
+        (
+            "2026-10-24T10:00:00+02:00",
+            "2026-10-26T16:00:00+01:00",
+            "Europe/Berlin",
+            " until Monday, October 26 at 4:00 PM",
+        ),
+        # Only one offset: the other time is in the call's zone; without a zone the two can't be compared.
+        ("2026-11-10T10:00:00", "2026-11-12T15:00:00Z", "Europe/Berlin", " until Thursday, November 12 at 4:00 PM"),
+        ("2026-11-10T10:00:00", "2026-11-12T15:00:00Z", None, ""),
     ],
 )
-def test_a_bare_date_under_another_name_names_the_day_not_its_midnight(language, spoken):
-    """#434 review: {"date": "2026-11-11"} without a start used to be spoken as "о 00:00" / "um null Uhr"."""
-    assert ts.describe_action("google__create_event", {"summary": "X", "date": "2026-11-11"}, language) == spoken
-    timed = {"summary": "X", "when": "2026-11-11T10:00:00+01:00"}
-    assert ts.describe_action("google__create_event", timed, language).startswith(spoken.removesuffix(" eintragen"))
+def test_a_timed_end_is_compared_and_spoken_on_the_starts_clock(start, end, zone, spoken_end):
+    """PR #455 review: comparing wall-clock dates across offsets made a 30-minute event span two days."""
+    from zoneinfo import ZoneInfo
+
+    args = {"summary": "X", "start": start, "end": end}
+    alone = ts.describe_action("google__create_event", {"summary": "X", "start": start}, "en")
+
+    call_zone = ZoneInfo(zone) if zone else None
+    assert ts.describe_action("google__create_event", args, "en", call_zone) == alone + spoken_end
+
+
+def test_a_timezone_the_model_named_wins_over_the_calls_zone():
+    """The calendar tools read and store the times in ``timezone`` when it is given."""
+    from zoneinfo import ZoneInfo
+
+    args = {"summary": "X", "start": "2026-10-24T10:00:00-04:00", "end": "2026-11-02T16:00:00-05:00"}
+    spoken = ts.describe_action(
+        "google__create_event", {**args, "timezone": "America/New_York"}, "en", ZoneInfo("Europe/Berlin")
+    )
+    assert spoken.endswith(" until Monday, November 2 at 4:00 PM")
 
 
 def test_spoken_datetime_forms():

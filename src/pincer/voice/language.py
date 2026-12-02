@@ -13,7 +13,11 @@ from typing import Any, Literal
 
 DEFAULT_LANGUAGE = "en"
 
-# The grammatical case a spoken date is rendered in, set by the sentence around it.
+# The grammatical case a spoken date is rendered in, set by the sentence around it. Not every language
+# renders every case; one it lacks raises ValueError (tool_speech.spoken_datetime):
+#   de: nominative, dative, accusative
+#   uk: nominative, accusative, genitive
+#   en: dates have no case, so any value gives the same text
 GrammaticalCase = Literal["nominative", "dative", "accusative", "genitive"]
 KNOWN_LANGUAGES = ("en", "de", "uk")
 
