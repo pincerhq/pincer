@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
 
+    from pincer.voice.engine import CallState
+
 logger = logging.getLogger(__name__)
 
 STAGE_DIALING = "dialing"
@@ -43,6 +45,13 @@ OUTCOME_VOICEMAIL = "voicemail"
 OUTCOME_FAILED = "failed"
 OUTCOME_CANCELED = "canceled"
 OUTCOME_INTERRUPTED = "interrupted"
+# The failure codes (`FailureCode` values) that say why nobody was reached.
+_NOT_CONNECTED_CODE_BY_FAILURE = {
+    "busy": OUTCOME_BUSY,
+    "no_answer": OUTCOME_NO_ANSWER,
+    "voicemail": OUTCOME_VOICEMAIL,
+    "canceled": OUTCOME_CANCELED,
+}
 
 # How long a call may ring before it is answered or given up: added to
 # `voice_max_call_duration` for the window `hydrate()` reloads.
@@ -83,6 +92,8 @@ class _OutboundCallInfo:
     tool_grants: frozenset[str] = frozenset()
     # Reloaded from its origin row after a restart: any live state it had is gone.
     restored: bool = False
+    # When the call was placed (ISO).
+    placed_at: str = ""
     notified_stages: set[str] = field(default_factory=set)
 
 
@@ -152,6 +163,7 @@ def register_outbound_call(
         pincer_user_id=pincer_user_id,
         session_key=session_key,
         tool_grants=frozenset(tool_grants or ()),
+        placed_at=datetime.now(UTC).isoformat(),
     )
     while len(_outbound_calls) > _MAX_TRACKED:
         _outbound_calls.pop(next(iter(_outbound_calls)), None)
@@ -182,7 +194,7 @@ async def track_outbound_call(call_sid: str, user_id: str, **fields: Any) -> Non
                 "target_name": info.target_name,
                 "purpose": info.purpose,
                 "instructions": info.instructions,
-                "created_at": datetime.now(UTC).isoformat(),
+                "created_at": info.placed_at,
             }
         )
     except Exception:
@@ -298,18 +310,32 @@ async def notify_connected(call_sid: str) -> bool:
     return await notify_stage(call_sid, STAGE_CONNECTED, "📞 Connected")
 
 
-async def notify_ended(call_sid: str, outcome: str = "", *, outcome_code: str = "") -> bool:
-    """Final status — always sent exactly once, including on failure paths."""
+async def notify_ended(
+    call_sid: str,
+    outcome: str = "",
+    *,
+    outcome_code: str = "",
+    failure_code: str = "",
+    ended_at: datetime | None = None,
+    state: CallState | None = None,
+) -> bool:
+    """Final status of a call that gets no post-call report — always sent
+    exactly once, including on failure paths.
+
+    Its call row is written if it has none: from `state`, or from
+    `failure_code` and `ended_at` when the call has no state.
+    """
     text = f"📞 Call ended — {outcome}" if outcome else "📞 Call ended — preparing summary"
-    return await finalize_report(call_sid, text, outcome_code)
+    return await _finalize_without_pipeline(
+        call_sid, text, outcome_code, failure_code=failure_code, ended_at=ended_at, state=state
+    )
 
 
 def _not_connected_code(provider_status: str, failure_code: str) -> str:
     """Why nobody was reached, when Twilio's status or the failure code says ("" otherwise)."""
     if provider_status in (OUTCOME_BUSY, OUTCOME_NO_ANSWER, OUTCOME_FAILED, OUTCOME_CANCELED):
         return provider_status
-    by_code = {"busy": OUTCOME_BUSY, "no_answer": OUTCOME_NO_ANSWER, "voicemail": OUTCOME_VOICEMAIL}
-    return by_code.get(failure_code, "")
+    return _NOT_CONNECTED_CODE_BY_FAILURE.get(failure_code, "")
 
 
 def outcome_code_for(provider_status: str = "", failure_code: str = "") -> str:
@@ -490,6 +516,7 @@ def _info_from_row(row: dict[str, Any]) -> _OutboundCallInfo:
         pincer_user_id=str(row.get("pincer_user_id") or ""),
         session_key=str(row.get("session_key") or ""),
         restored=True,
+        placed_at=str(row.get("created_at") or ""),
     )
 
 
@@ -554,12 +581,108 @@ def interrupted_report(call_sid: str) -> str:
     return str(get_prompt("CALL_INTERRUPTED_REPORT", language)).format(target=target or "unknown")
 
 
-async def finalize_interrupted(call_sid: str) -> bool:
+async def _finalize_without_pipeline(
+    call_sid: str,
+    text: str,
+    outcome_code: str,
+    *,
+    failure_code: str = "",
+    ended_at: datetime | None = None,
+    state: CallState | None = None,
+) -> bool:
+    """Deliver the final report of a call the post-call pipeline did not report.
+
+    The pipeline writes a call's row and links the report to its thread.
+    Without it both happen here, or the thread would show the call as purged,
+    with no status (issue #438). No row, no link.
+    """
+    info = await ensure_tracked(call_sid)
+    if (
+        info is not None
+        and (state is not None or failure_code)
+        and await _ensure_row(call_sid, info, failure_code, ended_at, state)
+    ):
+        text = await _link_to_thread(call_sid, text, info.language)
+    return await finalize_report(call_sid, text, outcome_code)
+
+
+def _ended_state(call_sid: str, info: _OutboundCallInfo, failure_code: str, ended_at: datetime | None) -> CallState:
+    """The state of a call that has none here, as far as its origin tells:
+    what `history_row` needs. An unknown end is the start, as in
+    `CallRepository.close_open`: no duration rather than the downtime's."""
+    from pincer.voice.engine import CallDirection, CallState
+
+    ended = _utc(ended_at)
+    placed_at = _utc(info.placed_at) or ended or datetime.now(UTC)
+    return CallState(
+        call_sid=call_sid,
+        direction=CallDirection.OUTBOUND,
+        caller_number=info.target_number,  # as the engine registers an outbound call
+        target_number=info.target_number,
+        language=info.language,
+        engine_type="",
+        pincer_user_id=info.pincer_user_id,
+        started_at=placed_at,
+        # Twilio's clock counts whole seconds: never before the start.
+        ended_at=max(placed_at, ended or placed_at),
+        metadata={"failure_code": failure_code},
+    )
+
+
+def _utc(moment: datetime | str | None) -> datetime | None:
+    """A stored or reported time in UTC; None when there is none, or it is unreadable."""
+    if not moment:
+        return None
+    try:
+        parsed = datetime.fromisoformat(moment) if isinstance(moment, str) else moment
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except (AttributeError, TypeError, ValueError):
+        logger.warning("Unreadable call time %r", moment)
+        return None
+
+
+async def _ensure_row(
+    call_sid: str, info: _OutboundCallInfo, failure_code: str, ended_at: datetime | None, state: CallState | None
+) -> bool:
+    """Write the ended call's row unless it has one; whether it has one now.
+    Best effort throughout: the report matters more than the row."""
+    service = await _store()
+    if service is None:
+        return False
+    try:
+        ended = state or _ended_state(call_sid, info, failure_code, ended_at)
+        await service.add_ended_call(ended.history_row())
+    except Exception:
+        logger.warning("Call row not stored [%s]", call_sid, exc_info=True)
+        return False
+    return True
+
+
+async def _link_to_thread(call_sid: str, text: str, language: str) -> str:
+    """The report with its thread's header and link; unchanged when the call has no thread."""
+    from pincer.voice.threads import get_thread_manager
+
+    try:
+        return await get_thread_manager().decorate_call_report(call_sid, text, language)
+    except Exception:
+        logger.warning("Thread of call %s not found for its report", call_sid, exc_info=True)
+        return text
+
+
+async def finalize_interrupted(call_sid: str, ended_at: datetime | None = None) -> bool:
     """Finalize a call whose live state was lost to a restart."""
-    return await finalize_report(call_sid, interrupted_report(call_sid), OUTCOME_INTERRUPTED)
+    from pincer.observability.failure_codes import FailureCode
+
+    return await _finalize_without_pipeline(
+        call_sid,
+        interrupted_report(call_sid),
+        OUTCOME_INTERRUPTED,
+        failure_code=str(FailureCode.SHUTDOWN),
+        ended_at=ended_at,
+    )
 
 
-async def finalize_not_connected(call_sid: str, status: str) -> bool:
+async def finalize_not_connected(call_sid: str, status: str, ended_at: datetime | None = None) -> bool:
     """Finalize a call Twilio reports as never connected (busy, no-answer, …)."""
     from pincer.observability.failure_codes import NOT_CONNECTED_STATUS
     from pincer.voice.outcome import render_not_connected_report
@@ -567,15 +690,16 @@ async def finalize_not_connected(call_sid: str, status: str) -> bool:
     info = _outbound_calls.get(call_sid)
     language = info.language if info else ""
     target = (info.target_name or info.target_number) if info else ""
-    report = render_not_connected_report(
-        target or "unknown", call_sid, str(NOT_CONNECTED_STATUS[status]), language, status
+    failure_code = str(NOT_CONNECTED_STATUS[status])
+    report = render_not_connected_report(target or "unknown", call_sid, failure_code, language)
+    return await _finalize_without_pipeline(
+        call_sid, report, outcome_code_for(status), failure_code=failure_code, ended_at=ended_at
     )
-    return await finalize_report(call_sid, report, outcome_code_for(status))
 
 
 async def reconcile(
     call_sids: list[str],
-    fetch_status: Callable[[str], Awaitable[str]],
+    fetch_end: Callable[[str], Awaitable[tuple[str, datetime | None]]],
     has_live_state: Callable[[str], bool],
     *,
     timeout: float = RECONCILE_TIMEOUT_S,
@@ -593,7 +717,7 @@ async def reconcile(
     the startup path. Calls not reached in time wait for their /status.
     """
     try:
-        await asyncio.wait_for(_reconcile(call_sids, fetch_status, has_live_state), timeout)
+        await asyncio.wait_for(_reconcile(call_sids, fetch_end, has_live_state), timeout)
     except TimeoutError:
         logger.warning("Reconciling reloaded calls timed out — the rest wait for their /status callback")
     except Exception:
@@ -602,7 +726,7 @@ async def reconcile(
 
 async def _reconcile(
     call_sids: list[str],
-    fetch_status: Callable[[str], Awaitable[str]],
+    fetch_end: Callable[[str], Awaitable[tuple[str, datetime | None]]],
     has_live_state: Callable[[str], bool],
 ) -> None:
     from pincer.observability.failure_codes import NOT_CONNECTED_STATUS
@@ -611,7 +735,7 @@ async def _reconcile(
         if call_sid not in _outbound_calls or has_live_state(call_sid):
             continue
         try:
-            status = await fetch_status(call_sid)
+            status, ended_at = await fetch_end(call_sid)
         except Exception:
             logger.info("Status of reloaded call %s unknown — leaving it to /status", call_sid, exc_info=True)
             continue
@@ -619,9 +743,11 @@ async def _reconcile(
         # finalization after it claimed the report but before it sent it, or
         # the report would be marked delivered and never go out.
         if status in NOT_CONNECTED_STATUS:
-            await asyncio.shield(_spawn(finalize_not_connected(call_sid, status), name=f"reconcile-{call_sid}"))
+            await asyncio.shield(
+                _spawn(finalize_not_connected(call_sid, status, ended_at), name=f"reconcile-{call_sid}")
+            )
         elif status == "completed":
-            await asyncio.shield(_spawn(finalize_interrupted(call_sid), name=f"reconcile-{call_sid}"))
+            await asyncio.shield(_spawn(finalize_interrupted(call_sid, ended_at), name=f"reconcile-{call_sid}"))
 
 
 def _reset_for_tests() -> None:

@@ -34,6 +34,15 @@ Status any time: `pincer voice ops slo` or `GET /api/ops/slo`.
 
 Everything else is ours: transport, media, model, tools, our own bugs.
 
+**Calls that crossed a restart** are in this SLI. They are read from
+`pincer_voice_calls`, and since #438 a call that was still ringing when Pincer
+went down gets its row there too. Busy and unanswered ones are excluded like any
+other; one that was cut off is `shutdown` and burns budget, the same as a call
+ended by a deploy drain or left open by a crash: the restart is ours. The row is
+all such a call has. It gets no `call_analytics` row and is not folded into its
+thread's summary, and its telemetry row is never closed, so `/api/telephony`
+does not show how it ended.
+
 **Error budget.** 1% of eligible attempts. Over a month with 1,000 eligible
 attempts, 10 may fail before the SLO is missed.
 
@@ -43,8 +52,9 @@ pickup, were recorded as `none` (completed), and voicemail detected after
 pickup as `callee_hangup`. So `call_success_rate` read high, and so did the
 call-attempt SLI, which counted the `none` rows as successes. After the fix, busy,
 no-answer and voicemail calls (early or late) leave the SLI denominator, so late
-voicemail stops burning budget. Failed and cancelled calls are `call_setup`,
-which is ours, so they now count against the SLI and burn budget. Expect
+voicemail stops burning budget. Failed calls are `call_setup` and cancelled ones
+`canceled` (`call_setup` before #438). Both are ours, so they now count against
+the SLI and burn budget. Expect
 `call_success_rate` to drop by the share of calls that never connected. The SLI
 goes down with the failed / cancelled calls and up with each late voicemail that
 leaves the denominator; `reclassify` prints the net before → after. That is the

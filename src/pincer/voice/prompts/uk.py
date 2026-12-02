@@ -528,6 +528,7 @@ CALL_NOT_CONNECTED_REASONS = {
     "busy": "лінія була зайнята",
     "no_answer": "немає відповіді",
     "call_setup": "не вдалося здійснити дзвінок",
+    "canceled": "дзвінок було скасовано",
     "voicemail": "виявлено автовідповідач, повідомлення не залишено",
     "shutdown": "асистента було перезапущено, перш ніж хтось відповів",
     "stuck": "дзвінок дзвонив довше за ліміт часу і був завершений",
@@ -536,9 +537,6 @@ CALL_NOT_CONNECTED_REASONS = {
     # Any other code: never fall back to the English operator text.
     "_other": "дзвінок завершився, перш ніж хтось відповів",
 }
-# Provider statuses whose text is more specific than their code's: `canceled`
-# shares `call_setup` with `failed`, but nothing failed.
-CALL_NOT_CONNECTED_STATUS_REASONS = {"canceled": "дзвінок було скасовано"}
 
 # Report line when the post-call appointment chain crashed.
 APPOINTMENT_POSTCALL_FAILED = (

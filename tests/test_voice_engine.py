@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -240,6 +241,7 @@ async def test_fetch_call_status_asks_twilio_on_the_shared_session(mock_settings
     from voice_harness.transport_fakes import FakeTwilio, install_fake_twilio
 
     clients: list[FakeTwilio] = []
+    ended = datetime(2026, 12, 2, 10, 0, 20, tzinfo=UTC)
 
     class Twilio(FakeTwilio):
         def __init__(self, *args, **kwargs):
@@ -248,12 +250,12 @@ async def test_fetch_call_status_asks_twilio_on_the_shared_session(mock_settings
 
         async def request(self, op, params):
             await super().request(op, params)
-            return SimpleNamespace(status="In-Progress")
+            return SimpleNamespace(status="In-Progress", end_time=ended)
 
     install_fake_twilio(monkeypatch, Twilio)
     engine = engine_cls(mock_settings)
     assert await engine.fetch_call_status("CAx") == "in-progress"
-    await engine.fetch_call_status("CAx")
+    assert await engine.fetch_call_end("CAx") == ("in-progress", ended)
     assert len(clients) == 1
     assert clients[0].requests == [("fetch", {"sid": "CAx"}), ("fetch", {"sid": "CAx"})]
 

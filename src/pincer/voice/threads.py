@@ -210,7 +210,8 @@ class ThreadCall:
 
 @dataclass
 class ThreadUpdate:
-    """What `update_after_call` did — the post-call report renders from this."""
+    """A call's place in its thread and what `update_after_call` changed — the
+    post-call report renders from this."""
 
     thread: Thread
     call_index: int = 1
@@ -939,16 +940,31 @@ class ThreadManager:
                 logger.warning("Thread %s owner not claimed", thread_id, exc_info=True)
         await self._write_thread_note(thread, note_user)
 
-        members = await self.calls(thread_id)
-        index = next((i for i, c in enumerate(members, start=1) if c.call_sid == call_sid), len(members))
+        index, total = await self._position(call_sid, thread_id)
         return ThreadUpdate(
             thread=thread,
             call_index=index,
-            call_total=len(members),
+            call_total=total,
             commitments_changed=changed,
             resolved_now=resolved_now,
             summary_failed=failed,
         )
+
+    async def decorate_call_report(self, call_sid: str, report: str, language: str = "") -> str:
+        """`decorate_report` for a call that is not folded into its thread,
+        because no post-call pipeline ran for it. Unchanged when it is threadless."""
+        thread = await self.get(await self.thread_for_call(call_sid))
+        if thread is None:
+            return report
+        index, total = await self._position(call_sid, thread.thread_id)
+        update = ThreadUpdate(thread=thread, call_index=index, call_total=total)
+        return decorate_report(report, update, self._settings, language)
+
+    async def _position(self, call_sid: str, thread_id: str) -> tuple[int, int]:
+        """(the call's 1-based place in its thread, the thread's number of calls)"""
+        members = await self.calls(thread_id)
+        index = next((i for i, c in enumerate(members, start=1) if c.call_sid == call_sid), len(members))
+        return index, len(members)
 
     @staticmethod
     def _thread_note_user(thread: Thread, note_user: NoteUser, previous: Sequence[Any]) -> str:
@@ -1199,9 +1215,13 @@ _REPORT_STRINGS: dict[str, dict[str, str]] = {
 
 
 def thread_deep_link(settings: Any, thread_id: str) -> str:
-    """Dashboard URL for a thread, or the bare id when no dashboard is configured."""
+    """The web app's page for a thread, or the bare id when no dashboard is configured.
+
+    `/telephony/threads/{id}` is a route of the web app, not of this API, whose
+    own thread endpoints are under `/api/voice/threads`.
+    """
     base = str(getattr(settings, "dashboard_url", "") or "").strip().rstrip("/")
-    return f"{base}/voice/threads/{thread_id}" if base.startswith("http") else thread_id
+    return f"{base}/telephony/threads/{thread_id}" if base.startswith("http") else thread_id
 
 
 def decorate_report(report: str, update: ThreadUpdate | None, settings: Any = None, language: str = "") -> str:

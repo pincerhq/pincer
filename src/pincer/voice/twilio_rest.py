@@ -103,9 +103,14 @@ class TwilioRest:
 
     async def fetch_call_status(self, call_sid: str, *, timeout: float = REQUEST_TIMEOUT_S) -> str:
         """Twilio's current status of the call (``in-progress``, ``completed``, …)."""
+        status, _ended_at = await self.fetch_call_end(call_sid, timeout=timeout)
+        return status
+
+    async def fetch_call_end(self, call_sid: str, *, timeout: float = REQUEST_TIMEOUT_S) -> tuple[str, datetime | None]:
+        """The call's current status, and when it ended if Twilio says."""
         client = await self._get()
         call = await asyncio.wait_for(client.calls(call_sid).fetch_async(), timeout)
-        return str(getattr(call, "status", "") or "").lower()
+        return str(getattr(call, "status", "") or "").lower(), getattr(call, "end_time", None)
 
     async def create_call(self, **kwargs: Any) -> Any:
         """Raises `DialOutcomeUnknown` when Twilio may have placed the call anyway."""

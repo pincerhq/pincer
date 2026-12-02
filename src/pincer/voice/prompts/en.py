@@ -521,6 +521,7 @@ CALL_NOT_CONNECTED_REASONS = {
     "busy": "the line was busy",
     "no_answer": "no answer",
     "call_setup": "the call could not be placed",
+    "canceled": "the call was canceled",
     "voicemail": "voicemail detected, no message left",
     "shutdown": "the assistant was restarted before anyone answered",
     "stuck": "the call rang past its time limit and was ended",
@@ -529,9 +530,6 @@ CALL_NOT_CONNECTED_REASONS = {
     # Any other code: never fall back to the English operator text.
     "_other": "the call ended before anyone answered",
 }
-# Provider statuses whose text is more specific than their code's: `canceled`
-# shares `call_setup` with `failed`, but nothing failed.
-CALL_NOT_CONNECTED_STATUS_REASONS = {"canceled": "the call was canceled"}
 
 # Report line when the post-call appointment chain crashed.
 APPOINTMENT_POSTCALL_FAILED = "⚠️ Post-call appointment processing failed — please check the calendar manually."

@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import aiosqlite
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -23,8 +27,10 @@ from voice_harness.settings import apply_test_paths
 from pincer.channels.phone_calls import VoiceChannel
 from pincer.observability.failure_codes import FailureCode
 from pincer.voice import status_notify
+from pincer.voice import threads as th
 from pincer.voice.briefing import CallBriefing
 from pincer.voice.engine import CallDirection, CallState, ConversationRelayEngine, set_end_cause
+from pincer.voice.outbound import _attach_thread
 from pincer.voice.outcome import not_connected_reason, render_not_connected_report
 from pincer.voice.postcall import PostCallProcessor
 from pincer.voice.state_machine import CallPhase, CallStateMachine
@@ -117,7 +123,7 @@ async def rig(tmp_path, monkeypatch, fake_twilio_rest):
         ("busy", FailureCode.BUSY),
         ("no-answer", FailureCode.NO_ANSWER),
         ("failed", FailureCode.CALL_SETUP),
-        ("canceled", FailureCode.CALL_SETUP),
+        ("canceled", FailureCode.CANCELED),
     ],
 )
 async def test_not_connected_status_sets_failure_code(rig, status, expected):
@@ -414,25 +420,302 @@ async def test_not_connected_report(rig, monkeypatch, language, expected):
 
 
 async def test_canceled_report_says_canceled_not_unplaced(rig):
-    """`canceled` shares `call_setup` with `failed`; the user is told which."""
+    """A canceled call is not reported or stored as one that could not be placed."""
     rig.with_post_call()
     state = await rig.dial("CA_cancel")
     await rig.post("status", CallSid="CA_cancel", CallStatus="canceled")
     await rig.settle()
 
-    assert state.metadata["failure_code"] == "call_setup"
+    assert state.metadata["failure_code"] == "canceled"
     report = "\n".join(rig.sent)
     assert f"📞 Couldn't reach {TARGET} — the call was canceled." in report
     assert "could not be placed" not in report
+
+
+@pytest.fixture
+def thread_manager(rig):
+    rig.settings.dashboard_url = "https://pincer.test"
+    manager = th.ThreadManager(rig.settings.db_path, settings=rig.settings)
+    th.set_thread_manager(manager)
+    return manager
+
+
+async def _attach(rig, call_sid: str) -> None:
+    await _attach_thread(
+        rig.settings,
+        call_sid,
+        thread_id="",
+        kind="",
+        subject="Order status",
+        number=TARGET,
+        contact_name="",
+        language="en",
+        owner_user_id="",
+    )
+
+
+async def _member_rows(manager: th.ThreadManager) -> list[dict[str, Any]]:
+    """The thread membership rows, which outlive their calls."""
+    async with aiosqlite.connect(manager.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT call_sid, call_started_at, direction FROM pincer_call_thread_members")
+        return [dict(row) for row in await cursor.fetchall()]
+
+
+async def _linked_call(rig, manager: th.ThreadManager) -> dict[str, Any]:
+    """Follow the report's thread link: the thread's one call, as the API returns it."""
+    from pincer.api.voice import router as voice_api_router
+
+    (thread,) = await manager.list_threads()
+    links = re.findall(r"https://\S+", "\n".join(rig.sent))
+    assert links == [f"https://pincer.test/telephony/threads/{thread.thread_id}"]
+
+    api = FastAPI()
+    api.include_router(voice_api_router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        response = await client.get(f"/api/voice/threads/{thread.thread_id}")
+    assert response.status_code == 200
+    (call,) = response.json()["calls"]
+    return call
+
+
+@pytest.mark.parametrize(
+    ("status", "failure_code"),
+    [("busy", "busy"), ("no-answer", "no_answer"), ("failed", "call_setup"), ("canceled", "canceled")],
+)
+async def test_not_connected_report_links_to_a_stored_thread(rig, thread_manager, status, failure_code):
+    """Issue #438: the link opens the web app's thread page, and the thread
+    behind it exists and says how the call ended."""
+    rig.with_post_call()
+    await rig.dial("CA_link")
+    await _attach(rig, "CA_link")
+    await rig.post("status", CallSid="CA_link", CallStatus=status)
+    await rig.settle()
+
+    call = await _linked_call(rig, thread_manager)
+    assert call["call_sid"] == "CA_link"
+    assert call["failure_code"] == failure_code
+    assert call["ended_at"]
+    assert call["purged"] is False
+
+
+async def _restart_while_ringing(rig, call_sid: str) -> list[str]:
+    """A call placed by a process that died: only its origin row and thread are left."""
+
+    async def notifier(_user_id: str, _channel: str, text: str) -> bool:
+        rig.sent.append(text)
+        return True
+
+    status_notify.set_report_store(rig.settings.db_path)
+    await _attach(rig, call_sid)
+    await status_notify.track_outbound_call(call_sid, "user1", channel="telegram", target_number=TARGET, language="en")
+    status_notify._outbound_calls.clear()
+    status_notify.set_status_notifier(notifier)
+    return await status_notify.hydrate(600)
+
+
+@pytest.mark.parametrize("via", ["status_callback", "reconcile"])
+@pytest.mark.parametrize(("status", "failure_code"), [("busy", "busy"), ("canceled", "canceled")])
+async def test_a_call_that_rang_across_a_restart_keeps_its_status(rig, thread_manager, via, status, failure_code):
+    """Issue #438: no live state means no post-call pipeline, so the row and
+    the thread link have to come from the path that sends the report."""
+    loaded = await _restart_while_ringing(rig, "CA_lost")
+    assert loaded == ["CA_lost"]
+
+    if via == "reconcile":
+        await status_notify.reconcile(loaded, AsyncMock(return_value=(status, None)), lambda _sid: False)
+    # With `reconcile`, Twilio's late callback for the same call: one report, one row.
+    await rig.post("status", CallSid="CA_lost", CallStatus=status)
+
+    assert len(rig.sent) == 1
+    call = await _linked_call(rig, thread_manager)
+    assert call["failure_code"] == failure_code
+    assert call["direction"] == "outbound"
+    assert call["started_at"] and call["ended_at"]
+    assert call["purged"] is False
+
+
+@pytest.mark.parametrize("via", ["status_callback", "reconcile"])
+@pytest.mark.parametrize("twilio_says", [True, False])
+async def test_the_downtime_is_not_part_of_the_call(rig, thread_manager, monkeypatch, via, twilio_says):
+    """Busy after 20 s, handled half an hour later: the row ends when the call
+    did, or, when Twilio does not say, at its start."""
+    placed = datetime.now(UTC).replace(microsecond=0)
+    ended = placed + timedelta(seconds=20)
+    loaded = await _restart_while_ringing(rig, "CA_late_end")
+    info = status_notify.get_call_info("CA_late_end")
+    assert info is not None
+    info.placed_at = placed.isoformat()
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return placed + timedelta(minutes=30)
+
+    monkeypatch.setattr(status_notify, "datetime", Later)
+    if via == "reconcile":
+        fetch = AsyncMock(return_value=("busy", ended if twilio_says else None))
+        await status_notify.reconcile(loaded, fetch, lambda _sid: False)
+    else:
+        extra = {"Timestamp": format_datetime(ended)} if twilio_says else {}
+        await rig.post("status", CallSid="CA_late_end", CallStatus="busy", **extra)
+
+    call = await _linked_call(rig, thread_manager)
+    assert datetime.fromisoformat(call["started_at"]) == placed
+    assert datetime.fromisoformat(call["ended_at"]) == (ended if twilio_says else placed)
+
+
+async def test_a_call_whose_row_cannot_be_stored_gets_no_thread_link(rig, thread_manager, monkeypatch):
+    """Issue #438: a link only after the call is stored. The report still goes out."""
+    from pincer.services.voice import CallsService
+
+    await _restart_while_ringing(rig, "CA_unsaved")
+    monkeypatch.setattr(CallsService, "add_ended_call", AsyncMock(side_effect=RuntimeError("disk full")))
+    await rig.post("status", CallSid="CA_unsaved", CallStatus="busy")
+
+    (report,) = rig.sent
+    assert "the line was busy" in report
+    assert "https://" not in report and "🧵" not in report
+
+
+async def test_reconcile_and_a_late_callback_write_one_row(rig, thread_manager):
+    """Both at once: the first row stays, the second writer changes nothing."""
+    from pincer.services.voice import CallsService
+
+    loaded = await _restart_while_ringing(rig, "CA_race")
+    await asyncio.gather(
+        status_notify.reconcile(loaded, AsyncMock(return_value=("busy", None)), lambda _sid: False),
+        rig.post("status", CallSid="CA_race", CallStatus="busy"),
+    )
+    assert len(rig.sent) == 1
+    calls = CallsService(thread_manager._url_for_store())
+    before = await calls.get("CA_race")
+    assert before is not None and before["thread_id"]
+    late = {**{k: before[k] for k in ("call_sid", "direction")}, "started_at": "2020-01-01T00:00:00+00:00"}
+    await calls.add_ended_call({**late, "ended_at": late["started_at"], "failure_code": "unknown"})
+    assert await calls.get("CA_race") == before
+    # Nor the date the thread keeps for a purged call: it is the stored row's, not the late writer's.
+    (member,) = await _member_rows(thread_manager)
+    assert member["call_started_at"] == before["started_at"]
+
+
+async def test_completed_before_any_state_links_to_a_stored_call(rig, thread_manager):
+    await _restart_while_ringing(rig, "CA_nostate")
+    info = status_notify.get_call_info("CA_nostate")
+    assert info is not None
+    info.restored = False  # same process: the call ended before it had state
+    await rig.post("status", CallSid="CA_nostate", CallStatus="completed")
+    call = await _linked_call(rig, thread_manager)
+    assert (call["failure_code"], call["purged"]) == ("unknown", False)
+
+
+async def test_a_lost_briefing_report_links_to_a_stored_call(rig, thread_manager):
+    from pincer.voice.twiml_server import _record_briefing_lost
+
+    await _restart_while_ringing(rig, "CA_nobrief")
+    await _record_briefing_lost("CA_nobrief", status_notify.get_call_info("CA_nobrief"))
+    call = await _linked_call(rig, thread_manager)
+    assert (call["failure_code"], call["purged"]) == ("briefing_lost", False)
+
+
+@pytest.mark.parametrize("processor", ["crashes", "not wired"])
+async def test_fallback_status_links_to_a_stored_call(rig, thread_manager, processor):
+    """The post-call pipeline did not report: the plain status still links."""
+    if processor == "crashes":
+        rig.channel.set_post_call_processor(MagicMock(process=AsyncMock(side_effect=RuntimeError("boom"))))
+    status_notify.set_report_store(rig.settings.db_path)
+    await rig.dial("CA_fallback")
+    await _attach(rig, "CA_fallback")
+    await rig.post("status", CallSid="CA_fallback", CallStatus="busy")
+    await rig.settle()
+    call = await _linked_call(rig, thread_manager)
+    assert (call["failure_code"], call["purged"]) == ("busy", False)
+
+
+@pytest.mark.parametrize("processor", ["crashes", "not wired"])
+async def test_an_answered_call_without_a_pipeline_report_stays_in_its_thread(rig, thread_manager, processor):
+    """Its row exists since the answer, written before anything knew its thread."""
+    from pincer.services.voice import CallsService
+
+    if processor == "crashes":
+        rig.channel.set_post_call_processor(MagicMock(process=AsyncMock(side_effect=RuntimeError("boom"))))
+    status_notify.set_report_store(rig.settings.db_path)
+    state = await rig.dial("CA_answered")
+    await _attach(rig, "CA_answered")
+    await rig.answer("CA_answered")
+    for task in list(rig.channel._call_row_tasks.values()):
+        await task
+    await rig.post("status", CallSid="CA_answered", CallStatus="completed")
+    await rig.settle()
+
+    (thread,) = await thread_manager.list_threads()
+    calls = CallsService(thread_manager._url_for_store())
+    listed = await calls.page_with_thread(thread_id=thread.thread_id, limit=10, offset=0)
+    assert [c["call_sid"] for c in listed] == ["CA_answered"]
+    (member,) = await _member_rows(thread_manager)
+    assert (member["call_started_at"], member["direction"]) == (state.started_at.isoformat(), "outbound")
+
+
+@pytest.mark.parametrize(
+    ("placed_at", "ended_at"),
+    [("not a date", datetime(2026, 12, 2, 10, 0, 20, tzinfo=UTC)), ("not a date", None), (None, "not a date")],
+)
+async def test_an_unreadable_time_does_not_cost_the_report(rig, thread_manager, placed_at, ended_at):
+    loaded = await _restart_while_ringing(rig, "CA_badtime")
+    info = status_notify.get_call_info("CA_badtime")
+    assert info is not None
+    if placed_at is not None:
+        info.placed_at = placed_at
+    await status_notify.reconcile(loaded, AsyncMock(return_value=("busy", ended_at)), lambda _sid: False)
+
+    call = await _linked_call(rig, thread_manager)
+    assert call["failure_code"] == "busy"
+    assert call["ended_at"] == call["started_at"]
+
+
+async def test_a_call_state_that_cannot_be_built_does_not_cost_the_report(rig, thread_manager, monkeypatch):
+    """The report matters more than the row, and one bad call must not stop the reconcile."""
+    loaded = await _restart_while_ringing(rig, "CA_bad")
+    await status_notify.track_outbound_call("CA_next", "user1", channel="telegram", target_number=TARGET)
+    real = status_notify._ended_state
+
+    def broken(call_sid, *args):
+        if call_sid == "CA_bad":
+            raise TypeError("boom")
+        return real(call_sid, *args)
+
+    monkeypatch.setattr(status_notify, "_ended_state", broken)
+    fetch = AsyncMock(return_value=("busy", None))
+    await status_notify.reconcile([*loaded, "CA_next"], fetch, lambda _sid: False)
+
+    assert len(rig.sent) == 2
+    assert "https://" not in rig.sent[0]
+
+
+async def test_an_interrupted_call_keeps_the_row_it_already_has(rig, thread_manager):
+    """Answered before the restart: its row was closed at startup and stays as it is."""
+    from pincer.services.voice import CallsService
+
+    await _restart_while_ringing(rig, "CA_cut")
+    calls = CallsService(thread_manager._url_for_store())
+    row = {"call_sid": "CA_cut", "direction": "outbound", "started_at": "2026-12-01T10:00:00+00:00"}
+    await calls.save_call({**row, "ended_at": row["started_at"], "failure_code": "shutdown", "engine": "media_streams"})
+
+    await rig.post("status", CallSid="CA_cut", CallStatus="completed")
+
+    stored = await calls.get("CA_cut")
+    assert stored is not None
+    assert (stored["started_at"], stored["engine"]) == (row["started_at"], "media_streams")
+    assert (await _linked_call(rig, thread_manager))["failure_code"] == "shutdown"
 
 
 @pytest.mark.parametrize(
     ("language", "text"),
     [("en", "the call was canceled"), ("de", "der Anruf wurde abgebrochen"), ("uk", "дзвінок було скасовано")],
 )
-def test_canceled_reason_is_keyed_by_provider_status(language, text):
-    assert not_connected_reason("call_setup", language, provider_status="canceled") == text
-    assert not_connected_reason("call_setup", language, provider_status="failed") != text
+def test_canceled_has_its_own_reason(language, text):
+    assert not_connected_reason("canceled", language) == text
+    assert not_connected_reason("call_setup", language) != text
 
 
 @pytest.mark.parametrize(

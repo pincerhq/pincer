@@ -245,7 +245,8 @@ class TestStatusNotify:
         (False, "busy", "busy", "busy"),
         (False, "no_answer", "", "no-answer"),
         (False, "voicemail", "", "voicemail"),
-        (False, "call_setup", "canceled", "canceled"),
+        (False, "canceled", "canceled", "canceled"),
+        (False, "canceled", "", "canceled"),
     ],
 )
 def test_final_outcome_code_is_the_same_on_every_path(completed, end_code, provider_status, expected):
@@ -388,7 +389,7 @@ class TestCallReportPersistence:
         async def fetch(sid):
             if sid not in statuses:
                 raise RuntimeError("twilio down")
-            return statuses[sid]
+            return statuses[sid], None
 
         await status_notify.reconcile(loaded, fetch, lambda _sid: False)
 
@@ -406,7 +407,7 @@ class TestCallReportPersistence:
     async def test_reconcile_skips_calls_with_live_state(self, store):
         sent = self._capture()
         await status_notify.track_outbound_call("CA1", "123", channel="telegram")
-        fetch = AsyncMock(return_value="completed")
+        fetch = AsyncMock(return_value=("completed", None))
         await status_notify.reconcile(["CA1"], fetch, lambda _sid: True)
         fetch.assert_not_awaited()
         assert sent == []
@@ -418,7 +419,7 @@ class TestCallReportPersistence:
 
         async def hang(_sid):
             await asyncio.sleep(10)
-            return "completed"
+            return "completed", None
 
         await asyncio.wait_for(status_notify.reconcile(["CA1"], hang, lambda _sid: False, timeout=0.05), 1)
         assert status_notify.get_call_info("CA1") is not None
@@ -444,7 +445,7 @@ class TestCallReportPersistence:
         await status_notify.track_outbound_call("CA1", "123", channel="telegram", target_name="Dentist")
 
         async def busy(_sid):
-            return "busy"
+            return "busy", None
 
         await status_notify.reconcile(["CA1"], busy, lambda _sid: False, timeout=0.05)
         # The timeout cancelled reconcile, not the shielded finalization: it

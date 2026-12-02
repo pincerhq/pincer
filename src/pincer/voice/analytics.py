@@ -69,7 +69,7 @@ REASON_EXTRACTION_FAILED = "extraction_failed"
 # Outcomes where no conversation happened, so there is no stance to read.
 NON_CONVERSATIONAL_OUTCOMES: frozenset[str] = frozenset({"voicemail", "no_answer"})
 NON_CONVERSATIONAL_FAILURES: frozenset[str] = frozenset(
-    {"voicemail", "no_answer", "busy", "call_setup", "briefing_lost", "twilio_api"}
+    {"voicemail", "no_answer", "busy", "call_setup", "canceled", "briefing_lost", "twilio_api"}
 )
 
 

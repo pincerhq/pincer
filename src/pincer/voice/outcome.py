@@ -433,15 +433,11 @@ def render_report(
     return "\n".join(lines)
 
 
-def not_connected_reason(code: str, language: str = "en", provider_status: str = "") -> str:
-    """Why a call reached nobody, in the user's language: from the provider
-    status when it has its own text, else from the failure code."""
+def not_connected_reason(code: str, language: str = "en") -> str:
+    """Why a call reached nobody, in the user's language."""
     from pincer.observability.failure_codes import describe
     from pincer.voice.prompts import get_prompt
 
-    by_status = get_prompt("CALL_NOT_CONNECTED_STATUS_REASONS", language) or {}
-    if provider_status in by_status:
-        return str(by_status[provider_status])
     reasons = get_prompt("CALL_NOT_CONNECTED_REASONS", language) or {}
     if code in reasons:
         return str(reasons[code])
@@ -449,15 +445,13 @@ def not_connected_reason(code: str, language: str = "en", provider_status: str =
     return str(reasons.get("_other") or describe(code))
 
 
-def render_not_connected_report(
-    target_label: str, call_sid: str, code: str, language: str = "en", provider_status: str = ""
-) -> str:
+def render_not_connected_report(target_label: str, call_sid: str, code: str, language: str = "en") -> str:
     """Report for a call that never reached a person: who, and why. No
     transcript link, because there was no conversation."""
     from pincer.voice.prompts import get_prompt
 
     template = str(get_prompt("CALL_NOT_CONNECTED_REPORT", language))
-    return template.format(target=target_label, reason=not_connected_reason(code, language, provider_status))
+    return template.format(target=target_label, reason=not_connected_reason(code, language))
 
 
 def render_fallback_report(

@@ -49,6 +49,7 @@ UNEXPECTED_DISCONNECT: frozenset[FailureCode] = frozenset(
         FailureCode.TWILIO_API,
         FailureCode.TWIML_ERROR,
         FailureCode.CALL_SETUP,
+        FailureCode.CANCELED,
     }
 )
 
@@ -116,8 +117,8 @@ DENOMINATORS: dict[str, str] = {
         "policy-declined, party-ended and owner-ended calls are in the denominator but never the numerator."
     ),
     "unexpected_disconnect_rate": (
-        "calls terminated with ws_drop / no_audio / stuck / twilio_api / twiml_error / call_setup "
-        "÷ calls that connected. A caller hanging up after goodbye is not counted."
+        "calls terminated with ws_drop / no_audio / stuck / twilio_api / twiml_error / call_setup / "
+        "canceled ÷ calls that connected. A caller hanging up after goodbye is not counted."
     ),
     "answer_rate": "connected ÷ attempted, same denominator as connection rate; reported for outbound only.",
 }

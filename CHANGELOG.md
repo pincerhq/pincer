@@ -1304,6 +1304,17 @@ mounting a directory. Install the new `remote-skills` extra
   an inbound call from an unregistered number are marked `unverified caller`, in
   the text and as a tag, because a caller ID can be spoofed. The default-user
   and guest fallbacks are logged when a note is stored.
+- **The thread link in a call report opens the thread (#438).** It pointed to
+  `/voice/threads/{id}`, a page the web app does not have, so every link ended
+  on "404 Page Not Found". It now points to `/telephony/threads/{id}`.
+- **A canceled call is no longer stored as one that could not be placed (#438).**
+  It has its own failure code, `canceled`, instead of sharing `call_setup` with
+  failed calls. It still counts against the call-attempt SLO and as an
+  unexpected disconnect. Calls stored before keep `call_setup`.
+- **A call that ends after a restart keeps its status (#438).** A call still
+  ringing when Pincer restarted got a report but no call row, so its thread
+  showed it as purged. Its row is now written with how it ended, and the report
+  links to the thread.
 - **A Google 429 for an exhausted daily quota is no longer retried (#333, #436).**
   A 429 `RESOURCE_EXHAUSTED` whose reason is `QUOTA_EXCEEDED` or
   `dailyLimitExceeded` was retried five times (about 31 s of back-off) on a

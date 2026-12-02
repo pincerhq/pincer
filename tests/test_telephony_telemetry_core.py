@@ -269,12 +269,23 @@ def test_provider_event_ids_are_deterministic_so_retries_dedupe():
         ("callee_hangup", FailureCategory.ENDED_BY_PARTY),
         ("ended_by_owner", FailureCategory.ENDED_BY_OWNER),
         ("ws_drop", FailureCategory.TECHNICAL),
+        ("canceled", FailureCategory.TECHNICAL),
         ("llm_error", FailureCategory.TECHNICAL),
         ("not_a_real_code", FailureCategory.UNKNOWN),
     ],
 )
 def test_failure_categories_separate_our_faults_from_everyone_elses(code, expected):
     assert categorise(code) is expected
+
+
+def test_canceled_counts_wherever_call_setup_does():
+    """Issue #438 split `canceled` out of `call_setup` to name it, not to move any rate."""
+    from pincer.observability.failure_codes import counts_against_slo
+    from pincer.voice.analytics import was_conversational
+
+    for judge in (counts_against_slo, categorise, is_unexpected_disconnect):
+        assert judge("canceled") == judge("call_setup"), judge.__name__
+    assert was_conversational(failure_code="canceled") == was_conversational(failure_code="call_setup")
 
 
 def test_unexpected_disconnect_excludes_a_normal_hangup():

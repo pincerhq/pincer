@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -812,6 +813,15 @@ def _already_torn_down(call_sid: str) -> bool:
     return bool(getattr(_engine, "was_recently_ended", lambda _sid: False)(call_sid))
 
 
+def _event_time(value: str) -> datetime | None:
+    """When Twilio fired a status callback (its RFC 2822 `Timestamp`), if it says."""
+    try:
+        return parsedate_to_datetime(value) if value else None
+    except ValueError:
+        logger.debug("Unreadable callback Timestamp %r", value)
+        return None
+
+
 async def _handle_amd_verdict(call_sid: str, answered_by: str, user_lang: str) -> bool:
     """Act on an Answering Machine Detection verdict.
 
@@ -824,8 +834,6 @@ async def _handle_amd_verdict(call_sid: str, answered_by: str, user_lang: str) -
     """
     if not (answered_by.startswith("machine") or answered_by == "fax"):
         return False
-
-    from pincer.voice.status_notify import notify_ended
 
     amd_state = _engine.get_call_state(call_sid) if _engine else None
     if amd_state is not None and amd_state.metadata.get("caller_spoke"):
@@ -864,7 +872,15 @@ async def _handle_amd_verdict(call_sid: str, answered_by: str, user_lang: str) -
         logger.info("AMD verdict [%s] — call already torn down, leaving the report to the pipeline", call_sid)
     else:
         # No conversation state -> end_call fires no post-call pipeline
-        await notify_ended(call_sid, not_connected_reason(FailureCode.VOICEMAIL, user_lang), outcome_code="voicemail")
+        from pincer.voice.status_notify import notify_ended
+
+        await notify_ended(
+            call_sid,
+            not_connected_reason(FailureCode.VOICEMAIL, user_lang),
+            outcome_code="voicemail",
+            failure_code=str(FailureCode.VOICEMAIL),
+            ended_at=datetime.now(UTC),  # hung up just below
+        )
     if _engine:
         # The call is live (greeting a voicemail box) — always hang up
         await _engine.end_call(call_sid)
@@ -909,6 +925,7 @@ async def voice_status(request: Request) -> PlainTextResponse:
     status = str(form.get("CallStatus", ""))
     duration = form.get("CallDuration", "0")
     answered_by = str(form.get("AnsweredBy", ""))
+    event_at = _event_time(str(form.get("Timestamp", "")))
     if not status and not answered_by:
         # A <Stream statusCallbackUrl> event (stream-started/-stopped): no call
         # status in it, nothing to act on.
@@ -983,7 +1000,11 @@ async def voice_status(request: Request) -> PlainTextResponse:
                 from pincer.voice.status_notify import outcome_code_for
 
                 await notify_ended(
-                    call_sid, not_connected_reason(end_code, user_lang, status), outcome_code=outcome_code_for(status)
+                    call_sid,
+                    not_connected_reason(end_code, user_lang),
+                    outcome_code=outcome_code_for(status),
+                    failure_code=str(end_code),
+                    ended_at=event_at,
                 )
 
         elif status == "completed" and _engine:
@@ -1016,11 +1037,20 @@ async def voice_status(request: Request) -> PlainTextResponse:
                 if info is not None and info.restored:
                     # Placed before a restart and connected across it: its
                     # state and transcript went with the old process.
-                    await status_notify.finalize_interrupted(call_sid)
+                    await status_notify.finalize_interrupted(call_sid, event_at)
                 else:
                     # Ended before any conversation state existed (e.g. hangup during AMD)
                     ended_texts = {"en": "call ended", "de": "Anruf beendet", "uk": "дзвінок завершено"}
-                    await notify_ended(call_sid, ended_texts[user_lang], outcome_code=status_notify.OUTCOME_COMPLETED)
+                    from pincer.observability.failure_codes import FailureCode
+
+                    await notify_ended(
+                        call_sid,
+                        ended_texts[user_lang],
+                        outcome_code=status_notify.OUTCOME_COMPLETED,
+                        # Twilio's `completed` is not a conversation: nobody was briefed.
+                        failure_code=str(FailureCode.UNKNOWN),
+                        ended_at=event_at,
+                    )
 
     return PlainTextResponse("OK")
 
@@ -1292,7 +1322,8 @@ async def _record_briefing_lost(call_sid: str, info: Any = None) -> None:
                     "failure_code": str(FailureCode.BRIEFING_LOST),
                     "engine": str(getattr(_settings, "voice_engine", "") or ""),
                     "language": language,
-                }
+                },
+                thread_columns_from_members=True,
             )
         except Exception:
             logger.debug("briefing-lost row failed [%s]", call_sid, exc_info=True)
@@ -1305,6 +1336,8 @@ async def _record_briefing_lost(call_sid: str, info: Any = None) -> None:
             "the call was ended because the task you gave it could not be recovered — nothing was said. "
             "Please try again.",
             outcome_code="failed",
+            failure_code=str(FailureCode.BRIEFING_LOST),
+            ended_at=datetime.now(UTC),
         )
     except Exception:
         logger.debug("briefing-lost notify failed [%s]", call_sid, exc_info=True)
