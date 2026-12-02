@@ -36,6 +36,21 @@ def _raising(error: Exception, *, times: int) -> tuple[Callable[[], str], list[i
     return _fn, attempts
 
 
+async def _assert_fails_at_once_as_an_outage(error: HttpError) -> None:
+    _fn, attempts = _raising(error, times=5)
+    with pytest.raises(HttpError):
+        await with_backoff(_fn)
+    assert len(attempts) == 1
+    assert is_google_outage(error) is True
+
+
+async def _assert_retried_as_an_outage(error: HttpError) -> None:
+    _fn, attempts = _raising(error, times=1)
+    assert await with_backoff(_fn) == "ok"
+    assert len(attempts) == 2
+    assert is_google_outage(error) is True
+
+
 @pytest.mark.parametrize(
     ("status", "reason", "calls"),
     [
@@ -82,21 +97,21 @@ def test_an_outage_is_google_down_or_limiting_us(error, outage):
     assert is_google_outage(error) is outage
 
 
-def _error_info_http_error(status: int, error_info_reason: str, *, legacy_reason: str = "") -> HttpError:
-    """A body with a google.rpc ErrorInfo ``details`` array (UPPER_SNAKE reason), optionally beside the
-    legacy ``errors`` array. googleapiclient (2.194.0, errors.py:64-73) fills ``error_details`` from the
-    first of ``detail``, ``details``, ``errors``, ``message`` it finds, so ``details`` hides ``errors``."""
-    error: dict[str, object] = {
-        "code": status,
-        "message": "Rate Limit Exceeded",
-        "details": [
-            {
-                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                "reason": error_info_reason,
-                "domain": "googleapis.com",
-            }
-        ],
+def _error_info_http_error(
+    status: int, error_info_reason: str, *, legacy_reason: str = "", metadata: object = None
+) -> HttpError:
+    """A body with a google.rpc ErrorInfo ``details`` array (UPPER_SNAKE reason, optional ``metadata``),
+    optionally beside the legacy ``errors`` array. googleapiclient (2.194.0, errors.py:64-73) fills
+    ``error_details`` from the first of ``detail``, ``details``, ``errors``, ``message`` it finds, so
+    ``details`` hides ``errors``."""
+    error_info: dict[str, object] = {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": error_info_reason,
+        "domain": "googleapis.com",
     }
+    if metadata is not None:
+        error_info["metadata"] = metadata
+    error: dict[str, object] = {"code": status, "message": "Rate Limit Exceeded", "details": [error_info]}
     if legacy_reason:
         error["errors"] = [{"reason": legacy_reason, "message": "Rate Limit Exceeded", "domain": "usageLimits"}]
     return HttpError(SimpleNamespace(status=status, reason=f"HTTP {status}"), json.dumps({"error": error}).encode())
@@ -129,12 +144,8 @@ async def test_a_429_for_an_exhausted_quota_in_error_info_is_not_retried():
     """Issue #333: a 429 RESOURCE_EXHAUSTED whose ErrorInfo reason is QUOTA_EXCEEDED was retried five
     times on a quota that only resets daily."""
     error = _error_info_http_error(429, "QUOTA_EXCEEDED")
-    _fn, attempts = _raising(error, times=5)
 
-    with pytest.raises(HttpError):
-        await with_backoff(_fn)
-    assert len(attempts) == 1
-    assert is_google_outage(error) is True
+    await _assert_fails_at_once_as_an_outage(error)
 
 
 @pytest.mark.parametrize("status", [403, 429])
@@ -143,13 +154,52 @@ async def test_an_exhausted_quota_beside_a_short_lived_limit_is_not_retried(stat
     """PR #425 review: a body naming both a rate limit and an exhausted quota is not retried. The
     exhausted reason wins: the daily quota still blocks the call once the per-minute limit clears."""
     error = _error_info_http_error(status, "QUOTA_EXCEEDED", legacy_reason="rateLimitExceeded")
-    _fn, attempts = _raising(error, times=5)
 
     assert error_reasons(error) == frozenset({"quotaExceeded", "rateLimitExceeded"})
-    with pytest.raises(HttpError):
-        await with_backoff(_fn)
-    assert len(attempts) == 1
-    assert is_google_outage(error) is True
+    await _assert_fails_at_once_as_an_outage(error)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("quota_limit", ["ReadRequestsPerDay", "ReadRequestsPerDayPerProject"])
+@pytest.mark.usefixtures("instant_backoff")
+async def test_a_per_day_limit_reported_as_a_rate_limit_is_not_retried(status, quota_limit):
+    """Issue #436: only ``metadata.quota_limit`` tells this daily quota from a short-lived rate limit."""
+    error = _error_info_http_error(status, "RATE_LIMIT_EXCEEDED", metadata={"quota_limit": quota_limit})
+
+    assert error_reasons(error) == frozenset({"rateLimitExceeded", "dailyLimitExceeded"})
+    await _assert_fails_at_once_as_an_outage(error)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"quota_limit": "ReadRequestsPerMinutePerUser"},
+        {"quota_limit": "ReadRequestsPerDaylight"},  # "PerDay" counts only as a whole word
+        {"quota_limit": 7},
+        {"quota_limit": None},
+        "ReadRequestsPerDay",
+    ],
+    ids=["per-minute", "per-day-inside-a-word", "limit-is-a-number", "limit-is-null", "metadata-is-a-string"],
+)
+@pytest.mark.usefixtures("instant_backoff")
+async def test_a_rate_limit_not_named_per_day_is_retried(status, metadata):
+    """Issue #436: a per-minute limit clears by itself; metadata of another shape names no limit."""
+    error = _error_info_http_error(status, "RATE_LIMIT_EXCEEDED", metadata=metadata)
+
+    assert error_reasons(error) == frozenset({"rateLimitExceeded"})
+    await _assert_retried_as_an_outage(error)
+
+
+@pytest.mark.usefixtures("instant_backoff")
+async def test_a_bare_resource_exhausted_429_is_retried():
+    """Issue #436, decided: without a reason nothing says the quota is daily, so it is read as a
+    short-lived limit, for which Google recommends backing off and retrying."""
+    body = {"error": {"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"}}
+    error = HttpError(SimpleNamespace(status=429, reason="HTTP 429"), json.dumps(body).encode())
+
+    assert error_reasons(error) == frozenset()
+    await _assert_retried_as_an_outage(error)
 
 
 @pytest.mark.usefixtures("instant_backoff")
@@ -177,12 +227,9 @@ async def test_the_retry_wrapper_and_the_outage_check_share_one_parse_of_the_bod
 async def test_a_non_json_body_has_no_reasons_and_falls_back_to_the_status():
     """Issue #333: a body that is not JSON (an HTML error page) is decided by its status code alone."""
     error = HttpError(SimpleNamespace(status=503, reason="HTTP 503"), b"<html>Service Unavailable</html>")
-    _fn, attempts = _raising(error, times=1)
 
     assert error_reasons(error) == frozenset()
-    assert is_google_outage(error) is True
-    assert await with_backoff(_fn) == "ok"
-    assert len(attempts) == 2
+    await _assert_retried_as_an_outage(error)
 
 
 @pytest.mark.parametrize(
@@ -195,11 +242,9 @@ async def test_a_body_not_shaped_like_a_google_error_has_no_reasons(content):
     """Issue #333: valid JSON that is not a Google error body (or bytes that are not UTF-8) gives no
     reasons, so a 429 is still retried on its status code alone."""
     error = HttpError(SimpleNamespace(status=429, reason="HTTP 429"), content)
-    _fn, attempts = _raising(error, times=1)
 
     assert error_reasons(error) == frozenset()
-    assert await with_backoff(_fn) == "ok"
-    assert len(attempts) == 2
+    await _assert_retried_as_an_outage(error)
 
 
 @pytest.mark.usefixtures("instant_backoff")
@@ -207,12 +252,9 @@ async def test_a_list_wrapped_error_body_is_read():
     """Some Google APIs wrap the error body in a list: its ``errors[]`` reasons still count."""
     body = [{"error": {"code": 429, "message": "Quota", "errors": [{"reason": "dailyLimitExceeded"}]}}]
     error = HttpError(SimpleNamespace(status=429, reason="HTTP 429"), json.dumps(body).encode())
-    _fn, attempts = _raising(error, times=5)
 
     assert error_reasons(error) == frozenset({"dailyLimitExceeded"})
-    with pytest.raises(HttpError):
-        await with_backoff(_fn)
-    assert len(attempts) == 1
+    await _assert_fails_at_once_as_an_outage(error)
 
 
 @pytest.mark.usefixtures("instant_backoff")

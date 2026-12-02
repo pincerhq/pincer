@@ -1269,15 +1269,16 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
-- **A Google 429 for an exhausted daily quota is no longer retried (#333).**
+- **A Google 429 for an exhausted daily quota is no longer retried (#333, #436).**
   A 429 `RESOURCE_EXHAUSTED` whose reason is `QUOTA_EXCEEDED` or
   `dailyLimitExceeded` was retried five times (about 31 s of back-off) on a
   quota that only resets daily, so the call always ran into the tool timeout.
   It now fails at once, the same as the 403 form, also when the body names a
   rate limit beside the exhausted quota, and still counts as a Google outage in
-  the reminder loop. Only those two named reasons count as an exhausted quota:
-  a `RATE_LIMIT_EXCEEDED` whose `quota_limit` is a per-day limit, or a bare
-  `RESOURCE_EXHAUSTED`, is still retried.
+  the reminder loop. A 429 or 403 `RATE_LIMIT_EXCEEDED` whose `quota_limit`
+  names a per-day limit (`ReadRequestsPerDay`) is treated the same way. A
+  per-minute limit, or a bare `RESOURCE_EXHAUSTED` 429 with no reason, is a
+  short-lived limit and is still retried.
 - **A tool approval that expired or could not be asked is no longer reported
   as "declined by the user" (#227).** Every approval that didn't go through
   reached the model as a decline, so it made up a cause ("a permissions
