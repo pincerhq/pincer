@@ -20,13 +20,25 @@ import httpx
 from openai import AsyncOpenAI
 from pydantic import SecretStr
 
-from pincer.llm.base import ImageContent, LLMMessage, MessageRole, ToolCall, prompt_cache_session
+from pincer.exceptions import LLMError
+from pincer.llm.base import (
+    ImageContent,
+    LLMMessage,
+    MessageRole,
+    StreamTurnEvent,
+    ToolCall,
+    prompt_cache_session,
+)
 from pincer.llm.openai_common import OpenAICompatibleProvider
 
 if TYPE_CHECKING:
     from pincer.config import Settings
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+# The messages of a plain one-line turn
+HI = [LLMMessage(role=MessageRole.USER, content="hi")]
+# What a test patches to skip the provider's waits after a rate limit
+OPENAI_SLEEP = "pincer.llm.openai_common.asyncio.sleep"
 # The cache key every scenario request carries (a fixed UUIDv7-shaped value)
 GOLDEN_CACHE_KEY = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b"
 PNG_1X1 = base64.b64decode(
@@ -148,8 +160,35 @@ PARTIAL_ENCRYPTED = "PARTIAL"
 
 
 def _sse(events: list[dict[str, Any]]) -> bytes:
-    """Server-sent events: each dict is one event named by its `type`."""
-    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+    """Server-sent events: each dict is one event named by its `type`; one without a `type` (a Chat
+    Completions chunk) is sent as data alone."""
+    return "".join(
+        (f"event: {e['type']}\n" if "type" in e else "") + f"data: {json.dumps(e)}\n\n" for e in events
+    ).encode()
+
+
+def chat_text_chunk(text: str, model: str = "gpt-4o") -> dict[str, Any]:
+    """A streamed Chat Completions chunk carrying `text`."""
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": model,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
+    }
+
+
+def chat_tool_call_chunk(name: str, arguments: str, model: str = "gpt-4o") -> dict[str, Any]:
+    """A streamed Chat Completions chunk starting a tool call, with the (partial) JSON `arguments`."""
+    chunk = chat_text_chunk("", model)
+    call = {"index": 0, "id": "call_0", "type": "function", "function": {"name": name, "arguments": arguments}}
+    chunk["choices"][0]["delta"] = {"role": "assistant", "tool_calls": [call]}
+    return chunk
+
+
+def chat_error_chunk(kind: str | None, code: str | None = None, message: str = "boom") -> dict[str, Any]:
+    """A Chat Completions stream's error chunk (an HTTP 200 whose stream then fails): the SDK raises it itself."""
+    return {"error": {"message": message, "type": kind, "code": code, "param": None}}
 
 
 def responses_events(
@@ -331,7 +370,7 @@ class Incomplete(list[dict[str, Any]]):
 
 @dataclass
 class RawStream:
-    """A Responses stream of exactly these events (an error shape, an unknown event, a cut-off stream);
+    """A stream of exactly these events or Chat chunks (an error shape, an unknown event, a cut-off stream);
     with ``hang`` the body never ends after them."""
 
     events: list[dict[str, Any]]
@@ -502,6 +541,34 @@ class ScriptedOpenAI:
         if body.get("stream"):
             return _chat_stream(reply, self._prompt_tokens, self._model)
         return httpx.Response(200, json=completion_body(reply, self._prompt_tokens, self._model))
+
+
+def openai_endpoint_settings(settings: Settings, model: str, **update: Any) -> Settings:
+    """`settings` for OpenAI on `model`, the developer's effort/thinking env pinned empty."""
+    base = {
+        "default_provider": "openai",
+        "openai_model": model,
+        "openai_api_key": SecretStr("sk-test"),
+        "reasoning_effort": "",
+        "thinking": "",
+    }
+    return settings.model_copy(update={**base, **update})
+
+
+def chat_completions_settings(settings: Settings) -> Settings:
+    """OpenAI with the Responses API off, so `stream_turn` streams on Chat Completions."""
+    return openai_endpoint_settings(settings, "gpt-4o", responses_api_providers=[])
+
+
+async def drain_stream(provider: OpenAICompatibleProvider) -> tuple[list[StreamTurnEvent], LLMError | None]:
+    """The events a "hi" turn's stream gave before it raised (or all of them) and the LLMError, if any."""
+    seen: list[StreamTurnEvent] = []
+    try:
+        async for event in provider.stream_turn(HI):
+            seen.append(event)
+    except LLMError as error:
+        return seen, error
+    return seen, None
 
 
 # ── The golden Chat Completions request ──────────────────────────────────────

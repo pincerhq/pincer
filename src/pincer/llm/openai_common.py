@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from contextlib import aclosing
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import openai
 from openai import AsyncOpenAI
@@ -78,10 +79,23 @@ _FINISH_REASON_LENGTH = "length"
 _INCLUDE_ENCRYPTED_REASONING = "reasoning.encrypted_content"
 # Stream events that end a Responses reply with its whole `response` (a failed one raises instead)
 _ENDING_EVENTS = ("response.completed", "response.incomplete")
-# Error kinds of a failure inside a Responses stream (an HTTP 200 whose events then say it failed):
-# OpenAI's `rate_limit_exceeded` and `server_error` response codes, Azure's `too_many_requests` error type
-_RATE_LIMIT_KINDS = {"rate_limit_exceeded", "too_many_requests"}
-_SERVER_ERROR_KINDS = {"server_error"}
+# Error kinds of a failure inside a stream (an HTTP 200 whose events or chunks then say it failed), compared
+# by `_error_kind` (lowercase, no `_`/`-`), so OpenAI's snake_case and Azure's PascalCase match alike.
+# OpenAI-compatible proxies also pass on Anthropic's types (`rate_limit_error`, `api_error`, `overloaded_error`).
+# A rate limit (so is the code "429")
+_RATE_LIMIT_KINDS = {"ratelimitexceeded", "ratelimiterror", "toomanyrequests"}
+# A server error, an unavailable or an overloaded service: worth asking again
+_SERVER_ERROR_KINDS = {
+    "servererror",
+    "internalservererror",
+    "apierror",
+    "serviceunavailable",
+    "serviceunavailableerror",
+    "overloaded",
+    "overloadederror",
+}
+# An error code that is an HTTP status; a longer number is a provider's own code (4290, 1305) and says nothing here
+_HTTP_STATUS_CODE = re.compile(r"[1-5][0-9]{2}")
 # The first wait after a 429, which the SDK's error carries no retry-after for here; it doubles per retry
 _RATE_LIMIT_WAIT_S = 5.0
 
@@ -270,13 +284,30 @@ class _StreamFailed(Exception):
         self.message = message
 
 
-def _stream_failure(error: openai.APIError | _StreamFailed) -> tuple[bool, bool, str]:
-    """(is it a rate limit, is it worth asking again, what to say) for a failed stream request: an HTTP
-    error, a failure event, or the SDK's error for an error payload (Azure's shape)."""
+class _StreamFailure(NamedTuple):
+    """How a failed streamed request is handled."""
+
+    rate_limited: bool  # waited out and asked again (`_wait_after_rate_limit`)
+    retryable: bool  # worth asking again: the router gives the primary its last try
+    detail: str  # what the error says
+
+
+def _stream_failure(error: openai.APIError | _StreamFailed) -> _StreamFailure:
+    """How to handle a failed stream request: an HTTP error, a Responses failure event, or the SDK's
+    error for an error payload inside a stream (Azure's Responses shape, a Chat Completions error chunk)."""
     if isinstance(error, openai.APIStatusError):
-        return error.status_code == 429, transient_status(error.status_code), f"{error.status_code} {error.message}"
-    kinds = {error.code, error.type}
-    return bool(kinds & _RATE_LIMIT_KINDS), bool(kinds & _SERVER_ERROR_KINDS), error.message
+        detail = f"{error.status_code} {error.message}"
+        return _StreamFailure(error.status_code == 429, transient_status(error.status_code), detail)
+    kinds = {_error_kind(kind) for kind in (error.code, error.type) if isinstance(kind, str | int)}
+    statuses = {int(kind) for kind in kinds if _HTTP_STATUS_CODE.fullmatch(kind)}
+    rate_limited = bool(kinds & _RATE_LIMIT_KINDS) or 429 in statuses
+    retryable = bool(kinds & _SERVER_ERROR_KINDS) or any(transient_status(s) for s in statuses - {429})
+    return _StreamFailure(rate_limited, retryable, error.message)
+
+
+def _error_kind(kind: str | int) -> str:
+    """An error code or type as `_RATE_LIMIT_KINDS` and `_SERVER_ERROR_KINDS` hold it."""
+    return str(kind).lower().replace("_", "").replace("-", "")
 
 
 # ── Base class ────────────────────────────────────────────────────────────────
@@ -606,6 +637,8 @@ class OpenAICompatibleProvider(BaseLLMProvider):
 
         A 429 before the first event is retried as `complete()` retries it; once
         text has been yielded nothing is retried, since the caller already has it.
+        An error chunk inside the stream raises an `LLMError` like an HTTP error does,
+        retryable when its error code or type is transient (`_stream_failure`).
         A listed endpoint streams on the Responses API (``_stream_responses``) and gives the
         caller the same events."""
         caps = endpoint_capabilities(self._settings, self._provider_name)
@@ -689,14 +722,10 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                     if choice.finish_reason:
                         finish_reason = choice.finish_reason
                 break
-            except openai.RateLimitError as e:
-                await self._wait_after_rate_limit(e, started=started, attempt=attempt, attempts=attempts)
-            except openai.APIStatusError as e:
-                message = f"{self._provider_name} stream error: {e.status_code} {e.message}"
-                wire = wire_tag(self._provider_name, kwargs["model"])
-                raise LLMError(message, retryable=transient_status(e.status_code), wire=wire) from e
             except openai.APIConnectionError as e:
                 raise LLMError(f"{self._provider_name} connection error: {e}") from e
+            except openai.APIError as e:  # an HTTP error, or the SDK's error for an error chunk in the stream
+                await self._wait_or_raise(e, kwargs, started=started, attempt=attempt, attempts=attempts)
 
         tool_calls: list[ToolCall] = []
         for index in sorted(tool_accum):
@@ -754,13 +783,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             except openai.APIConnectionError as e:
                 raise LLMError(f"{self._provider_name} connection error: {e}") from e
             except (openai.APIError, _StreamFailed) as e:
-                rate_limited, retryable, detail = _stream_failure(e)
-                if not rate_limited:
-                    wire = wire_tag(self._provider_name, kwargs["model"])
-                    raise LLMError(
-                        f"{self._provider_name} stream error: {detail}", retryable=retryable, wire=wire
-                    ) from e
-                await self._wait_after_rate_limit(e, started=started, attempt=attempt, attempts=attempts)
+                await self._wait_or_raise(e, kwargs, started=started, attempt=attempt, attempts=attempts)
 
         if terminal is None:
             raise LLMError(f"{self._provider_name} stream ended without a final response", retryable=True)
@@ -771,6 +794,26 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         result.provider = self._provider_name
         result.request_model = kwargs["model"]
         yield StreamTurnEvent(response=result)
+
+    async def _wait_or_raise(
+        self,
+        error: openai.APIError | _StreamFailed,
+        kwargs: dict[str, Any],
+        *,
+        started: bool,
+        attempt: int,
+        attempts: int,
+    ) -> None:
+        """After a failed streamed request: a rate limit waits and returns, so the caller's loop makes the
+        next attempt (or raises when none is left, see `_wait_after_rate_limit`); anything else raises an
+        `LLMError`, retryable when the failure is transient."""
+        failure = _stream_failure(error)
+        if failure.rate_limited:
+            await self._wait_after_rate_limit(error, started=started, attempt=attempt, attempts=attempts)
+            return
+        wire = wire_tag(self._provider_name, kwargs["model"])
+        message = f"{self._provider_name} stream error: {failure.detail}"
+        raise LLMError(message, retryable=failure.retryable, wire=wire) from error
 
     async def _wait_after_rate_limit(self, error: BaseException, *, started: bool, attempt: int, attempts: int) -> None:
         """After a rate limit of a streamed request: wait before the next attempt, or raise when none is
