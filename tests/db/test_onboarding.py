@@ -408,3 +408,18 @@ async def test_merging_keeps_the_target_s_onboarding(url):
     assert record is not None
     assert (record.asked_session_id, record.completed_at) == ("web:alice", 6.0)
     assert await onboarding.get("usr_hash", "web") is None
+
+
+@pytest.mark.parametrize("ending", ["rename", "close"])
+async def test_a_rename_or_a_closed_gate_drops_the_failed_reads(url, ending):
+    service = OnboardingService(url)
+    for user_id in ("u", "other"):
+        assert service.note_failed_read(user_id, "web", now=10.0) == 1
+
+    if ending == "rename":
+        onboarding_module.forget_user(url, "u")
+    else:
+        await service.complete_answer("u", "web", now=20.0)
+
+    assert not service.reads_paused("u", "web", now=11.0, max_failures=1, pause_s=60.0)
+    assert service.reads_paused("other", "web", now=11.0, max_failures=1, pause_s=60.0)

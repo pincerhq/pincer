@@ -1405,6 +1405,14 @@ mounting a directory. Install the new `remote-skills` extra
   approvals event stream got the page, read it as a stream that had ended, and
   reconnected about once a second per tab. Unknown `/api/*` paths now return
   `404 {"detail": "Not Found"}`; client-side routes still get the dashboard.
+- **Onboarding: a failing extraction call no longer delays every turn (#279).**
+  Within 24 hours of the onboarding question, each message is read for an
+  answer by an extra LLM call before the turn ends. During a provider outage
+  that call failed, with its retries, on every turn. Now three failures in a
+  row for a user and channel pause reading for an hour; then one read is tried,
+  and its failure pauses again. Failures still do not count as empty replies,
+  and the question stays open, but an answer sent during a pause is not read.
+  The pause is kept in memory, so a restart ends it.
 - **Onboarding: an answer sent more than a day after the question is read
   instead of dropped (#272).** Before, the first message after the 24-hour
   answer window closed the gate without being read, so a late "I'm Ana,

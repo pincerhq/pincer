@@ -180,6 +180,10 @@ _CALL_PLACED_THEN_FAILED_TEXT = (
 # close it too.
 _ONBOARDING_ANSWER_WINDOW_S = 24 * 60 * 60
 _ONBOARDING_MAX_EMPTY_REPLIES = 2
+# Within the window, this many failed extraction calls in a row pause reading
+# for a while: each one delays the turn it belongs to (issue #279).
+_ONBOARDING_MAX_FAILED_READS = 3
+_ONBOARDING_READ_PAUSE_S = 60 * 60
 # Output room for the onboarding answer extraction: a model that thinks spends
 # tokens before the JSON (issue #345, Q17)
 _ONBOARDING_EXTRACTION_MAX_TOKENS = 1024
@@ -2758,7 +2762,13 @@ class Agent:
         gate as expired instead.
 
         A failed extraction call is not a reply at all. Within the window it
-        leaves the gate as it was. After it, the failure is counted in
+        leaves the gate as it was, but `_ONBOARDING_MAX_FAILED_READS` in a row
+        pause reading for `_ONBOARDING_READ_PAUSE_S`, so an outage does not
+        delay every turn; messages sent meanwhile go unread. One read is then
+        tried, and its failure pauses again. A turn cancelled during the call
+        (a web client that gave up waiting) counts as a failure here.
+
+        After the window nothing is paused: the failure is counted in
         `attempts` with the empty replies, and the gate closes as expired at
         `_ONBOARDING_MAX_EMPTY_REPLIES`: a failing extractor costs a user a
         bounded number of extra calls, and a transient outage still drops no
@@ -2773,6 +2783,16 @@ class Agent:
         use_case: str | None = None
         language: str | None = None
 
+        if not onboarding.last_chance and self._sessions.onboarding.reads_paused(
+            user_id,
+            channel,
+            now=time.monotonic(),
+            max_failures=_ONBOARDING_MAX_FAILED_READS,
+            pause_s=_ONBOARDING_READ_PAUSE_S,
+        ):
+            logger.debug("onboarding.read_paused user=%s channel=%s", user_id, channel)
+            return
+
         try:
             extraction_msg = LLMMessage(
                 role=MessageRole.USER,
@@ -2786,6 +2806,10 @@ class Agent:
                 thinking=STRUCTURED_CALL_THINKING,
                 pinned=True,
             )
+        except asyncio.CancelledError:
+            if not onboarding.last_chance:
+                self._sessions.onboarding.note_failed_read(user_id, channel, now=time.monotonic())
+            raise
         except Exception as e:
             if onboarding.last_chance:
                 closed = await self._sessions.onboarding.record_failed_late_read(
@@ -2799,8 +2823,17 @@ class Agent:
                     e,
                 )
                 return
-            logger.warning("Onboarding extraction failed; the gate is left as it was: %s", e)
+            failures = self._sessions.onboarding.note_failed_read(user_id, channel, now=time.monotonic())
+            logger.warning(
+                "Onboarding extraction failed; the gate is left open: failures=%d paused=%s user=%s channel=%s: %s",
+                failures,
+                failures >= _ONBOARDING_MAX_FAILED_READS,
+                user_id,
+                channel,
+                e,
+            )
             return
+        self._sessions.onboarding.clear_failed_reads(user_id, channel)
         await self._record_cost(response, None)
         data = _safe_json_loads(response.content or "")
         if isinstance(data, dict) and data.get("answers_question") is True:
