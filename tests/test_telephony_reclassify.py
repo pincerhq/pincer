@@ -38,7 +38,7 @@ def _event(name: EventName, **attributes: str) -> dict:
 
 @pytest.mark.parametrize(
     ("status", "code"),
-    [("busy", "busy"), ("no-answer", "no_answer"), ("failed", "call_setup"), ("canceled", "call_setup")],
+    [("busy", "busy"), ("no-answer", "no_answer"), ("failed", "call_setup"), ("canceled", "canceled")],
 )
 def test_not_connected_status_derives_its_code(status, code):
     derived = rc.derive([_event(EventName.PROVIDER_STATUS, status=status)], turn_count=0)
@@ -48,7 +48,7 @@ def test_not_connected_status_derives_its_code(status, code):
 def test_the_last_not_connected_status_wins():
     events = [_event(EventName.PROVIDER_STATUS, status=s) for s in ("ringing", "no-answer", "canceled")]
     derived = rc.derive(events, turn_count=0)
-    assert derived is not None and str(derived[0]) == "call_setup"
+    assert derived is not None and str(derived[0]) == "canceled"
 
 
 @pytest.mark.parametrize("answered_by", ["machine_end_beep", "machine_start", "fax"])

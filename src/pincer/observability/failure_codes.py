@@ -36,6 +36,8 @@ class FailureCode(StrEnum):
     TWILIO_API = "twilio_api"
     TWIML_ERROR = "twiml_error"
     CALL_SETUP = "call_setup"
+    # Canceled while it was still queued or ringing.
+    CANCELED = "canceled"
     # Outbound call whose briefing could not be recovered at relay setup.
     # Refused rather than run: an unbriefed outbound call is a generic
     # assistant monologue on a call the user gave a task to.
@@ -107,7 +109,7 @@ NOT_CONNECTED_STATUS: dict[str, FailureCode] = {
     "busy": FailureCode.BUSY,
     "no-answer": FailureCode.NO_ANSWER,
     "failed": FailureCode.CALL_SETUP,
-    "canceled": FailureCode.CALL_SETUP,
+    "canceled": FailureCode.CANCELED,
 }
 
 # Ended on purpose by the owner: nothing failed, so no error budget burns.
@@ -150,6 +152,7 @@ DESCRIPTIONS: dict[FailureCode, str] = {
     FailureCode.TWILIO_API: "Twilio REST API rejected or failed the request",
     FailureCode.TWIML_ERROR: "Twilio could not execute our TwiML (fallback handler fired)",
     FailureCode.CALL_SETUP: "Call could not be placed at all",
+    FailureCode.CANCELED: "Call was canceled before anyone answered",
     FailureCode.BRIEFING_LOST: "Outbound call refused: the task it was given could not be recovered",
     FailureCode.STT_ERROR: "Speech recognition failed or returned nothing usable",
     FailureCode.TTS_ERROR: "Speech synthesis failed (voice unusable or provider error)",
@@ -207,7 +210,8 @@ _REASON_PATTERNS: tuple[tuple[re.Pattern[str], FailureCode], ...] = (
     (re.compile(r"websocket|ws[-_ ]?(?:drop|close|disconnect)|1006|64107"), FailureCode.WS_DROP),
     (re.compile(r"64101|twiml"), FailureCode.TWIML_ERROR),
     (re.compile(r"twilio"), FailureCode.TWILIO_API),
-    (re.compile(r"call[-_ ]?setup|could not be placed|\bfailed\b|canceled|cancelled"), FailureCode.CALL_SETUP),
+    (re.compile(r"call[-_ ]?setup|could not be placed|\bfailed\b"), FailureCode.CALL_SETUP),
+    (re.compile(r"canceled|cancelled"), FailureCode.CANCELED),
     (re.compile(r"timeout_(?:greeting|outbound_greeting)"), FailureCode.SILENT_CALLEE),
     (re.compile(r"timeout"), FailureCode.PHASE_TIMEOUT),
     (re.compile(r"call_end_cleanup|hangup"), FailureCode.CALLEE_HANGUP),

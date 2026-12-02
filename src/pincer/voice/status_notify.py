@@ -83,6 +83,8 @@ class _OutboundCallInfo:
     tool_grants: frozenset[str] = frozenset()
     # Reloaded from its origin row after a restart: any live state it had is gone.
     restored: bool = False
+    # When the call was placed, for a call reloaded from its origin row.
+    placed_at: str = ""
     notified_stages: set[str] = field(default_factory=set)
 
 
@@ -304,11 +306,21 @@ async def notify_ended(call_sid: str, outcome: str = "", *, outcome_code: str = 
     return await finalize_report(call_sid, text, outcome_code)
 
 
+async def notify_ended_without_state(call_sid: str, outcome: str, failure_code: str, *, outcome_code: str) -> bool:
+    """`notify_ended` for a call with no live state, which no post-call pipeline will record."""
+    return await _finalize_without_state(call_sid, f"📞 Call ended — {outcome}", failure_code, outcome_code)
+
+
 def _not_connected_code(provider_status: str, failure_code: str) -> str:
     """Why nobody was reached, when Twilio's status or the failure code says ("" otherwise)."""
     if provider_status in (OUTCOME_BUSY, OUTCOME_NO_ANSWER, OUTCOME_FAILED, OUTCOME_CANCELED):
         return provider_status
-    by_code = {"busy": OUTCOME_BUSY, "no_answer": OUTCOME_NO_ANSWER, "voicemail": OUTCOME_VOICEMAIL}
+    by_code = {
+        "busy": OUTCOME_BUSY,
+        "no_answer": OUTCOME_NO_ANSWER,
+        "voicemail": OUTCOME_VOICEMAIL,
+        "canceled": OUTCOME_CANCELED,
+    }
     return by_code.get(failure_code, "")
 
 
@@ -490,6 +502,7 @@ def _info_from_row(row: dict[str, Any]) -> _OutboundCallInfo:
         pincer_user_id=str(row.get("pincer_user_id") or ""),
         session_key=str(row.get("session_key") or ""),
         restored=True,
+        placed_at=str(row.get("created_at") or ""),
     )
 
 
@@ -554,9 +567,68 @@ def interrupted_report(call_sid: str) -> str:
     return str(get_prompt("CALL_INTERRUPTED_REPORT", language)).format(target=target or "unknown")
 
 
+async def _finalize_without_state(call_sid: str, text: str, failure_code: str, outcome: str) -> bool:
+    """Deliver the final report of a call that has no live state here.
+
+    The post-call pipeline writes a call's row and links the report to its
+    thread, and it never runs for such a call (issue #438): without this its
+    thread shows it as purged, with no status.
+    """
+    info = await ensure_tracked(call_sid)
+    if info is not None and _db_path:
+        await _record_end(call_sid, info, failure_code)
+        text = await _link_to_thread(call_sid, text, info.language)
+    return await finalize_report(call_sid, text, outcome)
+
+
+async def _record_end(call_sid: str, info: _OutboundCallInfo, failure_code: str) -> None:
+    """Write the call's row unless it has one (a call answered before a
+    restart does, closed at startup). Best effort: the report matters more."""
+    service = await _store()
+    if service is None:
+        return
+    now = datetime.now(UTC).isoformat()
+    try:
+        if await service.get(call_sid) is not None:
+            return
+        await service.save_call(
+            {
+                "call_sid": call_sid,
+                "direction": "outbound",
+                # As `CallState.history_row` writes it for an outbound call.
+                "from_number": info.target_number,
+                "to_number": info.target_number,
+                "pincer_user_id": info.pincer_user_id,
+                "started_at": info.placed_at or now,
+                "ended_at": now,
+                "language": info.language,
+                "failure_code": failure_code,
+            },
+            thread_columns_from_members=True,
+        )
+    except Exception:
+        logger.warning("Call row not stored [%s]", call_sid, exc_info=True)
+
+
+async def _link_to_thread(call_sid: str, text: str, language: str) -> str:
+    """The report with its thread's header and link; unchanged when the call has no thread."""
+    from pincer.voice import threads
+
+    try:
+        manager = threads.get_thread_manager()
+        return threads.decorate_report(text, await manager.locate_call(call_sid), manager.settings, language)
+    except Exception:
+        logger.warning("Thread of call %s not found for its report", call_sid, exc_info=True)
+        return text
+
+
 async def finalize_interrupted(call_sid: str) -> bool:
     """Finalize a call whose live state was lost to a restart."""
-    return await finalize_report(call_sid, interrupted_report(call_sid), OUTCOME_INTERRUPTED)
+    from pincer.observability.failure_codes import FailureCode
+
+    return await _finalize_without_state(
+        call_sid, interrupted_report(call_sid), str(FailureCode.SHUTDOWN), OUTCOME_INTERRUPTED
+    )
 
 
 async def finalize_not_connected(call_sid: str, status: str) -> bool:
@@ -567,10 +639,9 @@ async def finalize_not_connected(call_sid: str, status: str) -> bool:
     info = _outbound_calls.get(call_sid)
     language = info.language if info else ""
     target = (info.target_name or info.target_number) if info else ""
-    report = render_not_connected_report(
-        target or "unknown", call_sid, str(NOT_CONNECTED_STATUS[status]), language, status
-    )
-    return await finalize_report(call_sid, report, outcome_code_for(status))
+    failure_code = str(NOT_CONNECTED_STATUS[status])
+    report = render_not_connected_report(target or "unknown", call_sid, failure_code, language)
+    return await _finalize_without_state(call_sid, report, failure_code, outcome_code_for(status))
 
 
 async def reconcile(

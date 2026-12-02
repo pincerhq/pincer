@@ -284,7 +284,7 @@ class PostCallProcessor:
         bookkeeping still happen: they are what the success numbers read.
         """
         provider_status = str(state.metadata.get(PROVIDER_STATUS_KEY) or "")
-        report = render_not_connected_report(target_label, call_sid, failure_code, language, provider_status)
+        report = render_not_connected_report(target_label, call_sid, failure_code, language)
         persisted = await self._persist(call_sid, state, transcript)
         opt_out_note, thread_update = await self._run_shared_pipeline(
             call_sid, state, transcript, None, call_analytics, language, note_user

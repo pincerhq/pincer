@@ -66,7 +66,7 @@ AMD_GRACE_SECONDS = 10.0
 #: Metadata key for WHY a call ended: a `FailureCode` value, set by whoever learns it.
 END_CODE_KEY = "end_code"
 #: Metadata key for the provider status that set `end_code`, when one did: the
-#: report wording can be more specific than the code (`canceled` vs `failed`).
+#: stored report outcome is that status.
 PROVIDER_STATUS_KEY = "provider_status"
 #: Metadata key for who hung the call up from outside it (`ENDED_BY_DASHBOARD`).
 #: An owner ending a call is not a failure; see VoiceChannel._handle_call_end.

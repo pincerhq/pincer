@@ -193,7 +193,7 @@ definition:
 |---|---|
 | connection rate | attempted calls, **excluding** those a policy declined before dialling |
 | technical failure rate | all terminated calls; only `technical` failures are the numerator |
-| unexpected disconnect rate | calls that connected; numerator is `ws_drop`, `no_audio`, `stuck`, `twilio_api`, `twiml_error`, `call_setup` |
+| unexpected disconnect rate | calls that connected; numerator is `ws_drop`, `no_audio`, `stuck`, `twilio_api`, `twiml_error`, `call_setup`, `canceled` |
 
 A rate with an empty denominator is `null`, not `0%` — "no calls" is not "0%
 success".

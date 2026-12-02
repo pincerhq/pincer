@@ -825,8 +825,6 @@ async def _handle_amd_verdict(call_sid: str, answered_by: str, user_lang: str) -
     if not (answered_by.startswith("machine") or answered_by == "fax"):
         return False
 
-    from pincer.voice.status_notify import notify_ended
-
     amd_state = _engine.get_call_state(call_sid) if _engine else None
     if amd_state is not None and amd_state.metadata.get("caller_spoke"):
         # AMD false positive: a human is already mid-conversation. Acting
@@ -864,7 +862,14 @@ async def _handle_amd_verdict(call_sid: str, answered_by: str, user_lang: str) -
         logger.info("AMD verdict [%s] — call already torn down, leaving the report to the pipeline", call_sid)
     else:
         # No conversation state -> end_call fires no post-call pipeline
-        await notify_ended(call_sid, not_connected_reason(FailureCode.VOICEMAIL, user_lang), outcome_code="voicemail")
+        from pincer.voice.status_notify import notify_ended_without_state
+
+        await notify_ended_without_state(
+            call_sid,
+            not_connected_reason(FailureCode.VOICEMAIL, user_lang),
+            str(FailureCode.VOICEMAIL),
+            outcome_code="voicemail",
+        )
     if _engine:
         # The call is live (greeting a voicemail box) — always hang up
         await _engine.end_call(call_sid)
@@ -980,10 +985,13 @@ async def voice_status(request: Request) -> PlainTextResponse:
                 logger.info("Status '%s' [%s] — call already torn down, pipeline owns the report", status, call_sid)
             else:
                 # The call never had state, so no pipeline will run
-                from pincer.voice.status_notify import outcome_code_for
+                from pincer.voice.status_notify import notify_ended_without_state, outcome_code_for
 
-                await notify_ended(
-                    call_sid, not_connected_reason(end_code, user_lang, status), outcome_code=outcome_code_for(status)
+                await notify_ended_without_state(
+                    call_sid,
+                    not_connected_reason(end_code, user_lang),
+                    str(end_code),
+                    outcome_code=outcome_code_for(status),
                 )
 
         elif status == "completed" and _engine:

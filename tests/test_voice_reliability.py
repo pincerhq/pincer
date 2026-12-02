@@ -245,7 +245,8 @@ class TestStatusNotify:
         (False, "busy", "busy", "busy"),
         (False, "no_answer", "", "no-answer"),
         (False, "voicemail", "", "voicemail"),
-        (False, "call_setup", "canceled", "canceled"),
+        (False, "canceled", "canceled", "canceled"),
+        (False, "canceled", "", "canceled"),
     ],
 )
 def test_final_outcome_code_is_the_same_on_every_path(completed, end_code, provider_status, expected):

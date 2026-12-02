@@ -131,6 +131,7 @@ class TestPromptI18n:
             "busy",
             "no_answer",
             "call_setup",
+            "canceled",
             "voicemail",
             "shutdown",
             "stuck",

@@ -2167,9 +2167,7 @@ class VoiceChannel(BaseChannel):
             from pincer.voice.outcome import not_connected_reason
             from pincer.voice.status_notify import get_call_language
 
-            reason = not_connected_reason(
-                end_code, get_call_language(call_sid), str(state.metadata.get(PROVIDER_STATUS_KEY) or "")
-            )
+            reason = not_connected_reason(end_code, get_call_language(call_sid))
             outcome = f"{reason} ({state.duration_seconds}s)"
         if unverified:
             outcome += " — note: the agent made a completion claim I could not verify against tool results"

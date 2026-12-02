@@ -688,7 +688,7 @@ async def test_a_timed_out_dial_with_unknown_outcome_is_not_a_rejection(telemetr
         ("busy", "busy"),
         ("no-answer", "no_answer"),
         ("failed", "call_setup"),
-        ("canceled", "call_setup"),
+        ("canceled", "canceled"),
     ],
 )
 async def test_a_dial_that_ended_before_it_was_confirmed_is_not_a_success(telemetry, twilio_status, failure_code):

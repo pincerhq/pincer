@@ -210,7 +210,8 @@ class ThreadCall:
 
 @dataclass
 class ThreadUpdate:
-    """What `update_after_call` did — the post-call report renders from this."""
+    """A call's place in its thread and what `update_after_call` changed — the
+    post-call report renders from this."""
 
     thread: Thread
     call_index: int = 1
@@ -513,6 +514,10 @@ class ThreadManager:
     @property
     def db_path(self) -> str:
         return self._db_path
+
+    @property
+    def settings(self) -> Any:
+        return self._settings
 
     def _url_for_store(self) -> str:
         return get_database_url(Path(self._db_path))
@@ -939,16 +944,30 @@ class ThreadManager:
                 logger.warning("Thread %s owner not claimed", thread_id, exc_info=True)
         await self._write_thread_note(thread, note_user)
 
-        members = await self.calls(thread_id)
-        index = next((i for i, c in enumerate(members, start=1) if c.call_sid == call_sid), len(members))
+        index, total = await self._position(call_sid, thread_id)
         return ThreadUpdate(
             thread=thread,
             call_index=index,
-            call_total=len(members),
+            call_total=total,
             commitments_changed=changed,
             resolved_now=resolved_now,
             summary_failed=failed,
         )
+
+    async def locate_call(self, call_sid: str) -> ThreadUpdate | None:
+        """Where a call sits in its thread, with nothing folded in: for a call
+        that ended without a post-call pipeline. None when it is threadless."""
+        thread = await self.get(await self.thread_for_call(call_sid))
+        if thread is None:
+            return None
+        index, total = await self._position(call_sid, thread.thread_id)
+        return ThreadUpdate(thread=thread, call_index=index, call_total=total)
+
+    async def _position(self, call_sid: str, thread_id: str) -> tuple[int, int]:
+        """(the call's 1-based place in its thread, the thread's number of calls)"""
+        members = await self.calls(thread_id)
+        index = next((i for i, c in enumerate(members, start=1) if c.call_sid == call_sid), len(members))
+        return index, len(members)
 
     @staticmethod
     def _thread_note_user(thread: Thread, note_user: NoteUser, previous: Sequence[Any]) -> str:
