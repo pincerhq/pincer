@@ -588,7 +588,7 @@ def test_decorate_report_is_identity_without_a_thread():
 
 def test_thread_deep_link_uses_dashboard_when_configured():
     assert th.thread_deep_link(SimpleNamespace(dashboard_url="https://x.test/"), "thr_a") == (
-        "https://x.test/voice/threads/thr_a"
+        "https://x.test/telephony/threads/thr_a"
     )
     assert th.thread_deep_link(SimpleNamespace(dashboard_url=""), "thr_a") == "thr_a"
 

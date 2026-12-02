@@ -789,7 +789,7 @@ See [Background Tasks](background-tasks.md) for the full architecture.
 | `PINCER_AUTH_LOCKOUT_SECONDS` | `300` | Base lockout window; doubles per further failure (max 1h) |
 | `PINCER_DASHBOARD_HOST` | `127.0.0.1` | API bind address |
 | `PINCER_DASHBOARD_PORT` | `8080` | API port |
-| `PINCER_DASHBOARD_URL` | | External URL for CORS |
+| `PINCER_DASHBOARD_URL` | | Web app address: allowed as a CORS origin, and the base of the thread links in call reports |
 | `PINCER_DEBUG` | `false` | Enable debug mode |
 | `PINCER_AUDIT_DISABLED` | `false` | Disable audit logging |
 | `PINCER_TOOL_APPROVAL` | `auto` | Tool approval mode |

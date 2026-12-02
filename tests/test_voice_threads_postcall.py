@@ -162,7 +162,7 @@ async def test_report_carries_the_thread_header(threaded, notify_capture):
     # The Sprint 3 report is kept intact underneath the thread header.
     assert "Anruf bei Dr. Müller beendet" in report
     assert "Offen: callee: Die Praxis ruft am Freitag zurück" in report
-    assert f"https://pincer.test/voice/threads/{threaded.thread.thread_id}" in report
+    assert f"https://pincer.test/telephony/threads/{threaded.thread.thread_id}" in report
     assert "✅ Anliegen erledigt." not in report  # a commitment is still open
 
 

@@ -730,6 +730,11 @@ the `thread_lookup` tool finds the `thread_id` to pass to the next call. That
 tool is Tier X on calls — the person on the phone must never be able to
 enumerate the user's open matters.
 
+The call report links to the thread's page in the web app,
+`{PINCER_DASHBOARD_URL}/telephony/threads/{id}`, whether or not the call was
+answered. `PINCER_DASHBOARD_URL` must be the web app's address; without it the
+report shows the bare thread id.
+
 **Whose a thread is.** A thread has an owner, the Pincer identity the matter
 belongs to: the user who placed the call that opened it, or the signed-in user
 who created it through `POST /api/voice/threads`. A thread without one (opened

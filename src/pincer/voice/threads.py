@@ -1199,9 +1199,13 @@ _REPORT_STRINGS: dict[str, dict[str, str]] = {
 
 
 def thread_deep_link(settings: Any, thread_id: str) -> str:
-    """Dashboard URL for a thread, or the bare id when no dashboard is configured."""
+    """The web app's page for a thread, or the bare id when no dashboard is configured.
+
+    `/telephony/threads/{id}` is a route of the web app, not of this API, whose
+    own thread endpoints are under `/api/voice/threads`.
+    """
     base = str(getattr(settings, "dashboard_url", "") or "").strip().rstrip("/")
-    return f"{base}/voice/threads/{thread_id}" if base.startswith("http") else thread_id
+    return f"{base}/telephony/threads/{thread_id}" if base.startswith("http") else thread_id
 
 
 def decorate_report(report: str, update: ThreadUpdate | None, settings: Any = None, language: str = "") -> str:
