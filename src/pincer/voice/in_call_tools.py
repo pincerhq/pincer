@@ -41,11 +41,13 @@ import secrets
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache, cached_property
 from typing import TYPE_CHECKING, Any
 
+from pincer.integrations.google.calendar_conflicts import UNCHECKED_MARKER
 from pincer.integrations.google.calendar_tz import is_date_only, localize, needs_zone
+from pincer.tools.approval import asks_for_consent
 from pincer.voice import approvals, tool_policy
 from pincer.voice.engine import CallDirection
 from pincer.voice.localtime import get_voice_timezone
@@ -54,6 +56,7 @@ from pincer.voice.safety_gates import ConfirmationStatus, parse_confirmation
 from pincer.voice.state_machine import CallPhase
 from pincer.voice.tool_speech import (
     describe_action,
+    is_overlap_refusal,
     render,
     render_denied,
     render_duplicate,
@@ -320,7 +323,7 @@ class InCallToolGate:
         engine: VoiceEngine | None = None,
         approval_target: tuple[str, str] | None = None,
         allowed_tools: frozenset[str] | set[str] | None = None,
-        requires_approval: Callable[[str], bool] | None = None,
+        requires_approval: Callable[[str, dict[str, Any] | None], bool] | None = None,
     ) -> None:
         self.call_sid = call_sid
         self.state = state
@@ -627,6 +630,19 @@ class InCallToolGate:
             return result
 
         spoken = render(tool_name, content, lang, args, self.call_zone)
+        if is_overlap_refusal(tool_name, content):
+            # Nothing was written: not a write against the budget, and the confirmation was for that time.
+            unchecked = content.startswith(UNCHECKED_MARKER)
+            reason = tool_policy.REASON_CALENDAR_UNCHECKED if unchecked else tool_policy.REASON_CALENDAR_OVERLAP
+            refused = await self._deny(tool_name, args, decision, reason, approval_mode=approval_mode)
+            tool_policy.clear_verbal_confirmation(self.state)
+            self.pending = None
+            if unchecked:
+                self._add_deferred(tool_name, args, reason)
+                advice = "Tell the caller it is not booked and that it will be followed up."
+            else:
+                advice = "Tell the caller and offer another time; do not book over it."
+            return replace(refused, content=f"[TOOL DENIED: {reason}] {spoken} {advice}")
         if decision.tier == tool_policy.TIER_W:
             self.state.metadata[tool_policy.META_WRITES_USED] = self.writes_used + 1
             tool_policy.clear_verbal_confirmation(self.state)
@@ -835,6 +851,8 @@ class InCallToolGate:
     ) -> GateResult:
         lang, _ = self.language()
         description = describe_action(tool_name, args, lang, self.call_zone)
+        if asks_for_consent(args):
+            description = f"{description} {self.prompt('OVERLAP_CONSENT_NOTE')}"
         user_id, channel = self.approval_target or ("", "")
         timeout = float(getattr(self.settings, "voice_approval_timeout_s", 25) or 25)
         self._metric(tool_name, decision, "need_user_approval", decision.reason)

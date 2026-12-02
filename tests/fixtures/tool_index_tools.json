@@ -85,14 +85,14 @@
   },
   {
     "name": "google__create_event",
-    "description": "Create a new Google Calendar event with optional attendees, location, and description. Only for a new event that does not exist yet: never use it to change, rename or reschedule an existing event — call google__update_event with the event's ID for that (find the ID with google__search_events or google__list_events). Set add_meet_link=True to auto-create a new Google Meet conference. Or set meet_link to the URI of an existing Meet space."
+    "description": "Create a new Google Calendar event with optional attendees, location, and description. Only for a new event that does not exist yet: never use it to change, rename or reschedule an existing event — call google__update_event with the event's ID for that (find the ID with google__search_events or google__list_events). Set add_meet_link=True to auto-create a new Google Meet conference. Or set meet_link to the URI of an existing Meet space. If the new time overlaps an existing busy event (on any of the user's calendars), nothing is written and the collisions are returned: tell the user which events collide and ask how to proceed before calling again."
   },
   {
     "name": "google__update_event",
-    "description": "Edit an existing calendar event (meeting or appointment) by its ID: reschedule or move it to another time or day, rename it, change the time, or change details such as description or location. Empty fields are kept, but a new start alone moves the end too (duration kept); the event keeps its ID. Use this — not google__create_event — for any change to an event; without the ID, find it first with google__search_events (and calendar_id, if not primary). Times without a UTC offset are read in the calendar's timezone, as listed; the event keeps its own timezone."
+    "description": "Edit an existing calendar event (meeting or appointment) by its ID: reschedule or move it to another time or day, rename it, change the time, or change details such as description or location. Empty fields are kept, but a new start alone moves the end too (duration kept); the event keeps its ID. Use this — not google__create_event — for any change to an event; without the ID, find it first with google__search_events (and calendar_id, if not primary). Times without a UTC offset are read in the calendar's timezone, as listed; the event keeps its own timezone. If the new time overlaps an existing busy event (on any of the user's calendars), nothing is written and the collisions are returned: tell the user which events collide and ask how to proceed before calling again."
   },
   {
     "name": "google__move_event",
-    "description": "Move a calendar event to a different calendar. This is not for changing the time: to reschedule an event, use google__update_event."
+    "description": "Move a calendar event to a different calendar. This is not for changing the time: to reschedule an event, use google__update_event. If the new time overlaps an existing busy event (on any of the user's calendars), nothing is written and the collisions are returned: tell the user which events collide and ask how to proceed before calling again."
   }
 ]

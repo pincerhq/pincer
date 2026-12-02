@@ -147,6 +147,23 @@ def client_event_id(seed: str, calendar_id: str, body: dict[str, Any]) -> str:
     return base64.b32hexencode(digest).decode().rstrip("=").lower()
 
 
+def candidate_event_ids(seed: str, calendar_id: str, body: dict[str, Any]) -> list[str]:
+    """Every client ID a create with these details may land under, as ``create`` derives them.
+
+    Args:
+        seed: The dedup seed (idempotency key or turn ID).
+        calendar_id: The calendar being written.
+        body: The event body (its title and start/end instants go into the ID).
+
+    Returns:
+        The first ID, then one per deleted (or purged) predecessor, ``MAX_ID_GENERATIONS`` in all.
+    """
+    ids = [client_event_id(seed, calendar_id, body)]
+    while len(ids) < MAX_ID_GENERATIONS:
+        ids.append(client_event_id(f"{seed}\x1fafter-cancelled:{ids[-1]}", calendar_id, body))
+    return ids
+
+
 def _confirmed(saved: Any) -> dict[str, Any]:
     if not isinstance(saved, dict) or not saved.get("id"):
         raise CalendarWriteNotConfirmedError
@@ -257,18 +274,20 @@ async def create(
     then reported as "already created", which is still one event, correctly.)
     """
     trace = trace or Trace()
-    event_id = client_event_id(seed, calendar_id, body)
-    with _logged_if_raised("create", trace, calendar_id, body, lambda: event_id):
-        for _generation in range(MAX_ID_GENERATIONS):
+    tried: list[str] = []  # the last one is the ID a failure is logged under
+    with _logged_if_raised("create", trace, calendar_id, body, lambda: tried[-1]):
+        for event_id in candidate_event_ids(seed, calendar_id, body):
+            tried.append(event_id)
             outcome = await _insert_or_fetch(svc, calendar_id, body, event_id, insert_kwargs)
             if outcome is not None:
                 saved, existed, recovered = outcome
                 break
-            # That ID belongs to a deleted (or purged) event: derive the next one.
-            event_id = client_event_id(f"{seed}\x1fafter-cancelled:{event_id}", calendar_id, body)
+            # That ID belongs to a deleted (or purged) event: try the next derived one.
         else:
             raise RuntimeError(ALL_IDS_TAKEN_MESSAGE)
-    event = _logged_and_confirmed("create", trace, calendar_id, saved, event_id=event_id, existed=existed, request=body)
+    event = _logged_and_confirmed(
+        "create", trace, calendar_id, saved, event_id=tried[-1], existed=existed, request=body
+    )
     return CreateResult(event=event, existed=existed, recovered=recovered)
 
 

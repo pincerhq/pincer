@@ -11,6 +11,7 @@ from pincer.tools.approval import (
     APPROVAL_MODES,
     NON_CRITICAL_TOOLS,
     ApprovalPolicy,
+    consent_given,
     is_critical,
     parse_tool_names,
 )
@@ -212,6 +213,37 @@ def test_never_override_ungates_a_critical_tool() -> None:
 def test_always_override_gates_a_non_critical_tool() -> None:
     reg = _registry(ApprovalPolicy(always=frozenset({"google__create_event"})))
     assert reg.requires_approval("google__create_event") is True
+
+
+def test_a_consent_flag_gates_a_non_critical_write() -> None:
+    """allow_overlap double-books: the user confirms it, even for a non-critical booking tool."""
+    reg = _registry()
+    assert reg.requires_approval("google__create_event", {"allow_overlap": True}) is True
+    assert reg.requires_approval("google__create_event", {"allow_overlap": False}) is False
+    assert reg.requires_approval("google__create_event", {}) is False
+
+
+@pytest.mark.parametrize("value", ["true", "True", "yes", "false", 1, "1", ["x"]])
+def test_any_consent_flag_value_but_false_is_gated(value: object) -> None:
+    """Nothing coerces a model's arguments: the gate must catch every value a tool could act on."""
+    assert _registry().requires_approval("google__create_event", {"allow_overlap": value}) is True
+
+
+@pytest.mark.parametrize("value", [None, False, 0, 1, "", "false", "yes", "1", ["x"]])
+def test_only_true_gives_consent(value: object) -> None:
+    assert consent_given(value) is False
+    assert consent_given(True) and consent_given("true")
+
+
+def test_a_consent_flag_respects_mode_none_and_never() -> None:
+    args = {"allow_overlap": True}
+    assert _registry(ApprovalPolicy(mode="none")).requires_approval("google__create_event", args) is False
+    never = ApprovalPolicy(never=frozenset({"google__create_event"}))
+    assert _registry(never).requires_approval("google__create_event", args) is False
+
+
+def test_a_consent_flag_does_not_gate_a_read() -> None:
+    assert _registry().requires_approval("file_read", {"allow_overlap": True}) is False
 
 
 def test_always_override_can_gate_an_undeclared_tool() -> None:

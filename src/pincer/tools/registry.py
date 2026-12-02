@@ -104,16 +104,18 @@ class ToolRegistry:
             )
         return schemas
 
-    def requires_approval(self, name: str) -> bool:
+    def requires_approval(self, name: str, arguments: dict[str, Any] | None = None) -> bool:
         """Whether a tool needs user approval, after applying the approval policy.
 
         The declared flag on `ToolDef` says "this tool writes"; the policy
         decides whether that write is critical enough to interrupt the user.
+        ``arguments``, when given, are the call's: one setting a consent flag
+        (``allow_overlap``) is gated even for a non-critical tool.
         """
         tool = self._tools.get(name)
         if tool is None:
             return False
-        return self._approval_policy.requires_approval(name, declared=tool.require_approval)
+        return self._approval_policy.requires_approval(name, declared=tool.require_approval, arguments=arguments)
 
     async def approval_display_args(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Arguments as an approval prompt should show them. The tool still runs with *arguments*.

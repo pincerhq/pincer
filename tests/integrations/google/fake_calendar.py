@@ -112,6 +112,31 @@ class _CalendarList:
 
         return _Request(_run)
 
+    def list(self, **kwargs: Any) -> _Request:
+        """The user's calendar list: every fake calendar, with its ``accessRole`` / ``selected``
+        (``add_calendar``'s, owner and shown by default); ``minAccessRole="writer"`` drops readers."""
+
+        def _run() -> dict[str, Any]:
+            self._fake.calls.append(("calendarList.list", dict(kwargs)))
+            items = []
+            for cal_id, cal in self._fake.calendar_data.items():
+                if kwargs.get("minAccessRole") == "writer" and cal["accessRole"] not in ("owner", "writer"):
+                    continue
+                primary = cal_id == "primary"
+                items.append(
+                    {
+                        "id": "owner@example.com" if primary else cal_id,
+                        "summary": "owner@example.com" if primary else cal_id,
+                        "timeZone": cal["timeZone"],
+                        "accessRole": cal["accessRole"],
+                        "selected": cal["selected"],
+                        **({"primary": True} if primary else {}),
+                    }
+                )
+            return {"items": items}
+
+        return _Request(_run)
+
 
 class _Events:
     def __init__(self, fake: FakeCalendarService) -> None:
@@ -145,6 +170,34 @@ class _Events:
                     key, _, value = str(prop).partition("=")
                     if event.get("extendedProperties", {}).get("private", {}).get(key) != value:
                         continue
+                items.append(event)
+            items.sort(key=lambda e: self._fake.instants(e, cal["timeZone"])[0])
+            limit = int(kwargs.get("maxResults") or 250)
+            offset = int(kwargs.get("pageToken") or 0)
+            page: dict[str, Any] = {"items": copy.deepcopy(items[offset : offset + limit]), "timeZone": cal["timeZone"]}
+            if offset + limit < len(items):
+                page["nextPageToken"] = str(offset + limit)
+            return page
+
+        return _Request(_run)
+
+    def instances(self, calendarId: str, eventId: str, **kwargs: Any) -> _Request:  # noqa: N803
+        """A series' occurrences: the stored events whose ``recurringEventId`` is ``eventId``
+        (seed them with ``seed_occurrence``), within timeMin/timeMax, by start."""
+
+        def _run() -> dict[str, Any]:
+            self._fake.calls.append(("events.instances", {"calendarId": calendarId, "eventId": eventId, **kwargs}))
+            cal = self._fake.calendar(calendarId)
+            self._fake.event(calendarId, eventId)
+            t_min = _parse_bound("timeMin", kwargs["timeMin"]) if "timeMin" in kwargs else None
+            t_max = _parse_bound("timeMax", kwargs["timeMax"]) if "timeMax" in kwargs else None
+            items = []
+            for event in cal["events"].values():
+                if event.get("recurringEventId") != eventId or event.get("status") == "cancelled":
+                    continue
+                start, end = self._fake.instants(event, cal["timeZone"])
+                if (t_min is not None and end <= t_min) or (t_max is not None and start >= t_max):
+                    continue
                 items.append(event)
             items.sort(key=lambda e: self._fake.instants(e, cal["timeZone"])[0])
             limit = int(kwargs.get("maxResults") or 250)
@@ -310,8 +363,16 @@ class FakeCalendarService:
         return _FreeBusy(self)
 
     # ── Test helpers ─────────────────────────────────────────────────────
-    def add_calendar(self, calendar_id: str, time_zone: str) -> None:
-        self.calendar_data[calendar_id] = {"timeZone": time_zone, "events": {}, "purged": set()}
+    def add_calendar(
+        self, calendar_id: str, time_zone: str, *, access_role: str = "owner", selected: bool = True
+    ) -> None:
+        self.calendar_data[calendar_id] = {
+            "timeZone": time_zone,
+            "events": {},
+            "purged": set(),
+            "accessRole": access_role,
+            "selected": selected,
+        }
 
     def calendar(self, calendar_id: str) -> dict[str, Any]:
         cal = self.calendar_data.get(calendar_id)
@@ -336,6 +397,24 @@ class FakeCalendarService:
         event_id = f"evt{next(self._ids)}"
         cal["events"][event_id] = self.store(
             cal, {"id": event_id, "summary": summary, "start": start_field, "end": end_field}
+        )
+        return event_id
+
+    def seed_occurrence(self, calendar_id: str, series_id: str, start: str, end: str) -> str:
+        """One occurrence of the series ``series_id`` (listed by ``events.instances`` and,
+        like Google with singleEvents, by ``events.list``)."""
+        series = self.event(calendar_id, series_id)
+        event_id = f"{series_id}_{datetime.fromisoformat(start).astimezone(UTC):%Y%m%dT%H%M%SZ}"
+        self.calendar(calendar_id)["events"][event_id] = self.store(
+            self.calendar(calendar_id),
+            {
+                "id": event_id,
+                "summary": series.get("summary", ""),
+                "recurringEventId": series_id,
+                "iCalUID": series.get("iCalUID", f"{series_id}@google.com"),
+                "start": {"dateTime": start},
+                "end": {"dateTime": end},
+            },
         )
         return event_id
 

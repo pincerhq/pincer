@@ -735,7 +735,7 @@ class VoiceChannel(BaseChannel):
             requires_approval=self._call_requires_approval,
         )
 
-    def _call_requires_approval(self, name: str) -> bool:
+    def _call_requires_approval(self, name: str, arguments: dict[str, Any] | None = None) -> bool:
         """The standard approval policy for a registered caller's write.
 
         Fail closed: a tool the registry does not know (or no registry at
@@ -745,7 +745,7 @@ class VoiceChannel(BaseChannel):
         tools = self._tools
         if tools is None or name not in tools.list_tools():
             return True
-        return bool(tools.requires_approval(name))
+        return bool(tools.requires_approval(name, arguments))
 
     def get_tool_gate(self, call_sid: str) -> InCallToolGate | None:
         return self._tool_gates.get(call_sid)

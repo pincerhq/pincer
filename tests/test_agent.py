@@ -1334,6 +1334,59 @@ async def test_run_headless_skips_approval(settings, mock_llm, session_manager, 
     assert "done" in result
 
 
+@pytest.mark.parametrize("value", [True, "true", "yes", 1])
+async def test_run_headless_refuses_a_consent_flag(settings, mock_llm, session_manager, cost_tracker, value):
+    """#307: allow_overlap needs the user's consent; a headless run has no user to give it."""
+    registry = ToolRegistry()
+    booked: list[dict] = []
+
+    async def book(**kwargs) -> str:
+        booked.append(kwargs)
+        return "booked"
+
+    registry.register(name="google__create_event", description="book", handler=book, require_approval=True)
+    mock_llm.complete.side_effect = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCall(id="tc1", name="google__create_event", arguments={"allow_overlap": value})],
+            model="test",
+            input_tokens=10,
+            output_tokens=5,
+            stop_reason="tool_use",
+        ),
+        LLMResponse(content="It overlaps.", model="test", input_tokens=10, output_tokens=5, stop_reason="end_turn"),
+    ]
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry)
+
+    await agent.run_headless("book it", user_id="usr1", channel="scheduled")
+
+    assert booked == []
+    tool_result = mock_llm.complete.call_args_list[1].kwargs["messages"][-1]
+    assert "allow_overlap needs the user's consent" in tool_result.content
+
+
+async def test_a_consent_flag_asks_for_approval_in_chat(settings, mock_llm, session_manager, cost_tracker):
+    """A non-critical booking runs unprompted, but not with allow_overlap: the user confirms it."""
+    registry = ToolRegistry()
+
+    async def book(**kwargs) -> str:
+        return "booked"
+
+    registry.register(name="google__create_event", description="book", handler=book, require_approval=True)
+    approval_callback = AsyncMock(return_value=True)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry, approval_callback=approval_callback)
+    turn = await agent._begin_turn("usr1")
+
+    plain = ToolCall(id="tc1", name="google__create_event", arguments={})
+    await agent._execute_tool(plain, "usr1", "whatsapp", None, None, skip_approval=False, turn=turn)
+    approval_callback.assert_not_awaited()
+
+    consent = ToolCall(id="tc2", name="google__create_event", arguments={"allow_overlap": True})
+    result = await agent._execute_tool(consent, "usr1", "whatsapp", None, None, skip_approval=False, turn=turn)
+    approval_callback.assert_awaited_once()
+    assert result.content == "booked"
+
+
 @pytest.mark.asyncio
 async def test_run_headless_allowed_tools_filters_schema(
     settings, mock_llm, session_manager, cost_tracker, tool_registry

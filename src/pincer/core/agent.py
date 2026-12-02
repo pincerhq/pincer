@@ -59,6 +59,7 @@ from pincer.memory.base import (
     PINCER_MEMORY_USER_REQUEST_PREFIX,
 )
 from pincer.memory.profile import get_preferred_language
+from pincer.tools.approval import asks_for_consent, consent_flags_set
 from pincer.tools.builtin.language_pref import TOOL_NAME as LANGUAGE_TOOL_NAME
 from pincer.tools.path_sandbox import SandboxDenied
 from pincer.utils.shield import shielded
@@ -95,6 +96,11 @@ logger = logging.getLogger(__name__)
 
 _MAX_CONSECUTIVE_ERRORS = 3
 _HEADLESS_LLM_ERROR_TEXT = "Sorry, I couldn't complete this scheduled action due to an LLM error."
+# A headless run's answer to a tool call that sets a consent flag (tools.approval.CONSENT_FLAGS).
+_HEADLESS_CONSENT_REFUSAL = (
+    "Not done: {flags} needs the user's consent, and this run has no user to ask. Do not set it; "
+    "report the problem (for an overlap, which events collide) in your answer instead."
+)
 _BUDGET_REACHED_TEXT = (
     "Warning: Daily budget limit reached. Limit: ${limit:.2f}. I'll be back tomorrow, or you can increase the limit."
 )
@@ -569,6 +575,12 @@ def _refuse_truncated_output(response: LLMResponse, max_tokens: int) -> None:
     else:
         return
     raise LLMOutputTruncatedError(response.output_tokens, max_tokens)
+
+
+def _consent_refused(tool_call: ToolCall) -> ToolResult:
+    """A headless run's refusal of a call that waives a safety check only the user may waive."""
+    flags = ", ".join(consent_flags_set(tool_call.arguments))
+    return ToolResult(tool_call_id=tool_call.id, content=_HEADLESS_CONSENT_REFUSAL.format(flags=flags), is_error=True)
 
 
 def _headless_budget_text(stop: _BudgetStop, limit: float) -> str:
@@ -1506,8 +1518,12 @@ class Agent:
                 iteration_had_error = False
                 skills_loaded: list[str] = []
                 for tool_call in response.tool_calls:
-                    result = await self._execute_tool(
-                        tool_call, user_id, channel, channel_name, channel_user_id, skip_approval=True, turn=turn
+                    result = (
+                        _consent_refused(tool_call)
+                        if asks_for_consent(tool_call.arguments)
+                        else await self._execute_tool(
+                            tool_call, user_id, channel, channel_name, channel_user_id, skip_approval=True, turn=turn
+                        )
                     )
                     messages.append(
                         LLMMessage(
@@ -2940,7 +2956,7 @@ class Agent:
                     is_error=True,
                 )
 
-        if not skip_approval and self._tools.requires_approval(tool_call.name):
+        if not skip_approval and self._tools.requires_approval(tool_call.name, tool_call.arguments):
             if self._approval_callback:
                 try:
                     outcome = as_outcome(

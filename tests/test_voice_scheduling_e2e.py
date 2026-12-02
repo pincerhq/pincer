@@ -15,6 +15,7 @@ import pytest
 os.environ.setdefault("PINCER_ANTHROPIC_API_KEY", "sk-ant-test-key")
 
 from pincer.channels.phone_calls import VoiceChannel
+from pincer.integrations.google.calendar_conflicts import UNCHECKED_MARKER
 from pincer.tools.registry import ToolRegistry
 from pincer.voice import scheduling
 from pincer.voice.engine import CallDirection
@@ -356,6 +357,57 @@ class TestFinalizeAppointment:
         assert args["start"] == CANDIDATES[0]
         assert args["end"] == "2026-08-25T14:30:00+02:00"
         assert args["timezone"] == "Europe/Berlin"
+        assert "allow_overlap" not in args  # first through the tool's overlap check
+
+    @pytest.mark.parametrize(
+        ("lang", "warning"),
+        [
+            ("en", "⚠️ It overlaps: Steuerberater (Tuesday, August 25, 2026 at 14:15). Booked as agreed on the call"),
+            ("de", "⚠️ Überschneidet sich mit: Steuerberater (Dienstag, 25.08.2026 um 14:15 Uhr)."),
+        ],
+    )
+    async def test_an_agreed_slot_that_now_overlaps_is_booked_and_reported(self, lang, warning):
+        """The slot was free when offered; by the time it was agreed something else landed there.
+        The other party agreed, so it is booked — and the owner is told what it collides with."""
+        refusal = (
+            "NOT SAVED — the requested time overlaps 1 existing event(s), times in Europe/Berlin:\n"
+            "  2026-08-25T14:15:00+02:00 → 2026-08-25T15:00:00+02:00 — Steuerberater\n"
+            "  ID: evX\nTell the user about the overlap ..."
+        )
+        registry, calls = _google_registry(
+            create_results=[refusal, "Event created: 'x'\nID: ev1\nLink: https://cal.example/ev1"]
+        )
+        task = _task(status="confirmed", agreed_start=CANDIDATES[0])
+
+        note = await scheduling.finalize_appointment(registry, _settings(), task, "CA1", lang)
+
+        assert [c.get("allow_overlap") for c in calls["create"]] == [None, True]
+        assert note.startswith("📅")
+        assert "https://cal.example/ev1" in note
+        assert warning in note
+
+    @pytest.mark.parametrize(
+        ("lang", "refusal", "warning"),
+        [
+            ("en", "  2026-08-25 → 2026-08-25 — Vacation | all day", "Vacation (Tuesday, August 25, 2026, all day)"),
+            ("de", "  2026-08-25 → 2026-08-25 — Urlaub | all day", "Urlaub (Dienstag, 25.08.2026, ganztägig)"),
+            ("en", None, "could not be fully checked for overlaps"),
+            ("de", None, "nicht vollständig auf Überschneidungen geprüft"),
+        ],
+        ids=["all-day-en", "all-day-de", "unchecked-en", "unchecked-de"],
+    )
+    async def test_the_report_on_an_all_day_overlap_or_an_incomplete_check(self, lang, refusal, warning):
+        text = (
+            f"NOT SAVED — the requested time overlaps:\n{refusal}" if refusal else f"{UNCHECKED_MARKER} for overlaps."
+        )
+        registry, calls = _google_registry(create_results=[text, "Event created: 'x'\nID: ev1"])
+        task = _task(status="confirmed", agreed_start=CANDIDATES[0])
+
+        note = await scheduling.finalize_appointment(registry, _settings(), task, "CA1", lang)
+
+        assert calls["create"][1]["allow_overlap"] is True
+        assert warning in note
+        assert "00:00" not in note
 
     async def test_meet_keyword_requests_meet_link(self):
         registry, calls = _google_registry()
@@ -473,7 +525,8 @@ class TestCreateEventIdempotency:
 
     async def test_existing_key_returns_the_existing_event_without_a_duplicate(self):
         """Same key + same details = same client-supplied event ID: Google answers the
-        insert with 409 and the existing event is returned (no list lookup any more)."""
+        insert with 409 and the existing event is returned (no list lookup any more). Booked
+        as the voice path books it — allow_overlap, so the overlap guard lists nothing either."""
         import httplib2
         from googleapiclient.errors import HttpError
 
@@ -497,6 +550,7 @@ class TestCreateEventIdempotency:
             end="2026-08-25T14:30:00+02:00",
             timezone="Europe/Berlin",
             idempotency_key="pincer-appointment-task-1",
+            allow_overlap=True,
         )
         assert "already exists" in result
         assert "old-ev" in result

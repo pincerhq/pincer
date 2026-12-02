@@ -75,7 +75,7 @@ All Pincer built-in tools can be exposed. Configure which ones via `expose_tools
 | `email_send` | Draft and send email | **Yes** |
 | `calendar_today` | Today's Google Calendar events (MCP-only alias over `google__list_events`; "today" is the calendar's own day) | No |
 | `google__list_events` / `google__search_events` / `google__get_event` | Read Google Calendar | No |
-| `google__create_event` / `google__update_event` | Create or change calendar events | **Yes** |
+| `google__create_event` / `google__update_event` | Create or change calendar events (a time overlapping busy events is refused unless `allow_overlap` is set) | **Yes** |
 | `shell_exec` | Run shell commands | **Yes** |
 | `python_exec` | Execute Python code | **Yes** |
 | `file_read` | Read local files | No |

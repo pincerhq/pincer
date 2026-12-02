@@ -370,7 +370,9 @@ def _call_gate(settings: Settings, kind: str, registry: ToolRegistry):
         sm=CallStateMachine("CA-B1", is_outbound=True),
         settings=settings,
         allowed_tools=allowed_tools_for_call(settings, kind=kind, caller_class=CALLER_USER),
-        requires_approval=lambda name: name not in registry.list_tools() or registry.requires_approval(name),
+        requires_approval=lambda name, args: (
+            name not in registry.list_tools() or registry.requires_approval(name, args)
+        ),
     )
 
 
@@ -613,7 +615,7 @@ async def test_a_free_busy_check_from_a_bare_day_on_a_call_speaks_the_free_slots
 async def _deferred_on_a_call(settings: Settings, registry: ToolRegistry, tool: str, arguments: dict[str, Any]):
     """A call write the gate defers (the tool times out): the queued follow-up's draft arguments."""
     gate = _call_gate(settings, "generic", registry)
-    gate.requires_approval = lambda _name: False  # straight to execute, which then times out
+    gate.requires_approval = lambda _name, _args: False  # straight to execute, which then times out
     settings.voice_tool_timeout_s = 0.01
 
     async def _slow() -> tuple[str, bool]:
@@ -687,7 +689,7 @@ async def test_a_timed_out_booking_that_committed_is_not_duplicated_by_its_repla
     day = _tomorrow()
     arguments = {"summary": "Dentist", "start": f"{day}T14:00:00", "end": f"{day}T15:00:00"}
     gate = _call_gate(berlin_settings, "generic", registry)
-    gate.requires_approval = lambda _name: False  # straight to execute
+    gate.requires_approval = lambda _name, _args: False  # straight to execute
     berlin_settings.voice_tool_timeout_s = 0.5
     sent = dict(arguments)  # the gate writes the call's key into this dict, as the agent's executor sends it
 

@@ -23,6 +23,13 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from pincer.core.clock import load_zone
+from pincer.integrations.google.calendar_conflicts import (
+    CONFLICT_MARKER,
+    OVERLAP_GUARDED_TOOLS,
+    UNCHECKED_MARKER,
+    listed_conflicts,
+)
+from pincer.integrations.google.calendar_render import EVENT_LINE_RE
 from pincer.integrations.google.calendar_tz import is_date_only, localize_bound
 from pincer.voice.prompts import get_prompt
 
@@ -277,15 +284,12 @@ def _render_freebusy(result: str, args: dict[str, Any], language: str, zone: Zon
     return _tpl("google__check_freebusy.free", language).format(slots=slots)
 
 
-_EVENT_LINE_RE = re.compile(r"^\s*(\S+)\s+→\s+(\S+)\s+—\s+(.*?)(?:\s+\|.*)?$")
-
-
 def _render_list_events(result: str, language: str) -> str:
     if result.strip().lower().startswith("no events"):
         return _tpl("google__list_events.none", language)
     events: list[str] = []
     for line in result.splitlines():
-        match = _EVENT_LINE_RE.match(line)
+        match = EVENT_LINE_RE.match(line)
         if not match:
             continue
         start = parse_iso(match.group(1))
@@ -298,6 +302,27 @@ def _render_list_events(result: str, language: str) -> str:
         return _tpl("google__list_events.none", language)
     shown = _join(events[:MAX_LIST_ITEMS], language)
     return _tpl("google__list_events.some", language).format(count=len(events), events=shown)
+
+
+def is_overlap_refusal(tool_name: str, result: str) -> bool:
+    """A calendar write that wrote nothing: the time overlaps busy events, or could not be checked."""
+    return tool_name in OVERLAP_GUARDED_TOOLS and result.startswith(CONFLICT_MARKER)
+
+
+def _render_overlap(result: str, language: str) -> str:
+    """The refusal out loud: when the colliding events start — never their titles (the caller
+    on the phone may be a third party; free/busy reveals as much). An all-day event has no
+    start time to name: alone, it gets the sentence without one."""
+    if result.startswith(UNCHECKED_MARKER):
+        return _tpl("calendar.unchecked", language)
+    starts = []
+    for conflict in listed_conflicts(result):
+        start = None if conflict.all_day else parse_iso(conflict.start)
+        if start is not None:
+            starts.append(spoken_datetime(start, language))
+    if not starts:
+        return _tpl("calendar.overlap", language)
+    return _tpl("calendar.overlap_at", language).format(times=_join(starts[:MAX_LIST_ITEMS], language))
 
 
 def _render_create_event(result: str, language: str) -> str:
@@ -436,6 +461,8 @@ def render(
             text = _render_websearch(result, language)
         elif _is_error(result):
             text = str(get_prompt("TOOL_ERROR", language) or "")
+        elif is_overlap_refusal(tool_name, result):
+            text = _render_overlap(result, language)
         elif tool_name == "google__check_freebusy":
             text = _render_freebusy(result, args, language, zone)
         elif tool_name == "google__list_events":

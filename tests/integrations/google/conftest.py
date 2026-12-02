@@ -152,6 +152,8 @@ def mock_gmail_service(mock_factory):
 @pytest.fixture
 def mock_calendar_service(mock_factory):
     svc = _build_mock_service()
+    # An empty calendar: an unreadable listing would make the overlap check refuse every write.
+    svc.events().list().execute.return_value = {"items": []}
     services = getattr(mock_factory, "_services_dict", {})
     services["calendar"] = svc
 

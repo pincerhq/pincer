@@ -94,8 +94,11 @@ async def test_same_details_twice_in_one_turn_make_one_event(fake_registry, fake
 
 
 async def test_same_details_in_a_later_turn_make_a_second_event(fake_registry, fake):
+    """Dedup is per turn; a later identical booking is a new event (the user accepted the overlap)."""
     await fake_registry.execute("google__create_event", dict(DENTIST), context=_turn("turn-a"))
-    later = await fake_registry.execute("google__create_event", dict(DENTIST), context=_turn("turn-b"))
+    later = await fake_registry.execute(
+        "google__create_event", {**DENTIST, "allow_overlap": True}, context=_turn("turn-b")
+    )
 
     assert len(fake.events_on("primary")) == 2
     assert later.startswith("Event created: 'Dentist'")

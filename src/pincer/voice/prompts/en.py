@@ -267,6 +267,8 @@ DEFAULT_TIMEOUT_MESSAGE = "I'm sorry, I have to end the call here. Goodbye!"
 
 TOOL_WAIT_FILLER = "One moment, I'm checking that for you..."
 
+# Added to the owner's approval card when the write would double-book (allow_overlap).
+OVERLAP_CONSENT_NOTE = "(⚠️ over another appointment)"
 TOOL_HOLD = "One moment please, I'm just checking that with my colleague."
 
 TOOL_HOLD_REASSURE = "I'll be right back with you."
@@ -365,6 +367,9 @@ TOOL_SPEECH = {
     "google__list_events.some": "There are {count} appointment(s): {events}.",
     "google__create_event.ok": "The appointment is in the calendar.",
     "google__create_event.exists": "That appointment was already in the calendar.",
+    "calendar.unchecked": "I couldn't check the calendar completely, so nothing was booked.",
+    "calendar.overlap": "That time overlaps another appointment, so nothing was booked.",
+    "calendar.overlap_at": "That time overlaps another appointment at {times}, so nothing was booked.",
     "google__update_event.ok": "The appointment has been updated.",
     "send_owner_message.ok": "The message has been passed on.",
     "memory_note.ok": "Noted.",

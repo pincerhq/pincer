@@ -2037,6 +2037,45 @@ itself before a customer does; nothing here required a customer to notice first.
 
 ---
 
+### Fixed
+
+#### Calendar writes warn about overlapping appointments (#307)
+
+- `google__create_event`, `google__update_event` (when the time changes) and
+  `google__move_event` no longer write over busy time. They first look for
+  overlapping events on the target calendar and on the user's other calendars
+  they can write to (`calendarList` entries that are shown and writable). If
+  something collides, nothing is written: the result starts with `NOT SAVED`,
+  lists the colliding events, and tells the model to ask the user whether to
+  keep both, pick another time, or move the existing event. Events marked
+  free, cancelled or declined don't count, and neither does the event itself
+  (its copies on other calendars included). Moving a recurring series checks
+  each upcoming occurrence (90 days, up to 25). An update that takes no new
+  time is not checked: the same times sent again or, for a single event, only
+  shortened. A recurring series is skipped only when its times are unchanged.
+- The check fails closed. If a calendar can't be read completely (an error, more
+  than 1000 events, or no answer within 6 seconds on Google), nothing is written
+  and the model asks whether to try again or save without a complete check.
+- New `allow_overlap` parameter on those tools and on `outlook__create_event` /
+  `outlook__update_event` writes anyway. A chat call that sets it always asks
+  for ✅/❌ approval (even under the default `critical` mode), a scheduled run
+  may not set it, and on a phone call only the owner may, through the approval
+  card. Any value other than false counts as setting it for the approval; only
+  true makes the tool skip the check.
+- Outlook gets the same check over every calendar the user can edit. Times are
+  compared in the request's zone, so Windows zone names work.
+- Voice: a refused booking is not counted as a write and the caller hears when
+  the other appointment is, not what it is. The receptionist offers the next
+  free slot. An appointment call whose agreed slot has become busy since it
+  was offered still books it without asking the owner first, because the other
+  party has already agreed, and the post-call report names what it overlaps.
+
+#### Outlook: moving an event's start keeps its length (#307)
+
+- `outlook__update_event` with a new `start` and no `end` moves the end too, as
+  `google__update_event` does. Before, the old end stayed, so the event changed
+  length or ended before it started. This applies with `allow_overlap` as well.
+
 ## [0.8.0] — 2026-05-09
 
 ### Highlights

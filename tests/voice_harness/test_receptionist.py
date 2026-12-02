@@ -20,7 +20,7 @@ import pytest
 from pincer.channels.phone_calls import VoiceChannel
 from pincer.core.agent import StreamChunk, StreamEventType
 from pincer.tools.registry import ToolRegistry
-from pincer.voice import approvals, call_locks, status_notify
+from pincer.voice import approvals, call_locks, status_notify, tool_policy
 from pincer.voice.engine import CallDirection, ConversationRelayEngine
 from pincer.voice.prompts import get_prompt
 from pincer.voice.receptionist import profile as prof
@@ -126,6 +126,9 @@ class FakeCalendar:
         self.fail_create = False
         self.freebusy_calls = 0
         self.take_slot_on_recheck: str | None = None  # ISO start → becomes busy at write-time re-check
+        # The next create is refused by the tool's own overlap check (a busy event the
+        # free/busy re-check did not see, e.g. on the owner's other calendar).
+        self.refuse_next_create = False
         self.windows: list[tuple[str, str]] = []  # every (time_min, time_max) asked for
 
     def registry(self) -> ToolRegistry:
@@ -159,6 +162,13 @@ class FakeCalendar:
         async def create_event(**kwargs) -> str:
             if self.fail_create:
                 return "Error: calendar unavailable"
+            if self.refuse_next_create:
+                self.refuse_next_create = False
+                return (
+                    "NOT SAVED — the requested time overlaps 1 existing event(s), times in Europe/Berlin:\n"
+                    f"  {kwargs.get('start')} → {kwargs.get('end')} — Steuerberater [calendar: Arbeit]\n"
+                    "  ID: x\nTell the user about the overlap ..."
+                )
             self.created.append(kwargs)
             return f"Event created: '{kwargs.get('summary')}'\nStart: {kwargs.get('start')}\nID: ev1\nLink: https://cal/ev1"
 
@@ -525,6 +535,7 @@ async def test_booking_happy_path():
     event = h.calendar.created[0]
     assert event["summary"] == "Termin: Schmidt"
     assert event["idempotency_key"] == f"pincer-reception-{CALL}"
+    assert "allow_overlap" not in event  # the tool's own overlap check runs too
     assert "Gebucht via Pincer Rezeption, Anrufer: Schmidt" in event["description"]
     assert (
         h.last()
@@ -696,6 +707,26 @@ async def test_booking_race_slot_taken_at_write():
     assert h.last().startswith("Zur Bestätigung:")  # identity already known → straight to VERIFY
     await h.say("Ja.")
     assert h.calendar.created and h.state.metadata["reception"]["booking"]["booked"] is True
+
+
+async def test_booking_refused_by_the_tools_overlap_check_offers_another_slot():
+    h = await _start()
+    await h.say("Termin bitte.")
+    await h.say("Nächste Woche.")
+    first = h.session.booking.candidates[0]
+    h.calendar.refuse_next_create = True
+    await h.say("Den ersten.")
+    await h.say("Schmidt")
+    await h.say("Ja.")
+    await h.say("Ja.")  # verify → re-check passes → the tool refuses the overlap
+    assert not h.calendar.created
+    assert h.last().startswith("Entschuldigung, der Termin wurde gerade vergeben. Ich kann stattdessen ")
+    assert first not in h.session.booking.candidates
+    assert int(h.state.metadata.get(tool_policy.META_WRITES_USED, 0) or 0) == 0  # nothing was written
+    await h.say("Den ersten.")
+    await h.say("Ja.")
+    assert h.calendar.created and h.state.metadata["reception"]["booking"]["booked"] is True
+    _assert_no_leak(h)
 
 
 async def test_write_recheck_applies_the_slot_buffer():
