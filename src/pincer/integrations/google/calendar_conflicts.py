@@ -11,31 +11,45 @@ headless run may not set it at all — see ``tools.approval.CONSENT_FLAGS``).
 
 A recurring series being moved is checked occurrence by occurrence (the next
 ``MAX_SERIES_INSTANCES`` within ``SERIES_HORIZON``).
+
+The check fails closed: when a calendar could not be read completely (an error, more
+events than ``MAX_LIST_PAGES`` hold, or ``CHECK_TIMEOUT_S`` passed), the write is
+refused too (``UNCHECKED_MARKER``), and the user is asked whether to book without it.
 """
 
 from __future__ import annotations
 
-import re
+import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pincer.core.clock import load_zone
-from pincer.integrations.google.calendar_render import CALENDAR_ZONE_LABEL, render_events
-from pincer.integrations.google.calendar_tz import parse_iso
+from pincer.integrations.google.calendar_render import CALENDAR_ZONE_LABEL, EVENT_LINE_RE, render_events
+from pincer.integrations.google.calendar_tz import is_date_only, parse_iso
 from pincer.integrations.google.quota import with_backoff
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from zoneinfo import ZoneInfo
 
+logger = logging.getLogger(__name__)
+
 #: First words of a refused write (voice speech and the in-call gate key on it).
 CONFLICT_MARKER = "NOT SAVED"
+#: How a refusal starts when no overlap was found but the check was incomplete.
+UNCHECKED_MARKER = f"{CONFLICT_MARKER} — the calendars could not be fully checked"
+#: The tools with the guard, i.e. those taking ``allow_overlap``.
+OVERLAP_GUARDED_TOOLS = frozenset({"google__create_event", "google__update_event", "google__move_event"})
+#: Time for reading all calendars; with the write after it, under the voice tool timeout (10 s).
+CHECK_TIMEOUT_S = 6.0
 #: The most overlapping events listed in one refusal.
 MAX_CONFLICTS = 10
 #: The most calendars checked besides the target (the user's writable, visible ones).
 MAX_OTHER_CALENDARS = 10
-#: Pages of ``events.list`` read per calendar (250 events each) before giving up on the rest.
+#: Pages of ``events.list`` read per calendar (250 events each); more makes the check incomplete.
 MAX_LIST_PAGES = 4
 _PAGE_SIZE = 250
 #: How far ahead, and how many, occurrences of a moved recurring series are checked.
@@ -59,22 +73,36 @@ OVERLAP_INSTRUCTION = (
     "Tell the user about the overlap and ask whether to keep both, choose another time, or move the "
     "existing event. Only call again with allow_overlap=true after the user explicitly accepts the overlap."
 )
+UNCHECKED_INSTRUCTION = (
+    "Nothing was saved, and there may be overlaps that were not seen. Tell the user, and ask whether to try "
+    "again or save it without a complete check. Only call again with allow_overlap=true after the user "
+    "explicitly agrees to that."
+)
+INCOMPLETE_NOTE = "Not every calendar could be fully checked: there may be more overlaps than these."
 
 
-#: One listed event in a refusal ("  <start> → <end> — <title> | extras"), as calendar_render writes it.
-_LISTED_EVENT_RE = re.compile(r"^\s*(\S+)\s+→\s+(\S+)\s+—\s+(.*?)(?:\s+\|.*)?$")
+class ListedConflict(NamedTuple):
+    """A colliding event as a refusal names it."""
+
+    start: str
+    title: str
+
+    @property
+    def all_day(self) -> bool:
+        return is_date_only(self.start)
 
 
-def listed_conflicts(refusal: str) -> list[tuple[str, str]]:
+def listed_conflicts(refusal: str) -> list[ListedConflict]:
     """The colliding events a refusal names, for callers that only have its text (voice).
 
     Args:
         refusal: A tool result starting with ``CONFLICT_MARKER``.
 
     Returns:
-        (start as shown, title) per listed event.
+        Start as shown (a bare date for an all-day event) and title, per listed event.
     """
-    return [(m.group(1), m.group(3).strip()) for m in map(_LISTED_EVENT_RE.match, refusal.splitlines()) if m]
+    lines = map(EVENT_LINE_RE.match, refusal.splitlines())
+    return [ListedConflict(m.group(1), m.group(3).strip()) for m in lines if m]
 
 
 @dataclass(frozen=True)
@@ -86,6 +114,9 @@ class Span:
 
     def overlaps(self, other: Span) -> bool:
         return self.start < other.end and other.start < self.end
+
+    def within(self, other: Span) -> bool:
+        return other.start <= self.start and self.end <= other.end
 
 
 @dataclass(frozen=True)
@@ -113,6 +144,14 @@ class Conflict:
 
     event: dict[str, Any]
     calendar: str = ""
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """What the check found, and whether it read every calendar completely."""
+
+    conflicts: list[Conflict]
+    complete: bool = True
 
 
 def field_instant(field: dict[str, Any], zone: ZoneInfo) -> datetime | None:
@@ -192,7 +231,8 @@ async def calendars_to_check(svc: Any, target: str) -> list[tuple[str, str]]:
     Returns:
         (calendar ID to list, label shown in a refusal; "" for the target) pairs.
     """
-    result = await with_backoff(lambda: svc.calendarList().list(minAccessRole="writer").execute())
+    request = svc.calendarList().list(minAccessRole="writer")
+    result = await with_backoff(partial(request.execute, **_own_connection(request)))
     found: list[tuple[str, str]] = [(target, "")]
     for entry in result.get("items", []) if isinstance(result, dict) else []:
         cal_id = "primary" if entry.get("primary") else str(entry.get("id") or "")
@@ -207,8 +247,22 @@ async def calendars_to_check(svc: Any, target: str) -> list[tuple[str, str]]:
     return found
 
 
-async def _listed(svc: Any, calendar_id: str, window: Span) -> tuple[list[dict[str, Any]], str]:
-    """Events on ``calendar_id`` overlapping ``window`` (all pages, up to the cap) and the calendar's zone."""
+def _own_connection(request: Any) -> dict[str, Any]:
+    """``execute`` arguments giving a request its own HTTP connection: the service's shared one
+    (httplib2) is not thread-safe, the calendars are read concurrently, and a read the check
+    stopped waiting for still runs in its thread."""
+    from google_auth_httplib2 import AuthorizedHttp
+    from googleapiclient.http import build_http
+
+    shared = getattr(request, "http", None)
+    if not isinstance(shared, AuthorizedHttp):
+        return {}
+    return {"http": AuthorizedHttp(shared.credentials, http=build_http())}
+
+
+async def _listed(svc: Any, calendar_id: str, window: Span) -> tuple[list[dict[str, Any]], str, bool]:
+    """Events on ``calendar_id`` overlapping ``window``, the calendar's zone, and whether that is all of them."""
+    connection: dict[str, Any] | None = None
     events: list[dict[str, Any]] = []
     zone_name = ""
     token = ""
@@ -223,15 +277,18 @@ async def _listed(svc: Any, calendar_id: str, window: Span) -> tuple[list[dict[s
         }
         if token:
             kw["pageToken"] = token
-        result = await with_backoff(svc.events().list(**kw).execute)
+        request = svc.events().list(**kw)
+        if connection is None:
+            connection = _own_connection(request)
+        result = await with_backoff(partial(request.execute, **connection))
         if not isinstance(result, dict):
-            break
+            return events, zone_name, False
         events.extend(result.get("items", []))
         zone_name = zone_name or str(result.get("timeZone") or "")
         token = str(result.get("nextPageToken") or "")
         if not token:
-            break
-    return events, zone_name
+            return events, zone_name, True
+    return events, zone_name, False
 
 
 async def find_conflicts(
@@ -240,35 +297,61 @@ async def find_conflicts(
     spans: list[Span],
     own: OwnEvent,
     target_zone: ZoneInfo,
-) -> list[Conflict]:
-    """Busy events on ``calendars`` overlapping any of ``spans``.
+    timeout_s: float = CHECK_TIMEOUT_S,
+) -> CheckResult:
+    """Busy events on ``calendars`` overlapping any of ``spans``, read concurrently.
 
     Args:
         svc: The Calendar v3 service.
-        calendars: (calendar ID, label) pairs, as from :func:`calendars_to_check`.
+        calendars: (calendar ID, label) pairs, the target first, as from :func:`calendars_to_check`.
         spans: The new time(s) — one for a single event, one per occurrence for a series.
         own: The event being written.
         target_zone: The zone all-day events are read in when a calendar's own is unknown.
+        timeout_s: When to stop waiting for calendars that have not answered.
 
     Returns:
-        The conflicts, in calendar order then start time, at most ``MAX_CONFLICTS``.
+        The conflicts, in calendar order then start time, at most ``MAX_CONFLICTS``, and
+        whether every calendar was read completely.
+
+    Raises:
+        Exception: Reading the target calendar failed (the write would fail the same way);
+            another calendar's failure only makes the check incomplete.
     """
     if not spans:
-        return []
+        return CheckResult([])
     window = Span(min(s.start for s in spans), max(s.end for s in spans))
     if window.end <= window.start:
-        return []
+        return CheckResult([])
+    tasks = [asyncio.create_task(_listed(svc, calendar_id, window)) for calendar_id, _label in calendars]
+    try:
+        await asyncio.wait(tasks, timeout=max(timeout_s, 0.0))
+    finally:
+        for task in tasks:
+            task.cancel()  # no-op for the finished ones
     found: list[Conflict] = []
-    for calendar_id, label in calendars:
-        events, zone_name = await _listed(svc, calendar_id, window)
+    complete = True
+    for task, (calendar_id, label) in zip(tasks, calendars, strict=True):
+        if not task.done() or task.cancelled():
+            logger.warning("Overlap check: calendar %s did not answer in time", calendar_id)
+            complete = False
+            continue
+        error = task.exception()
+        if error is not None:
+            if not label:
+                raise error
+            logger.warning("Overlap check: calendar %s could not be read: %s", calendar_id, error)
+            complete = False
+            continue
+        events, zone_name, all_read = task.result()
+        if not all_read:
+            logger.warning("Overlap check: calendar %s has more events than were read", calendar_id)
+            complete = False
         zone = load_zone(zone_name) or target_zone
         for event in blocking(events, own):
             span = event_span(event, zone)
             if span is not None and any(span.overlaps(s) for s in spans):
                 found.append(Conflict(event, label))
-                if len(found) >= MAX_CONFLICTS:
-                    return found
-    return found
+    return CheckResult(found[:MAX_CONFLICTS], complete)
 
 
 async def series_spans(
@@ -319,6 +402,7 @@ def render_conflicts(
     *,
     clock_zone: ZoneInfo | None = None,
     zone_label: str = CALENDAR_ZONE_LABEL,
+    complete: bool = True,
 ) -> str:
     """The refusal the model gets instead of a write confirmation.
 
@@ -327,6 +411,7 @@ def render_conflicts(
         zone: The zone times are shown in (the one the model's input was read in).
         clock_zone: The agent clock's zone, for the renderer's mismatch note.
         zone_label: What ``zone`` is (the calendar's, the configured fallback, ...).
+        complete: False adds that there may be more overlaps.
 
     Returns:
         ``CONFLICT_MARKER`` and the colliding events (another calendar's named after the
@@ -345,4 +430,9 @@ def render_conflicts(
         clock_zone=clock_zone,
         zone_label=zone_label,
     )
-    return f"{listed}\n{OVERLAP_INSTRUCTION}"
+    return "\n".join([listed, *([] if complete else [INCOMPLETE_NOTE]), OVERLAP_INSTRUCTION])
+
+
+def render_unchecked() -> str:
+    """The refusal when nothing was found but the check was incomplete."""
+    return f"{UNCHECKED_MARKER} for overlaps.\n{UNCHECKED_INSTRUCTION}"

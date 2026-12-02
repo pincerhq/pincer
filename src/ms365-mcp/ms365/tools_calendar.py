@@ -14,9 +14,10 @@ from ms365.calendar_conflicts import (
     OVERLAP_RULE,
     OwnEvent,
     Span,
+    consent_given,
     find_conflicts,
     prefer_zone,
-    render_conflicts,
+    render_refusal,
     series_spans,
     wall_clock,
 )
@@ -215,7 +216,7 @@ async def outlook__create_event(
     allow_overlap: bool = False,
 ) -> str:
     """Create a new calendar event; unless ``allow_overlap``, an overlapping time is refused (not written)."""
-    if not allow_overlap:
+    if not consent_given(allow_overlap):
         refusal = await _overlap_refusal(client, start, end, timezone or "UTC", OwnEvent())
         if refusal:
             return refusal
@@ -265,8 +266,15 @@ async def _overlap_refusal(
     spans = [Span(lo, hi)]
     if series is not None:
         spans = await series_spans(client, own.event_id, lo - series.start, hi - lo, zone)
-    conflicts = await find_conflicts(client, spans, zone, own)
-    return render_conflicts(conflicts, zone, _fmt_event) if conflicts else None
+    return render_refusal(await find_conflicts(client, spans, zone, own), zone, _fmt_event)
+
+
+def _takes_no_new_time(start: datetime | None, end: datetime | None, stored: Span | None, is_series: bool) -> bool:
+    """Whether an update leaves the event within the time it already has (a series: exactly there)."""
+    if start is None or end is None or stored is None:
+        return False
+    new = Span(start, end)
+    return new == stored or (not is_series and new.within(stored))
 
 
 def _stored(event: dict[str, Any], key: str) -> str:
@@ -288,7 +296,8 @@ async def outlook__update_event(
 
     Given only a new start, the end moves with it (the event keeps its length). Unless
     ``allow_overlap``, a new time overlapping other busy events is refused (nothing is
-    changed); for a recurring series every upcoming occurrence is checked.
+    changed); for a recurring series every upcoming occurrence is checked. The same times
+    sent again, or a single event only shortened, take no new time and are not checked.
     """
     zone = timezone or "UTC"
     if start or end:
@@ -299,16 +308,19 @@ async def outlook__update_event(
         new_start = wall_clock(start, zone) if start else None
         if start and not end and new_start and old_start and old_end:
             end = (new_start + (old_end - old_start)).isoformat()
-        if not allow_overlap:
+        first = Span(old_start, old_end) if old_start and old_end else None
+        is_series = stored.get("type") == "seriesMaster"
+        if not consent_given(allow_overlap) and not _takes_no_new_time(
+            wall_clock(start, zone) if start else old_start, wall_clock(end, zone) if end else old_end, first, is_series
+        ):
             own = OwnEvent(event_id, str(stored.get("iCalUId") or ""))
-            first = Span(old_start, old_end) if old_start and old_end else None
             refusal = await _overlap_refusal(
                 client,
                 start or _stored(stored, "start"),
                 end or _stored(stored, "end"),
                 zone,
                 own,
-                series=first if stored.get("type") == "seriesMaster" else None,
+                series=first if is_series else None,
             )
             if refusal:
                 return refusal
@@ -497,7 +509,11 @@ def register_calendar_tools(registry: ToolRegistry, resolve_client: ClientResolv
             "properties": {
                 "event_id": {"type": "string"},
                 "subject": {"type": "string", "default": ""},
-                "start": {"type": "string", "default": ""},
+                "start": {
+                    "type": "string",
+                    "description": "New start ISO 8601. Given without end, the end moves with it (length kept)",
+                    "default": "",
+                },
                 "end": {"type": "string", "default": ""},
                 "description": {"type": "string", "default": ""},
                 "location": {"type": "string", "default": ""},

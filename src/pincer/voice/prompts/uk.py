@@ -280,6 +280,8 @@ DEFAULT_TIMEOUT_MESSAGE = "Вибачте, мушу завершити розм�
 
 TOOL_WAIT_FILLER = "Хвилинку, зараз перевірю..."
 
+# Added to the owner's approval card when the write would double-book (allow_overlap).
+OVERLAP_CONSENT_NOTE = "(⚠️ попри накладання на іншу зустріч)"
 TOOL_HOLD = "Одну хвилинку, я швидко це узгоджу."
 
 TOOL_HOLD_REASSURE = "Я зараз повернуся."
@@ -384,6 +386,7 @@ TOOL_SPEECH = {
     "google__list_events.some": "Заплановано {count} зустріч(ей): {events}.",
     "google__create_event.ok": "Зустріч внесено до календаря.",
     "google__create_event.exists": "Ця зустріч уже була в календарі.",
+    "calendar.unchecked": "Не вдалося повністю перевірити календар, тож нічого не записано.",
     "calendar.overlap": "Цей час перетинається з іншою зустріччю, тож нічого не записано.",
     "calendar.overlap_at": "Цей час перетинається з іншою зустріччю о {times}, тож нічого не записано.",
     "google__update_event.ok": "Зустріч оновлено.",

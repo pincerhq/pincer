@@ -138,6 +138,18 @@ def test_an_overlap_refusal_names_when_but_not_what():
         assert "Zahnarzt" not in text and "Praxis" not in text
 
 
+@pytest.mark.parametrize("language", ["en", "de", "uk"])
+def test_an_all_day_overlap_is_not_spoken_as_midnight(language):
+    all_day = "  2026-11-12 → 2026-11-12 — Vacation | all day\n  ID: ev1"
+    timed = "  2026-11-12T14:00:00+01:00 → 2026-11-12T15:00:00+01:00 — Review\n  ID: ev2"
+    header = "NOT SAVED — the requested time overlaps, times in Europe/Berlin:"
+
+    alone = ts.render("google__create_event", f"{header}\n{all_day}", language)
+    assert alone == ts.render("google__create_event", header, language)  # the sentence without a time
+    both = ts.render("google__create_event", f"{header}\n{all_day}\n{timed}", language)
+    assert both == ts.render("google__create_event", f"{header}\n{timed}", language)
+
+
 def test_only_calendar_writes_read_the_overlap_marker():
     assert ts.render("memory_note", "NOT SAVED — the requested time overlaps", "en") == "Noted."
 

@@ -290,6 +290,8 @@ DEFAULT_TIMEOUT_MESSAGE = "Entschuldigung, ich muss das Gespräch hier beenden. 
 
 TOOL_WAIT_FILLER = "Einen Moment, das schaue ich kurz nach..."
 
+# Added to the owner's approval card when the write would double-book (allow_overlap).
+OVERLAP_CONSENT_NOTE = "(⚠️ trotz Überschneidung mit einem anderen Termin)"
 TOOL_HOLD = "Einen Moment, das stimme ich kurz ab."
 
 TOOL_HOLD_REASSURE = "Ich bin gleich wieder da."
@@ -395,6 +397,7 @@ TOOL_SPEECH = {
     "google__list_events.some": "Es stehen {count} Termin(e) an: {events}.",
     "google__create_event.ok": "Der Termin ist eingetragen.",
     "google__create_event.exists": "Der Termin stand bereits im Kalender.",
+    "calendar.unchecked": "Ich konnte den Kalender nicht vollständig prüfen, daher wurde nichts eingetragen.",
     "calendar.overlap": "Die Zeit überschneidet sich mit einem anderen Termin, daher wurde nichts eingetragen.",
     "calendar.overlap_at": (
         "Die Zeit überschneidet sich mit einem anderen Termin um {times}, daher wurde nichts eingetragen."

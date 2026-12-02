@@ -11,20 +11,31 @@ Times are compared as wall-clock times in the request's zone: Graph returns
 event times in the zone named by the ``Prefer: outlook.timezone`` header, which
 accepts IANA and Windows names alike, so no zone conversion happens here except
 for offset-bearing input (see :func:`wall_clock`).
+
+The check fails closed: when a calendar could not be read completely (a failed page,
+or more than ``MAX_EVENTS_PER_CALENDAR`` events), the write is refused too
+(``UNCHECKED_MARKER``), and the user is asked whether to book without it.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ms365.graph_client import GraphAPIError
+
 if TYPE_CHECKING:
     from ms365.graph_client import GraphClient
 
+logger = logging.getLogger(__name__)
+
 #: First words of a refused write (the same as pincer's Google tools).
 CONFLICT_MARKER = "NOT SAVED"
+#: How a refusal starts when no overlap was found but the check was incomplete.
+UNCHECKED_MARKER = f"{CONFLICT_MARKER} — the calendars could not be fully checked"
 ALLOW_OVERLAP_DESCRIPTION = (
     "Write even though the new time overlaps existing events. Leave false: the tool then refuses an "
     "overlapping time and lists the collisions. Set true ONLY after the user, told about the overlap, "
@@ -39,10 +50,17 @@ OVERLAP_INSTRUCTION = (
     "Tell the user about the overlap and ask whether to keep both, choose another time, or move the "
     "existing event. Only call again with allow_overlap=true after the user explicitly accepts the overlap."
 )
+UNCHECKED_INSTRUCTION = (
+    "Nothing was saved, and there may be overlaps that were not seen. Tell the user, and ask whether to try "
+    "again or save it without a complete check. Only call again with allow_overlap=true after the user "
+    "explicitly agrees to that."
+)
+INCOMPLETE_NOTE = "Not every calendar could be fully checked: there may be more overlaps than these."
 MAX_CONFLICTS = 10
 #: The most calendars checked besides the default one.
 MAX_OTHER_CALENDARS = 10
-#: The most events read per calendar (calendarView pages are followed up to this).
+#: The most events read per calendar (calendarView pages are followed up to this); more makes the
+#: check incomplete.
 MAX_EVENTS_PER_CALENDAR = 1000
 #: How far ahead, and how many, occurrences of a moved recurring series are checked.
 SERIES_HORIZON = timedelta(days=90)
@@ -62,6 +80,9 @@ class Span:
     def overlaps(self, other: Span) -> bool:
         return self.start < other.end and other.start < self.end
 
+    def within(self, other: Span) -> bool:
+        return other.start <= self.start and self.end <= other.end
+
 
 @dataclass(frozen=True)
 class OwnEvent:
@@ -74,6 +95,19 @@ class OwnEvent:
         if self.ical_uid and event.get("iCalUId") == self.ical_uid:
             return True
         return bool(self.event_id) and self.event_id in (event.get("id"), event.get("seriesMasterId"))
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """The (event, calendar label) pairs found, and whether every calendar was read completely."""
+
+    conflicts: list[tuple[dict[str, Any], str]]
+    complete: bool = True
+
+
+def consent_given(value: object) -> bool:
+    """Whether ``allow_overlap`` was really set: true, or the string ``"true"`` (as pincer's tools read it)."""
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
 
 
 def prefer_zone(zone: str) -> dict[str, str]:
@@ -138,9 +172,7 @@ async def calendar_paths(client: GraphClient) -> list[tuple[str, str]]:
     return paths
 
 
-async def find_conflicts(
-    client: GraphClient, spans: list[Span], zone: str, own: OwnEvent
-) -> list[tuple[dict[str, Any], str]]:
+async def find_conflicts(client: GraphClient, spans: list[Span], zone: str, own: OwnEvent) -> CheckResult:
     """Busy events overlapping any of ``spans`` (wall-clock in ``zone``), with their calendar's label.
 
     Args:
@@ -150,13 +182,14 @@ async def find_conflicts(
         own: The event being written.
 
     Returns:
-        (event, calendar label; "" for the default calendar) pairs, at most ``MAX_CONFLICTS``.
+        (event, calendar label; "" for the default calendar) pairs, at most ``MAX_CONFLICTS``,
+        and whether every calendar was read completely.
     """
     if not spans:
-        return []
+        return CheckResult([])
     lo, hi = min(s.start for s in spans), max(s.end for s in spans)
     if hi <= lo:
-        return []
+        return CheckResult([])
     # Sent offset-less (Graph reads it as UTC), widened so it covers the span in any zone.
     params = {
         "startDateTime": (lo - _ZONE_SLACK).isoformat(),
@@ -166,17 +199,26 @@ async def find_conflicts(
         "$select": _SELECT,
     }
     found: list[tuple[dict[str, Any], str]] = []
+    complete = True
     for path, label in await calendar_paths(client):
-        events = await client.paginate(
-            path, params=params, max_items=MAX_EVENTS_PER_CALENDAR, headers=prefer_zone(zone)
-        )
+        try:
+            events = await client.paginate(
+                path, params=params, max_items=MAX_EVENTS_PER_CALENDAR + 1, headers=prefer_zone(zone)
+            )
+        except GraphAPIError as error:
+            logger.warning("Overlap check: %s could not be read: %s", path, error.status_code)
+            complete = False
+            continue
+        if len(events) > MAX_EVENTS_PER_CALENDAR:
+            logger.warning("Overlap check: %s has more events than were read", path)
+            complete = False
         for event in events:
             span = _event_span(event)
             if span is not None and blocks_time(event, own) and any(span.overlaps(s) for s in spans):
                 found.append((event, label))
                 if len(found) >= MAX_CONFLICTS:
-                    return found
-    return found
+                    return CheckResult(found, complete)
+    return CheckResult(found, complete)
 
 
 async def series_spans(
@@ -214,20 +256,24 @@ async def series_spans(
     return spans
 
 
-def render_conflicts(conflicts: list[tuple[dict[str, Any], str]], zone: str, fmt_event: Any) -> str:
-    """The refusal the model gets instead of a write confirmation.
+def render_refusal(checked: CheckResult, zone: str, fmt_event: Any) -> str | None:
+    """The refusal the model gets instead of a write confirmation; None when the time is free.
 
     Args:
-        conflicts: What :func:`find_conflicts` found.
+        checked: What :func:`find_conflicts` found.
         zone: The zone the listed times are in.
         fmt_event: The tools' event formatter.
 
     Returns:
-        ``CONFLICT_MARKER``, the colliding events (another calendar's tagged), and what to do.
+        ``CONFLICT_MARKER``, the colliding events (another calendar's tagged), and what to do;
+        ``UNCHECKED_MARKER`` when none were found but the check was incomplete.
     """
+    conflicts = checked.conflicts
+    if not conflicts:
+        return None if checked.complete else f"{UNCHECKED_MARKER} for overlaps.\n{UNCHECKED_INSTRUCTION}"
     listed = "\n\n".join(
         fmt_event({**e, "subject": f"{e.get('subject') or '(no title)'} [calendar: {label}]"} if label else e)
         for e, label in conflicts
     )
     header = f"{CONFLICT_MARKER} — the requested time overlaps {len(conflicts)} existing event(s) (times in {zone}):"
-    return f"{header}\n{listed}\n{OVERLAP_INSTRUCTION}"
+    return "\n".join([header, listed, *([] if checked.complete else [INCOMPLETE_NOTE]), OVERLAP_INSTRUCTION])

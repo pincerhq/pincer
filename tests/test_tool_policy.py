@@ -93,7 +93,9 @@ def test_write_budget():
     # 0 = writes disabled entirely, for a registered caller too
     zero = _settings(voice_max_writes_per_call=0)
     state0 = _state(kind="generic", settings=zero, caller=tp.CALLER_USER)
-    assert tp.decide("send_owner_message", state0, zero, None, lambda _n: False).reason == "write_budget_exhausted"
+    assert (
+        tp.decide("send_owner_message", state0, zero, None, lambda _n, _args: False).reason == "write_budget_exhausted"
+    )
 
 
 def test_per_call_override_wins():
@@ -109,7 +111,7 @@ def test_per_call_override_wins():
 # ── Caller classes ───────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("requires", [None, lambda _n: False, lambda _n: True])
+@pytest.mark.parametrize("requires", [None, lambda _n, _args: False, lambda _n, _args: True])
 def test_guest_write_always_needs_verbal(requires):
     settings = _settings(voice_guests_tools_allowed="google__*,memory_note")
     state = _state(kind="generic", settings=settings)
@@ -131,8 +133,8 @@ def test_registered_user_follows_approval_policy():
 
     policy = ApprovalPolicy()  # "critical": calendar writes run, sending is gated
 
-    def requires(name: str) -> bool:
-        return policy.requires_approval(name, declared=True)
+    def requires(name: str, arguments: dict | None) -> bool:
+        return policy.requires_approval(name, declared=True, arguments=arguments)
 
     settings = _settings()
     state = _state(kind="generic", settings=settings, caller=tp.CALLER_USER)
@@ -152,7 +154,7 @@ def test_unknown_caller_class_is_a_guest():
     settings = _settings()
     state = _state(kind="generic", settings=settings, caller=tp.CALLER_USER)
     state.metadata[tp.META_CALLER_CLASS] = "owner?"
-    decision = tp.decide("google__create_event", state, settings, {"summary": "x"}, lambda _n: False)
+    decision = tp.decide("google__create_event", state, settings, {"summary": "x"}, lambda _n, _args: False)
     assert decision.action == "need_verbal"
     assert tp.caller_class_of(CallState(call_sid="CA", direction=CallDirection.INBOUND, caller_number="+1")) == "guest"
 
@@ -615,22 +617,22 @@ def test_owner_grants_of_refilters_metadata():
 @pytest.mark.parametrize("caller", [tp.CALLER_GUEST, tp.CALLER_USER])
 def test_owner_call_never_asks_the_callee(caller):
     state = _owner_state(caller=caller, grants={"google__create_event", "google__update_event"})
-    for requires in (lambda _n: True, lambda _n: False, None):
+    for requires in (lambda _n, _args: True, lambda _n, _args: False, None):
         for tool in ("send_owner_message", "memory_note", "google__create_event", "google__update_event"):
             decision = tp.decide(tool, state, _settings(), {"x": 1}, requires)
             assert decision.action != "need_verbal", (tool, caller)
 
 
 def test_owner_self_message_runs_without_approval():
-    decision = tp.decide("send_owner_message", _owner_state(), _settings(), {"text": "hi"}, lambda _n: True)
+    decision = tp.decide("send_owner_message", _owner_state(), _settings(), {"text": "hi"}, lambda _n, _args: True)
     assert decision.action == "execute" and decision.reason == "owner_self" and decision.mode == tp.MODE_POLICY
 
 
 def test_owner_write_follows_owner_policy():
     state = _owner_state(grants={"google__create_event"})
-    auto = tp.decide("memory_note", state, _settings(), {"note": "x"}, lambda _n: False)
+    auto = tp.decide("memory_note", state, _settings(), {"note": "x"}, lambda _n, _args: False)
     assert auto.action == "execute" and auto.reason == "owner_policy" and auto.mode == tp.MODE_POLICY
-    card = tp.decide("google__create_event", state, _settings(), {"summary": "x"}, lambda _n: True)
+    card = tp.decide("google__create_event", state, _settings(), {"summary": "x"}, lambda _n, _args: True)
     assert card.action == "need_user_approval" and card.reason == "owner" and card.mode == "user"
     # No policy wired: fail closed to the owner's card, never the callee
     assert tp.decide("memory_note", state, _settings(), {}, None).action == "need_user_approval"
@@ -638,8 +640,11 @@ def test_owner_write_follows_owner_policy():
 
 def test_owner_call_keeps_scope_budget_and_x_checks():
     state = _owner_state()
-    assert tp.decide("google__create_event", state, _settings(), {}, lambda _n: False).reason == tp.REASON_NOT_IN_SCOPE
-    assert tp.decide("email_send", state, _settings(), {}, lambda _n: False).reason == tp.REASON_TIER_X
+    assert (
+        tp.decide("google__create_event", state, _settings(), {}, lambda _n, _args: False).reason
+        == tp.REASON_NOT_IN_SCOPE
+    )
+    assert tp.decide("email_send", state, _settings(), {}, lambda _n, _args: False).reason == tp.REASON_TIER_X
     state.metadata[tp.META_WRITES_USED] = 3
     assert tp.decide("send_owner_message", state, _settings(), {}, None).reason == tp.REASON_WRITE_BUDGET
 
@@ -647,7 +652,7 @@ def test_owner_call_keeps_scope_budget_and_x_checks():
 def test_trusted_mode_override_still_wins_on_owner_call():
     state = _owner_state(grants={"google__create_event"})
     _pin(state, google__create_event="off")
-    assert tp.decide("google__create_event", state, _settings(), {}, lambda _n: True).reason == "mode_off"
+    assert tp.decide("google__create_event", state, _settings(), {}, lambda _n, _args: True).reason == "mode_off"
 
 
 def test_validate_tool_grants_against_registered_tools():

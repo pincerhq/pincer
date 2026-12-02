@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
-from pincer.integrations.google.calendar_conflicts import CONFLICT_MARKER, listed_conflicts
+from pincer.integrations.google.calendar_conflicts import CONFLICT_MARKER, UNCHECKED_MARKER, listed_conflicts
 from pincer.observability.bookings import BookingResult
 from pincer.voice.localtime import get_voice_timezone
 
@@ -251,13 +251,18 @@ def compute_candidate_slots(
     return candidates
 
 
+def describe_day(dt: datetime, language: str = "en") -> str:
+    """Readable day label: 'Dienstag, 25.08.2026'."""
+    lang = "de" if str(language).lower().startswith("de") else "en"
+    return f"{_WEEKDAYS[lang][dt.weekday()]}, {dt.strftime('%d.%m.%Y' if lang == 'de' else '%B %d, %Y')}"
+
+
 def describe_slot(dt: datetime, language: str = "en") -> str:
     """Spoken/readable slot label: 'Dienstag, 25.08.2026 um 14:00 Uhr'."""
-    lang = "de" if str(language).lower().startswith("de") else "en"
-    weekday = _WEEKDAYS[lang][dt.weekday()]
-    if lang == "de":
-        return f"{weekday}, {dt.strftime('%d.%m.%Y')} um {dt.strftime('%H:%M')} Uhr"
-    return f"{weekday}, {dt.strftime('%B %d, %Y')} at {dt.strftime('%H:%M')}"
+    day = describe_day(dt, language)
+    if str(language).lower().startswith("de"):
+        return f"{day} um {dt.strftime('%H:%M')} Uhr"
+    return f"{day} at {dt.strftime('%H:%M')}"
 
 
 # ── Call context (KNOWN FACTS + negotiation rules) ───────────────────
@@ -643,7 +648,7 @@ async def finalize_appointment(
                 "not connected — please add it manually."
             )
         try:
-            result, overlaps = await _write_calendar_event(tools, settings, task, call_sid)
+            result, refusal = await _write_calendar_event(tools, settings, task, call_sid)
         except Exception as e:
             logger.exception("Calendar write failed after verbal confirmation [%s]", call_sid)
             await _record_booking(settings, task, call_sid, BookingResult.CALENDAR_FAILED, str(e))
@@ -669,23 +674,13 @@ async def finalize_appointment(
                 note += f" Einladungen gesendet an: {invited}."
             if link:
                 note += f"\n🔗 {link}"
-            if overlaps:
-                note += (
-                    f"\n⚠️ Überschneidet sich mit: {_overlap_list(overlaps, lang)}. Wie am Telefon vereinbart "
-                    "eingetragen — bitte einen der Termine verschieben, falls nötig."
-                )
-            return note
+            return note + _overlap_note(refusal, lang)
         note = f"📅 Event created: {slot} with {contact}."
         if invited:
             note += f" Invitations sent to: {invited}."
         if link:
             note += f"\n🔗 {link}"
-        if overlaps:
-            note += (
-                f"\n⚠️ It overlaps: {_overlap_list(overlaps, lang)}. Booked as agreed on the call — "
-                "move one of them if needed."
-            )
-        return note
+        return note + _overlap_note(refusal, lang)
 
     if task.status == "out_of_candidates":
         proposed = task.proposed_out_of_slot
@@ -711,7 +706,7 @@ async def finalize_appointment(
 
 async def _write_calendar_event(
     tools: ToolRegistry, settings: Any, task: AppointmentTask, call_sid: str
-) -> tuple[str, list[tuple[str, str]]]:
+) -> tuple[str, str]:
     """Idempotent, retried calendar write. The idempotency key is the task id
     (stable across dial attempts), stored in the event's extended properties —
     a retry after a timeout that actually wrote never duplicates. The event
@@ -719,12 +714,14 @@ async def _write_calendar_event(
     (/transcript <sid>).
 
     The slot was free when it was offered, but the calendar may have changed since
-    (redials can take hours). The write first runs the tool's overlap check; if the
-    agreed time now collides, it is booked anyway — the other party already agreed —
-    and the collisions are returned for the owner's report.
+    (redials can take hours). The write first runs the tool's overlap check; if that
+    refuses, the slot is booked anyway. This is the one place ``allow_overlap`` is set
+    without asking the owner: the other party has already been told the appointment
+    stands, so leaving it out of the calendar would turn a visible double-booking into
+    a missed appointment. The owner's report says what it overlaps.
 
     Returns:
-        The tool's result, and the (start, title) of each event the booking overlaps.
+        The tool's result, and the overlap check's refusal ("" when the slot was free).
     """
     start = datetime.fromisoformat(task.agreed_start)
     end = start + timedelta(minutes=task.duration_minutes)
@@ -750,21 +747,41 @@ async def _write_calendar_event(
 
     result = await _create_with_retry(tools, args, task)
     if not result.startswith(CONFLICT_MARKER):
-        return result, []
-    logger.warning("Agreed slot overlaps busy events; booking as agreed [task=%s]", task.task_id)
-    return await _create_with_retry(tools, {**args, "allow_overlap": True}, task), listed_conflicts(result)
+        return result, ""
+    logger.warning("Overlap check refused the agreed slot; booking as agreed [task=%s]", task.task_id)
+    return await _create_with_retry(tools, {**args, "allow_overlap": True}, task), result
 
 
-def _overlap_list(overlaps: list[tuple[str, str]], lang: str) -> str:
-    """The events a booking overlaps, for the owner's report: "Title (slot), ..."."""
+def _overlap_note(refusal: str, lang: str) -> str:
+    """The owner's report on an agreed slot the overlap check refused: "Title (slot), ..." ("" if it was free)."""
+    if not refusal:
+        return ""
+    if refusal.startswith(UNCHECKED_MARKER):
+        if lang == "de":
+            return (
+                "\n⚠️ Der Kalender konnte nicht vollständig auf Überschneidungen geprüft werden. "
+                "Wie am Telefon vereinbart eingetragen — bitte kurz prüfen."
+            )
+        return (
+            "\n⚠️ The calendar could not be fully checked for overlaps. Booked as agreed on the call — please check it."
+        )
     parts = []
-    for shown, title in overlaps:
+    for conflict in listed_conflicts(refusal):
         try:
-            when = describe_slot(datetime.fromisoformat(shown), lang)
+            start = datetime.fromisoformat(conflict.start)
         except ValueError:
-            when = shown
-        parts.append(f"{title} ({when})")
-    return ", ".join(parts)
+            when = conflict.start
+        else:
+            all_day = "ganztägig" if lang == "de" else "all day"
+            when = f"{describe_day(start, lang)}, {all_day}" if conflict.all_day else describe_slot(start, lang)
+        parts.append(f"{conflict.title} ({when})")
+    listed = ", ".join(parts)
+    if lang == "de":
+        return (
+            f"\n⚠️ Überschneidet sich mit: {listed}. Wie am Telefon vereinbart "
+            "eingetragen — bitte einen der Termine verschieben, falls nötig."
+        )
+    return f"\n⚠️ It overlaps: {listed}. Booked as agreed on the call — move one of them if needed."
 
 
 async def _create_with_retry(tools: ToolRegistry, args: dict[str, Any], task: AppointmentTask) -> str:

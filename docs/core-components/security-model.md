@@ -94,7 +94,7 @@ Every path is resolved (including `..` and symlinks) and checked by `confine_pat
 
 Once approved, either tool can read and write anywhere the process user can, including paths `file_read` refuses, so approving one amounts to granting access outside the workspace. Listing either in `PINCER_APPROVAL_NEVER` removes that last gate; `pincer doctor` warns when it is set.
 
-**Consent flags.** Some tool arguments waive a check that protects the user: `allow_overlap` books calendar time that is already busy. A call that sets one asks for approval even when the tool itself runs unattended (modes `all` and `critical`; `PINCER_APPROVAL_POLICY=none` and `PINCER_APPROVAL_NEVER` still turn it off). A scheduled or proactive run, which has no user to ask, gets an error instead, and on a phone call only the owner may set one. The list is `CONSENT_FLAGS` in `src/pincer/tools/approval.py`.
+**Consent flags.** Some tool arguments waive a check that protects the user: `allow_overlap` books calendar time that is already busy. A call that sets one asks for approval even when the tool itself runs unattended (modes `all` and `critical`; `PINCER_APPROVAL_POLICY=none` and `PINCER_APPROVAL_NEVER` still turn it off). A scheduled or proactive run, which has no user to ask, gets an error instead, and on a phone call only the owner may set one, through the approval card. The one exception is Pincer's own code, not the model: an [appointment call](voice-calling.md#calendar-overlaps-on-a-call) books the slot the other party agreed to even if it has become busy, and reports the overlap afterwards. For the approval, any value other than false counts as set. The list is `CONSENT_FLAGS` in `src/pincer/tools/approval.py`.
 
 You can override the approval policy per tool in your config:
 

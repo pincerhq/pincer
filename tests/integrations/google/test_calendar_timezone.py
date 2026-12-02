@@ -326,7 +326,7 @@ async def test_voice_booking_sends_offset_aware_times_and_explicit_zone_unchange
     again, again_overlaps = await scheduling._write_calendar_event(fake_registry, settings, task, "CA_1")
 
     # The re-call finds its own event (same idempotency key): no overlap with itself.
-    assert first_overlaps == again_overlaps == []
+    assert first_overlaps == again_overlaps == ""
 
     first_insert, second_insert = fake.sent("events.insert")
     assert first_insert["body"]["start"] == {"dateTime": "2026-08-25T14:00:00+02:00", "timeZone": "Europe/Berlin"}

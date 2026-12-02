@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import math
+import re
 from datetime import UTC, date, datetime, timedelta
 from importlib import resources
 from typing import TYPE_CHECKING, Any
@@ -38,6 +39,8 @@ NO_TITLE = "(no title)"
 RANGE_ARROW = " → "
 TITLE_DASH = " — "
 LINK_PREFIX = "Link: "
+#: One listed event as ``render_event_line`` writes it: "  <start> → <end> — <title> | extras".
+EVENT_LINE_RE = re.compile(r"^\s*(\S+)\s+→\s+(\S+)\s+—\s+(.*?)(?:\s+\|.*)?$")
 #: On a list/search line: the event's own zone, where update reads offset-less times.
 EVENT_ZONE_PREFIX = "event zone "
 #: Shown when a write response carries an id but no start/end.

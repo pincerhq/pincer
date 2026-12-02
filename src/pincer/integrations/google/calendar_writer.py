@@ -274,10 +274,10 @@ async def create(
     then reported as "already created", which is still one event, correctly.)
     """
     trace = trace or Trace()
-    candidates = candidate_event_ids(seed, calendar_id, body)
-    event_id = candidates[0]
-    with _logged_if_raised("create", trace, calendar_id, body, lambda: event_id):
-        for event_id in candidates:  # rebinds the ID the lambda above logs on failure
+    tried: list[str] = []  # the last one is the ID a failure is logged under
+    with _logged_if_raised("create", trace, calendar_id, body, lambda: tried[-1]):
+        for event_id in candidate_event_ids(seed, calendar_id, body):
+            tried.append(event_id)
             outcome = await _insert_or_fetch(svc, calendar_id, body, event_id, insert_kwargs)
             if outcome is not None:
                 saved, existed, recovered = outcome
@@ -285,7 +285,9 @@ async def create(
             # That ID belongs to a deleted (or purged) event: try the next derived one.
         else:
             raise RuntimeError(ALL_IDS_TAKEN_MESSAGE)
-    event = _logged_and_confirmed("create", trace, calendar_id, saved, event_id=event_id, existed=existed, request=body)
+    event = _logged_and_confirmed(
+        "create", trace, calendar_id, saved, event_id=tried[-1], existed=existed, request=body
+    )
     return CreateResult(event=event, existed=existed, recovered=recovered)
 
 

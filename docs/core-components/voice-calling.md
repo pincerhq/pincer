@@ -500,14 +500,20 @@ busy events on the owner's calendars (`NOT SAVED`; see
   `PINCER_VOICE_MAX_WRITES_PER_CALL`, the caller's spoken yes does not carry
   over to another time, and the caller hears when the other appointment is —
   never its title.
-- Only the owner may accept an overlap (`allow_overlap`); for anyone else the
-  gate denies it (`consent_needs_owner`).
+- Only the owner may accept an overlap (`allow_overlap`), and on a call you
+  placed it always goes to your approval card, which says the booking overlaps,
+  even when calendar writes otherwise run unattended. For anyone else the gate
+  denies it (`consent_needs_owner`).
+- If the calendars could not be fully checked, nothing is booked, the caller is
+  told so, and the booking becomes a follow-up (`calendar_unchecked`).
 - The receptionist offers the next free slot when the tool refuses one its own
   free/busy re-check passed (an event on another of the owner's calendars, or a
   failed re-check).
-- An appointment call books the agreed slot even if it has become busy since it
-  was offered (the other party agreed), and the post-call report names the
-  events it overlaps.
+- **Exception:** an appointment call books the agreed slot even if it has become
+  busy since it was offered, without asking you first. The other party has
+  already been told the appointment stands, so leaving it out of your calendar
+  would turn a visible double-booking into a missed appointment. The post-call
+  report names the events it overlaps so you can move one.
 
 #### Registered users and guests
 

@@ -15,6 +15,7 @@ import pytest
 os.environ.setdefault("PINCER_ANTHROPIC_API_KEY", "sk-ant-test-key")
 
 from pincer.channels.phone_calls import VoiceChannel
+from pincer.integrations.google.calendar_conflicts import UNCHECKED_MARKER
 from pincer.tools.registry import ToolRegistry
 from pincer.voice import scheduling
 from pincer.voice.engine import CallDirection
@@ -384,6 +385,29 @@ class TestFinalizeAppointment:
         assert note.startswith("📅")
         assert "https://cal.example/ev1" in note
         assert warning in note
+
+    @pytest.mark.parametrize(
+        ("lang", "refusal", "warning"),
+        [
+            ("en", "  2026-08-25 → 2026-08-25 — Vacation | all day", "Vacation (Tuesday, August 25, 2026, all day)"),
+            ("de", "  2026-08-25 → 2026-08-25 — Urlaub | all day", "Urlaub (Dienstag, 25.08.2026, ganztägig)"),
+            ("en", None, "could not be fully checked for overlaps"),
+            ("de", None, "nicht vollständig auf Überschneidungen geprüft"),
+        ],
+        ids=["all-day-en", "all-day-de", "unchecked-en", "unchecked-de"],
+    )
+    async def test_the_report_on_an_all_day_overlap_or_an_incomplete_check(self, lang, refusal, warning):
+        text = (
+            f"NOT SAVED — the requested time overlaps:\n{refusal}" if refusal else f"{UNCHECKED_MARKER} for overlaps."
+        )
+        registry, calls = _google_registry(create_results=[text, "Event created: 'x'\nID: ev1"])
+        task = _task(status="confirmed", agreed_start=CANDIDATES[0])
+
+        note = await scheduling.finalize_appointment(registry, _settings(), task, "CA1", lang)
+
+        assert calls["create"][1]["allow_overlap"] is True
+        assert warning in note
+        assert "00:00" not in note
 
     async def test_meet_keyword_requests_meet_link(self):
         registry, calls = _google_registry()

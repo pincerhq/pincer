@@ -11,10 +11,25 @@ passes) against the stateful fake (Europe/Kiev primary calendar).
 from __future__ import annotations
 
 import re
+import threading
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
+from ms365 import calendar_conflicts as outlook
 
-from pincer.integrations.google.calendar_conflicts import CONFLICT_MARKER, MAX_LIST_PAGES, OwnEvent, blocking
+from integrations.google.fake_calendar import http_error
+from pincer.integrations.google import calendar_conflicts as conflicts
+from pincer.integrations.google import tools_calendar
+from pincer.integrations.google.calendar_conflicts import (
+    CONFLICT_MARKER,
+    MAX_LIST_PAGES,
+    UNCHECKED_MARKER,
+    OwnEvent,
+    blocking,
+)
+from pincer.tools.approval import consent_given
 
 pytestmark = pytest.mark.usefixtures("berlin_deployment", "instant_backoff")
 
@@ -264,9 +279,6 @@ def weekly(fake) -> str:
 @pytest.fixture(autouse=True)
 def _now_before_the_series(monkeypatch):
     """Occurrences are read from "now" on: pin now before 2026-11-12."""
-    from datetime import UTC, datetime
-
-    import pincer.integrations.google.calendar_conflicts as conflicts
 
     class _Frozen(datetime):
         @classmethod
@@ -366,15 +378,195 @@ def test_blocking_keeps_a_tentative_or_accepted_event():
     assert [e["id"] for e in blocking(events)] == ["a", "b"]
 
 
-# ── one wording for both providers ───────────────────────────────────────────
+# ── re-sent times ────────────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
-    "name", ["CONFLICT_MARKER", "ALLOW_OVERLAP_DESCRIPTION", "OVERLAP_RULE", "OVERLAP_INSTRUCTION"]
+    "times",
+    [
+        {"start": "2026-11-12T15:00:00", "end": "2026-11-12T16:00:00"},
+        {"start": "2026-11-12T13:00:00Z"},
+        {"end": "2026-11-12T15:45:00"},
+    ],
+    ids=["same-times", "same-instant-in-utc", "shortened"],
 )
-def test_outlook_tells_the_model_the_same_as_google(name):
-    """ms365-mcp is a separate package and keeps its own copy: the model must see one contract."""
-    outlook = pytest.importorskip("ms365.calendar_conflicts")
-    from pincer.integrations.google import calendar_conflicts as google
+async def test_an_update_that_takes_no_new_time_is_not_refused(fake_registry, fake, standup, times):
+    """The user already accepted this overlap: a title edit that re-sends the times must not ask again."""
+    dentist = _id(await _create(fake_registry, allow_overlap=True))
 
-    assert getattr(outlook, name) == getattr(google, name)
+    result = await fake_registry.execute(
+        "google__update_event", {"event_id": dentist, "summary": "Dentist 2", **times}, context=_turn("turn-c")
+    )
+
+    assert result.startswith("Event updated: 'Dentist 2'")
+
+
+async def test_extending_an_event_into_a_busy_time_is_refused(fake_registry, fake, standup):
+    dentist = _id(await _create(fake_registry, start="2026-11-12T15:00:00", end="2026-11-12T15:30:00"))
+
+    result = await fake_registry.execute(
+        "google__update_event", {"event_id": dentist, "end": "2026-11-12T16:00:00"}, context=_turn("turn-c")
+    )
+
+    assert result.startswith(CONFLICT_MARKER)
+
+
+async def test_resending_a_series_times_is_not_refused(fake_registry, fake, weekly):
+    fake.seed_event("primary", "Review", "2026-11-19T10:30:00+02:00", "2026-11-19T11:30:00+02:00")
+
+    result = await fake_registry.execute(
+        "google__update_event",
+        {"event_id": weekly, "summary": "Sync", "start": "2026-11-12T10:00:00", "end": "2026-11-12T11:00:00"},
+        context=_turn("turn-c"),
+    )
+
+    assert result.startswith("Event updated: 'Sync'")
+
+
+# ── odd allow_overlap values ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("value", ["false", "yes", 1])
+async def test_an_odd_allow_overlap_value_keeps_the_check_on(fake_registry, fake, standup, value):
+    assert (await _create(fake_registry, allow_overlap=value)).startswith(CONFLICT_MARKER)
+
+
+def test_the_guarded_tools_are_those_taking_allow_overlap(fake_registry):
+    taking = {s["name"] for s in fake_registry.get_schemas() if "allow_overlap" in s["input_schema"]["properties"]}
+    assert taking == conflicts.OVERLAP_GUARDED_TOOLS
+
+
+def test_the_system_prompt_names_the_marker():
+    from pincer.config.llm import LLMSettings
+
+    assert f"({CONFLICT_MARKER})" in LLMSettings.model_fields["system_prompt"].default
+
+
+# ── an incomplete check refuses ──────────────────────────────────────────────
+
+
+async def test_more_events_than_the_cap_is_refused(fake_registry, fake, monkeypatch):
+    """The busy event is past the last page read: a clean result would double-book."""
+    monkeypatch.setattr(conflicts, "_PAGE_SIZE", 2)
+    for _ in range(2 * MAX_LIST_PAGES):
+        free = fake.seed_event("primary", "Focus", "2026-11-12T14:00:00+02:00", "2026-11-12T15:30:00+02:00")
+        fake.event("primary", free)["transparency"] = "transparent"
+    fake.seed_event("primary", "Standup", "2026-11-12T15:45:00+02:00", "2026-11-12T16:30:00+02:00")
+
+    result = await _create(fake_registry)
+
+    assert result.startswith(UNCHECKED_MARKER)
+    assert "allow_overlap=true" in result
+    assert not fake.sent("events.insert")
+
+
+def _broken_list(fake, monkeypatch, calendar_id, execute):
+    """``events.list`` on ``calendar_id`` runs ``execute`` instead."""
+    real = type(fake.events()).list
+
+    def _list(self, calendarId, **kwargs):  # noqa: N803 - Google's parameter name
+        if calendarId == calendar_id:
+            return SimpleNamespace(execute=execute)
+        return real(self, calendarId, **kwargs)
+
+    monkeypatch.setattr(type(fake.events()), "list", _list)
+
+
+def _forbidden():
+    raise http_error(403, "Forbidden")
+
+
+async def test_another_calendar_that_cannot_be_read_is_refused(fake_registry, fake, monkeypatch):
+    fake.add_calendar(WORK, "Europe/Kiev")
+    _broken_list(fake, monkeypatch, WORK, _forbidden)
+
+    assert (await _create(fake_registry)).startswith(UNCHECKED_MARKER)
+    assert not fake.sent("events.insert")
+
+
+async def test_an_incomplete_check_still_names_the_overlaps_it_found(fake_registry, fake, monkeypatch, standup):
+    fake.add_calendar(WORK, "Europe/Kiev")
+    _broken_list(fake, monkeypatch, WORK, _forbidden)
+
+    result = await _create(fake_registry)
+
+    assert "Standup" in result
+    assert not result.startswith(UNCHECKED_MARKER)
+    assert conflicts.INCOMPLETE_NOTE in result
+
+
+async def test_a_calendar_that_does_not_answer_in_time_is_refused(fake_registry, fake, monkeypatch):
+    fake.add_calendar(WORK, "Europe/Kiev")
+    release = threading.Event()
+    _broken_list(fake, monkeypatch, WORK, lambda: release.wait(5) and {"items": []})
+    monkeypatch.setattr(tools_calendar, "CHECK_TIMEOUT_S", 0.2)
+    try:
+        result = await _create(fake_registry)
+    finally:
+        release.set()
+
+    assert result.startswith(UNCHECKED_MARKER)
+    assert not fake.sent("events.insert")
+
+
+async def test_calendars_are_read_concurrently():
+    """Each read waits for the others to have started: one after another would break the barrier."""
+    barrier = threading.Barrier(3)
+
+    def _execute():
+        barrier.wait(timeout=5)
+        return {"items": []}
+
+    svc = SimpleNamespace(events=lambda: SimpleNamespace(list=lambda **_kw: SimpleNamespace(execute=_execute)))
+    at = datetime(2026, 11, 12, 15, tzinfo=UTC)
+
+    checked = await conflicts.find_conflicts(
+        svc,
+        [("primary", ""), ("a", "A"), ("b", "B")],
+        [conflicts.Span(at, at + timedelta(hours=1))],
+        OwnEvent(),
+        ZoneInfo("UTC"),
+    )
+
+    assert checked == conflicts.CheckResult([], complete=True)
+
+
+def test_each_calendar_gets_its_own_connection():
+    """httplib2 is not thread-safe: concurrent reads must not share the service's connection."""
+    from google_auth_httplib2 import AuthorizedHttp
+
+    shared = AuthorizedHttp(credentials=object())
+    own = conflicts._own_connection(SimpleNamespace(http=shared))["http"]
+
+    assert own is not shared and own.http is not shared.http
+    assert own.credentials is shared.credentials
+
+
+# ── one contract for both providers ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "CONFLICT_MARKER",
+        "UNCHECKED_MARKER",
+        "ALLOW_OVERLAP_DESCRIPTION",
+        "OVERLAP_RULE",
+        "OVERLAP_INSTRUCTION",
+        "UNCHECKED_INSTRUCTION",
+        "INCOMPLETE_NOTE",
+        "MAX_CONFLICTS",
+        "MAX_OTHER_CALENDARS",
+        "SERIES_HORIZON",
+        "MAX_SERIES_INSTANCES",
+    ],
+)
+def test_outlook_has_the_same_wording_and_limits_as_google(name):
+    """ms365-mcp is a separate package and keeps its own copy: drift must fail here."""
+    assert getattr(outlook, name) == getattr(conflicts, name)
+
+
+def test_outlook_reads_as_many_events_and_consent_values_as_google():
+    assert conflicts.MAX_LIST_PAGES * conflicts._PAGE_SIZE == outlook.MAX_EVENTS_PER_CALENDAR
+    for value in (True, "true", " True ", False, None, "false", "yes", 1, ""):
+        assert outlook.consent_given(value) is consent_given(value)

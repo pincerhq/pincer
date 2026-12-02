@@ -185,6 +185,8 @@ class GraphClient:
         """Follow @odata.nextLink until all results are fetched or max_items reached.
 
         ``headers`` (e.g. ``Prefer: outlook.timezone``) go with every page, the first and the next ones.
+        A page that fails raises ``GraphAPIError``: a partial list is never returned as if it were
+        all. To tell a list cut at ``max_items`` from a full one, ask for one more than needed.
         """
         all_items: list[dict[str, Any]] = []
         result = await self.get(path, params=params, headers=headers)
@@ -194,13 +196,8 @@ class GraphClient:
             next_link = result.get("@odata.nextLink")
             if not next_link:
                 break
-            # nextLink is a full URL — use it directly
-            client = await self._ensure_client()
-            page_headers = {**(await self._get_headers()), **(headers or {})}
-            resp = await client.get(next_link, headers=page_headers)
-            if resp.status_code >= 400:
-                break
-            result = resp.json()
+            # nextLink is a full URL — httpx uses it as is, not under base_url
+            result = await self._request("GET", next_link, extra_headers=headers)
             all_items.extend(result.get("value", []))
 
         return all_items[:max_items]

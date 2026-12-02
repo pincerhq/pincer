@@ -48,15 +48,34 @@ CONSENT_FLAGS: frozenset[str] = frozenset({"allow_overlap"})
 def asks_for_consent(arguments: Mapping[str, Any] | None) -> bool:
     """Whether a tool call sets one of :data:`CONSENT_FLAGS`.
 
+    Fails closed: nothing coerces a model's arguments to the schema's types, so any
+    value but false or none counts (``"true"``, ``"yes"``, even ``"false"``). The
+    tools accept fewer values (:func:`consent_given`), never more.
+
     Args:
         arguments: The tool call's arguments.
 
     Returns:
-        True when any consent flag is set to a true value.
+        True when any consent flag is present with a value other than false or none.
     """
-    if not arguments:
-        return False
-    return any(arguments.get(flag) is True for flag in CONSENT_FLAGS)
+    return bool(consent_flags_set(arguments))
+
+
+def consent_flags_set(arguments: Mapping[str, Any] | None) -> list[str]:
+    """The :data:`CONSENT_FLAGS` a tool call sets, sorted (see :func:`asks_for_consent`)."""
+    return sorted(flag for flag in CONSENT_FLAGS if (arguments or {}).get(flag) not in (None, False))
+
+
+def consent_given(value: object) -> bool:
+    """Whether a tool may act on a consent flag's value: true, or the string ``"true"``.
+
+    Args:
+        value: The flag as the model sent it.
+
+    Returns:
+        False for everything else, so an odd value keeps the tool's safety check on.
+    """
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
 
 
 # Tools that declare require_approval=True but whose effects are reversible and

@@ -1334,7 +1334,8 @@ async def test_run_headless_skips_approval(settings, mock_llm, session_manager, 
     assert "done" in result
 
 
-async def test_run_headless_refuses_a_consent_flag(settings, mock_llm, session_manager, cost_tracker):
+@pytest.mark.parametrize("value", [True, "true", "yes", 1])
+async def test_run_headless_refuses_a_consent_flag(settings, mock_llm, session_manager, cost_tracker, value):
     """#307: allow_overlap needs the user's consent; a headless run has no user to give it."""
     registry = ToolRegistry()
     booked: list[dict] = []
@@ -1347,7 +1348,7 @@ async def test_run_headless_refuses_a_consent_flag(settings, mock_llm, session_m
     mock_llm.complete.side_effect = [
         LLMResponse(
             content="",
-            tool_calls=[ToolCall(id="tc1", name="google__create_event", arguments={"allow_overlap": True})],
+            tool_calls=[ToolCall(id="tc1", name="google__create_event", arguments={"allow_overlap": value})],
             model="test",
             input_tokens=10,
             output_tokens=5,

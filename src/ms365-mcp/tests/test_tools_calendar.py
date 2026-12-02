@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
+from ms365.graph_client import GraphClient
 from ms365.tools_calendar import (
     outlook__accept_event,
     outlook__check_availability,
@@ -355,3 +357,79 @@ async def test_moving_a_series_checks_each_upcoming_occurrence(mock_client: Magi
     )
     assert result.startswith("NOT SAVED")
     mock_client.patch.assert_not_called()
+
+
+async def test_start_only_keeps_the_length_with_allow_overlap_too(mock_client: MagicMock) -> None:
+    mock_client.get.return_value = _STORED
+    await outlook__update_event(
+        mock_client, event_id="evt-1", start="2026-03-28T16:00:00", timezone="Europe/Berlin", allow_overlap=True
+    )
+    assert mock_client.patch.call_args.kwargs["json"]["end"] == {
+        "dateTime": "2026-03-28T17:00:00",
+        "timeZone": "Europe/Berlin",
+    }
+    mock_client.paginate.assert_not_called()
+
+
+async def test_resending_the_same_times_is_not_refused(mock_client: MagicMock) -> None:
+    """The user already accepted this overlap: a title edit that re-sends the times must not ask again."""
+    _graph(mock_client, default=[_BUSY])
+    mock_client.get.return_value = {**_STORED, "start": _BUSY["start"], "end": _BUSY["end"]}
+    result = await outlook__update_event(
+        mock_client,
+        event_id="evt-1",
+        subject="Review 2",
+        start="2026-03-28T14:30:00",
+        end="2026-03-28T15:30:00",
+        timezone="Europe/Berlin",
+    )
+    assert "updated" in result
+
+
+async def test_an_odd_allow_overlap_value_keeps_the_check_on(mock_client: MagicMock) -> None:
+    _graph(mock_client, default=[_BUSY])
+    odd: Any = "false"
+    result = await outlook__create_event(
+        mock_client,
+        subject="Review",
+        start="2026-03-28T14:00:00",
+        end="2026-03-28T15:00:00",
+        timezone="Europe/Berlin",
+        allow_overlap=odd,
+    )
+    assert result.startswith("NOT SAVED")
+
+
+async def test_more_events_than_the_cap_is_refused(mock_client: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ms365.calendar_conflicts.MAX_EVENTS_PER_CALENDAR", 2)
+    _graph(mock_client, default=[{**_BUSY, "showAs": "free"}] * 3)
+    result = await outlook__create_event(
+        mock_client, subject="Review", start="2026-03-28T14:00", end="2026-03-28T15:00"
+    )
+    assert result.startswith("NOT SAVED — the calendars could not be fully checked")
+    mock_client.post.assert_not_called()
+
+
+async def test_a_failed_next_page_is_refused(mock_auth: MagicMock) -> None:
+    """The first calendarView page is clean, the next one fails: the write must not go ahead."""
+    sent: list[str] = []
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        sent.append(f"{request.method} {request.url.path}")
+        if "skiptoken" in str(request.url):
+            assert request.headers["Prefer"] == 'outlook.timezone="UTC"'
+            return httpx.Response(503, text="unavailable")
+        if request.url.path.endswith("/calendarView"):
+            next_link = "https://graph.microsoft.com/v1.0/me/calendarView?$skiptoken=2"
+            return httpx.Response(200, json={"value": [], "@odata.nextLink": next_link})
+        return httpx.Response(200, json={"value": []})
+
+    client = GraphClient(mock_auth)
+    client._client = httpx.AsyncClient(
+        base_url="https://graph.microsoft.com/v1.0", transport=httpx.MockTransport(_handle)
+    )
+    result = await outlook__create_event(client, subject="Review", start="2026-03-28T14:00", end="2026-03-28T15:00")
+    await client.close()
+
+    assert result.startswith("NOT SAVED — the calendars could not be fully checked")
+    assert not any(line.startswith("POST") for line in sent)

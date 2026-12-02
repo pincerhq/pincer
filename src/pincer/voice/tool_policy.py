@@ -145,6 +145,8 @@ REASON_TOOL_ERROR = "tool_error"
 REASON_REPEATED_CALL = "repeated_call"
 # A calendar write refused because the time overlaps busy events (nothing was written).
 REASON_CALENDAR_OVERLAP = "calendar_overlap"
+# A calendar write refused because the overlap check could not be completed (nothing was written).
+REASON_CALENDAR_UNCHECKED = "calendar_unchecked"
 # A write that waives a safety check (allow_overlap) asked for by someone other than the owner:
 # only the owner may accept a double-booking of their own calendar.
 REASON_CONSENT_NOT_OWNER = "consent_needs_owner"
@@ -158,6 +160,7 @@ DENY_REASONS: tuple[str, ...] = (
     REASON_TOOL_ERROR,
     REASON_REPEATED_CALL,
     REASON_CALENDAR_OVERLAP,
+    REASON_CALENDAR_UNCHECKED,
     REASON_CONSENT_NOT_OWNER,
 )
 
@@ -500,15 +503,17 @@ def decide(
     state: CallState,
     settings: Any,
     arguments: dict[str, Any] | None = None,
-    requires_approval: Callable[[str], bool] | None = None,
+    requires_approval: Callable[[str, dict[str, Any] | None], bool] | None = None,
 ) -> ToolDecision:
     """The decision algorithm (§5).
 
     ``arguments`` are the tool_use arguments being decided on; when omitted the
     pending args stored on the call are used for the fingerprint check.
     ``requires_approval`` is the standard tool approval policy
-    (``ToolRegistry.requires_approval``); it only decides for a registered
-    caller. Without it, a registered caller confirms out loud as a guest does.
+    (``ToolRegistry.requires_approval``), asked with the call's arguments: a
+    consent flag (``allow_overlap``) needs approval even for a tool that runs
+    unattended. It only decides for the owner and a registered caller. Without
+    it, a registered caller confirms out loud as a guest does.
 
     On an owner call (``principal_of(state) == "owner"``) the person on the
     phone never approves anything: a write runs when the owner's approval
@@ -539,14 +544,14 @@ def decide(
         # Step 5b — the owner's authority: the owner's policy, or the owner's card.
         if tool_name in OWNER_SELF_TOOLS:
             return ToolDecision("execute", "owner_self", tier, MODE_POLICY)
-        if requires_approval is not None and not requires_approval(tool_name):
+        if requires_approval is not None and not requires_approval(tool_name, arguments):
             return ToolDecision("execute", "owner_policy", tier, MODE_POLICY)
         return ToolDecision("need_user_approval", "owner", tier, "user")
     if mode not in APPROVAL_MODES:
         if caller_class_of(state) != CALLER_USER:
             # Step 6 — a guest's write is always confirmed out loud
             mode = "verbal"
-        elif requires_approval is not None and not requires_approval(tool_name):
+        elif requires_approval is not None and not requires_approval(tool_name, arguments):
             # Step 7 — a registered caller follows the standard approval policy.
             # Its own mode: these writes ran without anyone confirming, so the
             # post-call report discloses them like `off` writes.

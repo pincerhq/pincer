@@ -4,8 +4,10 @@ Google Calendar tools — 12 tools for reading and managing calendar events.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -16,6 +18,7 @@ from pincer.core.clock import CALL_TIMEZONE_KEY, load_zone
 from pincer.integrations.google import calendar_writer
 from pincer.integrations.google.calendar_conflicts import (
     ALLOW_OVERLAP_DESCRIPTION,
+    CHECK_TIMEOUT_S,
     OVERLAP_RULE,
     OwnEvent,
     Span,
@@ -23,6 +26,7 @@ from pincer.integrations.google.calendar_conflicts import (
     event_span,
     find_conflicts,
     render_conflicts,
+    render_unchecked,
     series_spans,
 )
 from pincer.integrations.google.calendar_render import (
@@ -51,6 +55,7 @@ from pincer.integrations.google.calendar_tz import (
 )
 from pincer.integrations.google.models import fmt_list
 from pincer.integrations.google.quota import with_backoff
+from pincer.tools.approval import consent_given
 from pincer.utils.csv_list import split_csv
 
 if TYPE_CHECKING:
@@ -520,7 +525,7 @@ async def google__create_event(
         insert_kw["sendUpdates"] = send_mode
 
     seed = _dedup_seed(idempotency_key, context)
-    if not allow_overlap:
+    if not consent_given(allow_overlap):
         zones = _CalendarZones(factory, svc, calendar_id, context)
         span = await _span_of(zones, body)
         # A dedup re-call finds its own event (one of its client IDs) — not a conflict.
@@ -632,12 +637,18 @@ def _own(event_id: str, event: dict[str, Any]) -> OwnEvent:
 
 
 async def _new_spans(zones: _CalendarZones, event_id: str, before: dict[str, Any], after: dict[str, Any]) -> list[Span]:
-    """Where an updated event will be: its new span, or for a moved recurring series the new
-    span of each upcoming occurrence (each shifted as the series' first one is)."""
+    """The time an update newly takes: the event's new span, or for a moved recurring series
+    the new span of each upcoming occurrence (each shifted as the series' first one is).
+
+    Empty when it takes none: the same times sent again, or a single event only shortened.
+    What it overlaps there it overlapped already, and the user is not asked twice.
+    """
     span = await _span_of(zones, after)
-    if span is None or not after.get("recurrence"):
-        return [span] if span else []
     old = await _span_of(zones, before)
+    if span is None or span == old:
+        return []
+    if not after.get("recurrence"):
+        return [] if old is not None and span.within(old) else [span]
     if old is None:
         return [span]
     return await series_spans(
@@ -648,19 +659,34 @@ async def _new_spans(zones: _CalendarZones, event_id: str, before: dict[str, Any
 async def _overlap_refusal(
     zones: _CalendarZones, spans: list[Span], own: OwnEvent, *, other_calendars: bool = True
 ) -> str | None:
-    """The refusal for ``spans`` overlapping busy events, or None when the time is free.
+    """The refusal for ``spans`` overlapping busy events, or for a check that could not be
+    completed; None when the time is free.
 
     Checked on the target calendar and, with ``other_calendars``, on the user's other
-    writable calendars (``calendars_to_check``).
+    writable calendars (``calendars_to_check``), all within ``CHECK_TIMEOUT_S``.
     """
     if not spans:
         return None
-    calendars = await calendars_to_check(zones.svc, zones.calendar_id) if other_calendars else [(zones.calendar_id, "")]
-    conflicts = await find_conflicts(zones.svc, calendars, spans, own, zones.known_calendar_zone or _UTC)
-    if not conflicts:
-        return None
+    started = time.monotonic()
+    calendars = [(zones.calendar_id, "")]
+    if other_calendars:
+        try:
+            calendars = await asyncio.wait_for(
+                calendars_to_check(zones.svc, zones.calendar_id), timeout=CHECK_TIMEOUT_S
+            )
+        except TimeoutError:
+            logger.warning("Overlap check: the calendar list did not answer in time")
+            return render_unchecked()
+    remaining = CHECK_TIMEOUT_S - (time.monotonic() - started)
+    checked = await find_conflicts(
+        zones.svc, calendars, spans, own, zones.known_calendar_zone or _UTC, timeout_s=remaining
+    )
+    if not checked.conflicts:
+        return None if checked.complete else render_unchecked()
     zone, label = await zones.working()
-    return render_conflicts(conflicts, zone, clock_zone=_clock(zones.context), zone_label=label)
+    return render_conflicts(
+        checked.conflicts, zone, clock_zone=_clock(zones.context), zone_label=label, complete=checked.complete
+    )
 
 
 def _dedup_seed(idempotency_key: str, context: dict[str, Any] | None) -> str:
@@ -776,7 +802,7 @@ async def google__update_event(
     if ("date" in (event.get("start") or {})) != ("date" in (event.get("end") or {})):
         # A mixed all-day/timed body is a raw 400 from Google; say what to do instead.
         raise ValueError(KIND_CHANGE_MESSAGE)
-    if changed and not allow_overlap:
+    if changed and not consent_given(allow_overlap):
         refusal = await _overlap_refusal(zones, await _new_spans(zones, event_id, before, event), _own(event_id, event))
         if refusal:
             return refusal
@@ -819,7 +845,7 @@ async def google__move_event(
     one of its upcoming occurrences) overlaps busy events is refused, as on create.
     """
     svc = await factory.get("calendar")
-    if not allow_overlap:
+    if not consent_given(allow_overlap):
         event = await with_backoff(lambda: svc.events().get(calendarId=source_calendar_id, eventId=event_id).execute())
         source = _CalendarZones(factory, svc, source_calendar_id, context)
         if event.get("recurrence"):

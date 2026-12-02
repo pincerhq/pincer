@@ -18,6 +18,7 @@ from voice_harness.settings import apply_in_call_tool_defaults, apply_test_paths
 from voice_harness.tool_agent import Text, Tool, ToolAgent
 
 from pincer.channels.phone_calls import VoiceChannel
+from pincer.integrations.google.calendar_conflicts import UNCHECKED_MARKER
 from pincer.voice import approvals, scheduling, status_notify
 from pincer.voice import in_call_tools as ict
 from pincer.voice import tool_policy as tp
@@ -573,8 +574,8 @@ class _Registry:
     def list_tools(self) -> list[str]:
         return list(tp.callable_tools())
 
-    def requires_approval(self, name: str) -> bool:
-        return self.policy.requires_approval(name, declared=True)
+    def requires_approval(self, name: str, arguments: dict | None = None) -> bool:
+        return self.policy.requires_approval(name, declared=True, arguments=arguments)
 
 
 @pytest.fixture
@@ -1568,7 +1569,7 @@ async def test_owner_granted_calendar_write_goes_to_the_owner_card(monkeypatch):
     approvals.set_finalizer(cards.finalizer)
 
     class _AllWrites(_Registry):
-        def requires_approval(self, name: str) -> bool:
+        def requires_approval(self, name: str, arguments: dict | None = None) -> bool:
             return name == "google__create_event"
 
     agent = ToolAgent([[Tool("google__create_event", CREATE_ARGS, result=CREATE_RESULT, then="Eingetragen.")]])
@@ -1601,7 +1602,7 @@ async def test_owner_card_timeout_defers_and_never_falls_back_to_the_callee(monk
     settings.voice_approval_timeout_s = 0.2  # type: ignore[assignment]
 
     class _Strict(_Registry):
-        def requires_approval(self, name: str) -> bool:
+        def requires_approval(self, name: str, arguments: dict | None = None) -> bool:
             return True
 
     agent = ToolAgent([[Tool("google__create_event", CREATE_ARGS, result=CREATE_RESULT)]])
@@ -1620,7 +1621,7 @@ async def test_owner_card_without_presenter_defers():
     settings.voice_approval_timeout_s = 0.2  # type: ignore[assignment]
 
     class _Strict(_Registry):
-        def requires_approval(self, name: str) -> bool:
+        def requires_approval(self, name: str, arguments: dict | None = None) -> bool:
             return True
 
     agent = ToolAgent([[Tool("memory_note", {"note": "x"}, result="Note stored.")]])
@@ -1689,4 +1690,48 @@ async def test_a_caller_who_is_not_the_owner_cannot_accept_an_overlap():
 
     assert agent.executed == []
     assert agent.gate_results[0].deny_reason == tp.REASON_CONSENT_NOT_OWNER
+    await channel.stop()
+
+
+@pytest.mark.parametrize("value", [True, "true"])
+async def test_an_overlap_on_an_owner_call_goes_to_the_owners_card(monkeypatch, value):
+    """A granted calendar write runs unattended, but not one that double-books: the card asks, and says so."""
+    monkeypatch.setattr(ict, "HOLD_REASSURE_INTERVAL_S", 0.05)
+    cards = _Cards()
+    approvals.set_presenter(cards.presenter)
+    approvals.set_finalizer(cards.finalizer)
+    args = {**CREATE_ARGS, "allow_overlap": value}
+    agent = ToolAgent([[Tool("google__create_event", args, result=CREATE_RESULT)]])
+    channel, engine, state = await _start(
+        agent, settings=_user_mode_settings(), tools=_Registry(), grants={"google__create_event"}
+    )
+
+    async def _approve_later():
+        await cards.wait()
+        assert agent.executed == []  # nothing before the owner's answer
+        assert approvals.resolve(cards.requests[0].approval_id, True, by_user_id="12345")
+
+    approver = asyncio.create_task(_approve_later())
+    await engine.on_speech_input(CALL, "Trag es trotzdem ein.")
+    await approver
+    assert de_pack.OVERLAP_CONSENT_NOTE in cards.requests[0].summary
+    assert [name for name, _ in agent.executed] == ["google__create_event"]
+    await channel.stop()
+
+
+async def test_an_unchecked_calendar_is_not_called_an_overlap():
+    """The check could not finish: nothing written, followed up after the call, no made-up appointment."""
+    refusal = f"{UNCHECKED_MARKER} for overlaps.\nNothing was saved ..."
+    agent = ToolAgent([[Tool("google__create_event", CREATE_ARGS, result=refusal)]])
+    settings = _settings(voice_guests_tools_allowed="google__*")
+    channel, engine, state = await _start(agent, settings=settings, tools=_Registry(), owner=False)
+    await engine.on_speech_input(CALL, "Trag Dienstag 14 Uhr ein.")
+    await engine.on_speech_input(CALL, "Ja.")
+
+    result = agent.gate_results[-1]
+    assert result.deny_reason == tp.REASON_CALENDAR_UNCHECKED
+    assert "nicht vollständig prüfen" in result.content
+    assert "überschneidet" not in result.content
+    assert state.metadata["deferred_actions"][0]["reason"] == tp.REASON_CALENDAR_UNCHECKED
+    assert int(state.metadata.get(tp.META_WRITES_USED, 0) or 0) == 0
     await channel.stop()
