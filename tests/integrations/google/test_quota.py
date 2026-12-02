@@ -160,11 +160,20 @@ async def test_an_exhausted_quota_beside_a_short_lived_limit_is_not_retried(stat
 
 
 @pytest.mark.parametrize("status", [403, 429])
-@pytest.mark.parametrize("quota_limit", ["ReadRequestsPerDay", "ReadRequestsPerDayPerProject"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"quota_limit": "ReadRequestsPerDay"},
+        {"quota_limit": "ReadRequestsPerDayPerProject"},
+        {"quota_unit": "1/d/{project}"},
+        {"quota_limit": "daily-reads", "quota_unit": "1/d/{project}/{user}"},  # the unit decides, not the name
+    ],
+    ids=["limit", "limit-with-scope", "unit", "unit-beside-another-name"],
+)
 @pytest.mark.usefixtures("instant_backoff")
-async def test_a_per_day_limit_reported_as_a_rate_limit_is_not_retried(status, quota_limit):
-    """Issue #436: only ``metadata.quota_limit`` tells this daily quota from a short-lived rate limit."""
-    error = _error_info_http_error(status, "RATE_LIMIT_EXCEEDED", metadata={"quota_limit": quota_limit})
+async def test_a_per_day_limit_reported_as_a_rate_limit_is_not_retried(status, metadata):
+    """Issue #436: only the ErrorInfo ``metadata`` tells this daily quota from a short-lived rate limit."""
+    error = _error_info_http_error(status, "RATE_LIMIT_EXCEEDED", metadata=metadata)
 
     assert error_reasons(error) == frozenset({"rateLimitExceeded", "dailyLimitExceeded"})
     await _assert_fails_at_once_as_an_outage(error)
@@ -176,11 +185,21 @@ async def test_a_per_day_limit_reported_as_a_rate_limit_is_not_retried(status, q
     [
         {"quota_limit": "ReadRequestsPerMinutePerUser"},
         {"quota_limit": "ReadRequestsPerDaylight"},  # "PerDay" counts only as a whole word
-        {"quota_limit": 7},
-        {"quota_limit": None},
+        {"quota_limit": "readrequestsperday"},  # the name is matched only as Google spells it
+        {"quota_unit": "1/min/{project}/{user}"},
+        {"quota_limit": 7, "quota_unit": 7},
+        {"quota_limit": None, "quota_unit": None},
         "ReadRequestsPerDay",
     ],
-    ids=["per-minute", "per-day-inside-a-word", "limit-is-a-number", "limit-is-null", "metadata-is-a-string"],
+    ids=[
+        "per-minute",
+        "per-day-inside-a-word",
+        "per-day-in-lowercase",
+        "per-minute-unit",
+        "values-are-numbers",
+        "values-are-null",
+        "metadata-is-a-string",
+    ],
 )
 @pytest.mark.usefixtures("instant_backoff")
 async def test_a_rate_limit_not_named_per_day_is_retried(status, metadata):
@@ -189,6 +208,42 @@ async def test_a_rate_limit_not_named_per_day_is_retried(status, metadata):
 
     assert error_reasons(error) == frozenset({"rateLimitExceeded"})
     await _assert_retried_as_an_outage(error)
+
+
+def _details_http_error(status: int, *details: object) -> HttpError:
+    body = {"error": {"code": status, "message": "Quota exceeded", "details": details}}
+    return HttpError(SimpleNamespace(status=status, reason=f"HTTP {status}"), json.dumps(body).encode())
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize(
+    "limits",
+    [
+        ("ReadRequestsPerMinutePerUser", "ReadRequestsPerDay"),
+        ("ReadRequestsPerDay", "ReadRequestsPerMinutePerUser"),
+    ],
+    ids=["per-minute-first", "per-day-first"],
+)
+@pytest.mark.usefixtures("instant_backoff")
+async def test_a_per_day_limit_beside_a_per_minute_limit_is_not_retried(status, limits):
+    """PR #457 review: the per-day limit wins, in either order. It still blocks the call once the
+    per-minute limit clears."""
+    error = _details_http_error(
+        status, *({"reason": "RATE_LIMIT_EXCEEDED", "metadata": {"quota_limit": limit}} for limit in limits)
+    )
+
+    assert error_reasons(error) == frozenset({"rateLimitExceeded", "dailyLimitExceeded"})
+    await _assert_fails_at_once_as_an_outage(error)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.usefixtures("instant_backoff")
+async def test_a_per_day_limit_without_a_reason_is_not_retried(status):
+    """PR #457 review: the limit's name is enough; the entry needs no ``reason`` of its own."""
+    error = _details_http_error(status, {"metadata": {"quota_limit": "ReadRequestsPerDay"}})
+
+    assert error_reasons(error) == frozenset({"dailyLimitExceeded"})
+    await _assert_fails_at_once_as_an_outage(error)
 
 
 @pytest.mark.usefixtures("instant_backoff")
@@ -234,8 +289,15 @@ async def test_a_non_json_body_has_no_reasons_and_falls_back_to_the_status():
 
 @pytest.mark.parametrize(
     "content",
-    [b'{"error": "Rate Limit Exceeded"}', b'{"message": "oops"}', b"[]", b'"oops"', b"\xff\xfe"],
-    ids=["error-is-a-string", "no-error-key", "empty-list", "json-string", "not-utf-8"],
+    [
+        b'{"error": "Rate Limit Exceeded"}',
+        b'{"error": {"details": ["oops"]}}',
+        b'{"message": "oops"}',
+        b"[]",
+        b'"oops"',
+        b"\xff\xfe",
+    ],
+    ids=["error-is-a-string", "entry-is-a-string", "no-error-key", "empty-list", "json-string", "not-utf-8"],
 )
 @pytest.mark.usefixtures("instant_backoff")
 async def test_a_body_not_shaped_like_a_google_error_has_no_reasons(content):

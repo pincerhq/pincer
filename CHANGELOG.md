@@ -1275,10 +1275,12 @@ mounting a directory. Install the new `remote-skills` extra
   quota that only resets daily, so the call always ran into the tool timeout.
   It now fails at once, the same as the 403 form, also when the body names a
   rate limit beside the exhausted quota, and still counts as a Google outage in
-  the reminder loop. A 429 or 403 `RATE_LIMIT_EXCEEDED` whose `quota_limit`
-  names a per-day limit (`ReadRequestsPerDay`) is treated the same way. A
-  per-minute limit, or a bare `RESOURCE_EXHAUSTED` 429 with no reason, is a
-  short-lived limit and is still retried.
+  the reminder loop. An error whose `metadata.quota_limit` names a per-day limit
+  (for example `RATE_LIMIT_EXCEEDED` with `ReadRequestsPerDay`), or whose
+  `metadata.quota_unit` is per day (`1/d/{project}`), is treated the same way,
+  also beside a per-minute limit. A per-minute limit alone, or a bare
+  `RESOURCE_EXHAUSTED` 429 with no reason, is a short-lived limit and is still
+  retried.
 - **A tool approval that expired or could not be asked is no longer reported
   as "declined by the user" (#227).** Every approval that didn't go through
   reached the model as a decline, so it made up a cause ("a permissions

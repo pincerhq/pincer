@@ -29,12 +29,15 @@ _RETRIABLE_STATUS_CODES = frozenset({429, 503})
 RETRIABLE_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded", "backendError"})
 _DAILY_LIMIT_REASON = "dailyLimitExceeded"
 # Exhausted quotas last until Google resets them (daily): never retried, even on a 429 or beside a
-# short-lived reason, but an outage, not a bug. An error entry whose metadata.quota_limit names a per-day
-# limit counts as dailyLimitExceeded, whatever its own reason (e.g. RATE_LIMIT_EXCEEDED). A per-minute
-# limit, or a bare RESOURCE_EXHAUSTED 429 (nothing says it is daily), is short-lived: retried.
+# short-lived reason, but an outage, not a bug. An error entry whose metadata names a per-day limit
+# (quota_limit or quota_unit) counts as dailyLimitExceeded, whatever its own reason (RATE_LIMIT_EXCEEDED,
+# or none) and even beside a per-minute limit. A per-minute limit alone, or a bare RESOURCE_EXHAUSTED 429
+# (nothing says it is daily), is short-lived: retried.
 EXHAUSTED_QUOTA_REASONS = frozenset({"quotaExceeded", _DAILY_LIMIT_REASON})
-# "PerDay" anywhere in the limit's name: a scope can follow it (ReadRequestsPerDayPerProject).
+# quota_limit is a free-text name, matched only as Google spells it: "PerDay", which a scope can follow
+# (ReadRequestsPerDayPerProject). quota_unit is structured: "1/d/{project}" is per day.
 _PER_DAY_LIMIT_RE = re.compile(r"PerDay(?![a-z])")
+_PER_DAY_UNIT_PREFIX = "1/d/"
 _SERVER_ERROR_STATUS = 500
 _UPPER_SNAKE_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
 # Reasons per HttpError, so the retry wrapper and the outage check share one parse of its body.
@@ -80,22 +83,30 @@ def _error_entries(error: Any) -> list[Any]:
     return entries
 
 
+def _names_per_day_limit(metadata: Any) -> bool:
+    """True when an ErrorInfo ``metadata`` names a per-day limit, in ``quota_limit`` or ``quota_unit``."""
+    if not isinstance(metadata, dict):
+        return False
+    limit, unit = metadata.get("quota_limit"), metadata.get("quota_unit")
+    return (isinstance(limit, str) and _PER_DAY_LIMIT_RE.search(limit) is not None) or (
+        isinstance(unit, str) and unit.startswith(_PER_DAY_UNIT_PREFIX)
+    )
+
+
 def _entry_reasons(entry: Any) -> set[str]:
     """The reasons one error entry gives: its own ``reason``, plus ``dailyLimitExceeded`` when its
-    ``metadata.quota_limit`` names a per-day limit. An entry of another shape gives none."""
+    ``metadata`` names a per-day limit. An entry of another shape gives none."""
     if not isinstance(entry, dict):
         return set()
     reasons = {_reason_name(str(entry["reason"]))} if entry.get("reason") else set()
-    metadata = entry.get("metadata")
-    quota_limit = metadata.get("quota_limit") if isinstance(metadata, dict) else None
-    if isinstance(quota_limit, str) and _PER_DAY_LIMIT_RE.search(quota_limit):
+    if _names_per_day_limit(entry.get("metadata")):
         reasons.add(_DAILY_LIMIT_REASON)
     return reasons
 
 
 def error_reasons(exc: BaseException) -> frozenset[str]:
     """The ``reason`` fields of a Google ``HttpError``, from ``errors[]`` and ErrorInfo ``details[]``
-    alike, in camelCase. An entry naming a per-day ``quota_limit`` adds ``dailyLimitExceeded``.
+    alike, in camelCase. An entry naming a per-day limit adds ``dailyLimitExceeded``.
 
     Cached per error, so the retry wrapper and the outage check share one parse of its body
     (our parse; googleapiclient's own one in ``HttpError.__init__`` is not counted).
