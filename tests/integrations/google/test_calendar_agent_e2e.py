@@ -732,6 +732,7 @@ async def test_an_outcome_follow_up_replayed_in_chat_keeps_the_voice_zone(
     remember it pinned to the call's zone, so the replay books 14:00 Berlin, not 14:00 Kyiv."""
     import json
 
+    from pincer.voice.note_user import NoteUser
     from pincer.voice.outcome import CallOutcome
     from pincer.voice.postcall import PostCallProcessor
 
@@ -742,7 +743,9 @@ async def test_an_outcome_follow_up_replayed_in_chat_keeps_the_voice_zone(
     )
     notes = _RememberedNotes()
 
-    await PostCallProcessor(berlin_settings, memory=notes)._write_memory_notes("CA-S4", OWNER, "Dr. X", outcome)
+    await PostCallProcessor(berlin_settings, memory=notes)._write_memory_notes(
+        "CA-S4", NoteUser(OWNER), "Dr. X", outcome
+    )
     (note,) = [c for c in notes.contents if "Proposed follow-up" in c]
     remembered = json.loads(note.split("args=", 1)[1])
     await _replayed_in_chat(tmp_path, berlin_settings, registry, costs, "google__create_event", remembered)

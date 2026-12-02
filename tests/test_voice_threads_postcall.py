@@ -17,6 +17,7 @@ import pytest
 from pincer.voice import status_notify
 from pincer.voice import threads as th
 from pincer.voice.engine import CallDirection, CallState
+from pincer.voice.note_user import NoteUser
 from pincer.voice.postcall import PostCallProcessor
 from pincer.voice.threads import KIND_FOLLOWUP, KIND_ORIGIN, ThreadManager
 from pincer.voice.transcript import Speaker, TranscriptLogger
@@ -516,7 +517,9 @@ async def test_each_owner_gets_their_own_threads_note(unowned, memory):
     await unowned.manager.attach("CA_bob", other.thread_id, KIND_ORIGIN)
     status_notify.register_outbound_call(CALL_SID, user_id="12345", channel="telegram", pincer_user_id="alice")
     await _run(unowned, memory, _state())
-    await unowned.manager.update_after_call("CA_bob", outcome=None, llm=SequencedLLM(MERGE_JSON), language="de")
+    await unowned.manager.update_after_call(
+        "CA_bob", outcome=None, llm=SequencedLLM(MERGE_JSON), language="de", note_user=NoteUser("guest")
+    )
 
     assert await _thread_note_users(memory, unowned.thread.thread_id) == {"alice"}
     assert await _thread_note_users(memory, other.thread_id) == {"bob"}
@@ -568,9 +571,9 @@ async def test_unknown_caller_with_no_thread_owner_is_a_guest_and_logged(unowned
 
     await _run(unowned, memory, _inbound_state())
 
-    assert await _call_note_users(memory) == {"voice:+4930111222"}
+    assert await _call_note_users(memory) == {"+4930111222"}
     # The number is masked in the log.
-    assert f"call {CALL_SID}: notes stored as guest voice:+49…22" in caplog.text
+    assert f"call {CALL_SID}: notes stored as guest +49…22" in caplog.text
     assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == ""
 
 
@@ -639,3 +642,87 @@ async def test_placed_call_owns_its_new_thread_and_claims_an_unowned_one(unowned
         unowned.settings, "CA_followup", thread_id=unowned.thread.thread_id, owner_user_id="bob", **common
     )
     assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == "bob"
+
+
+async def _store_thread_note(ctx, memory, user_id: str) -> None:
+    await memory.store_memory(
+        user_id=user_id,
+        content="[Thread Termin Dr. Müller] Angerufen.",
+        category="voice_call",
+        extra_tags=["source:voice_call", "thread", f"thread:{ctx.thread.thread_id}"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("previous", "expected"),
+    [
+        ("owner", "owner"),  # a thread from before owners: the note stays findable
+        ("voice", "+4930111222"),  # the old fallback, nobody's
+        ("+4930999", "+4930111222"),  # another guest's
+    ],
+)
+async def test_unknown_caller_leaves_an_unowned_threads_note_with_its_person(unowned, memory, previous, expected):
+    await _store_thread_note(unowned, memory, previous)
+
+    await _run(unowned, memory, _inbound_state())
+
+    assert await _thread_note_users(memory, unowned.thread.thread_id) == {expected}
+    notes = await memory.list_memories(user_id=None, limit=100)
+    # What the stranger said stays in the stranger's own bucket.
+    assert {n.user_id for n in notes if "thread" not in n.tags} == {"+4930111222"}
+
+
+@pytest.mark.parametrize("caller", ["", "bob"])
+async def test_notes_of_an_unverified_caller_are_marked_for_the_owner(unowned, memory, caller):
+    await unowned.manager.claim_owner(unowned.thread.thread_id, "alice")
+    state = _inbound_state(pincer_user_id=caller)
+    state.metadata["deferred_actions"] = [{"tool": "x", "summary": "Termin eintragen", "reason": "tool_timeout"}]
+
+    await _run(unowned, memory, state)
+
+    notes = [n for n in await memory.list_memories(user_id="alice", limit=100) if "thread" not in n.tags]
+    assert any("deferred_in_call" in n.tags for n in notes) and any("deferred_in_call" not in n.tags for n in notes)
+    for note in notes:
+        assert (", unverified caller]" in note.content) is (caller == "")
+        assert ("unverified_caller" in note.tags) is (caller == "")
+
+
+async def test_a_lost_claim_puts_the_thread_note_under_the_winner(unowned, memory, monkeypatch):
+    """Two calls on one unowned thread end together: bob's loaded the thread
+    before alice's claimed it."""
+    merge = th.merge_summary
+
+    async def alice_claims_meanwhile(*args, **kwargs):
+        await unowned.manager.claim_owner(unowned.thread.thread_id, "alice")
+        return await merge(*args, **kwargs)
+
+    monkeypatch.setattr(th, "merge_summary", alice_claims_meanwhile)
+
+    await _run(unowned, memory, _inbound_state(pincer_user_id="bob"))
+
+    assert await _thread_note_users(memory, unowned.thread.thread_id) == {"alice"}
+
+
+async def test_a_call_that_stores_no_note_logs_no_fallback(unowned, memory, caplog):
+    caplog.set_level("INFO", logger="pincer.voice.note_user")
+    unowned.settings.default_user_id = "owner"
+    state = _state()
+    state.metadata.pop("answered_at", None)
+    state.metadata["failure_code"] = "busy"
+    # Threadless, so not even a thread note is written.
+    processor = PostCallProcessor(unowned.settings, llm=SequencedLLM(), memory=memory, db_path=unowned.settings.db_path)
+    await processor.process("CA_busy", state, _transcript(), completed=False)
+
+    assert await memory.list_memories(user_id=None, limit=10) == []
+    assert "No identity for" not in caplog.text
+
+
+async def test_a_failed_owner_lookup_is_a_warning(unowned, memory, caplog, monkeypatch):
+    async def boom(self, call_sid):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ThreadManager, "owner_for_call", boom)
+
+    await _run(unowned, memory, _inbound_state())
+
+    assert any(r.levelname == "WARNING" and "Thread owner lookup failed" in r.message for r in caplog.records)

@@ -149,14 +149,21 @@ def make_memory_note(settings: Any, memory: BaseMemoryBackend | None) -> Any:
         # included (#253): the thread owner, the call's identity, and so on
         # (`note_user`). Never the turn context's id, which on a call is the
         # remote party's raw number.
-        from pincer.voice.note_user import note_user_for_call
+        from pincer.voice.note_user import log_fallback, note_user_for_call
 
-        user_id = (await note_user_for_call(call_sid, settings)).user_id
-        tags = ["source:voice_call", f"call:{call_sid}", "in_call_note", *await _call_link_tags(call_sid, settings)]
+        note_user = await note_user_for_call(call_sid, settings)
+        log_fallback(note_user, f"call {call_sid}")
+        tags = [
+            "source:voice_call",
+            f"call:{call_sid}",
+            "in_call_note",
+            *note_user.tags,
+            *await _call_link_tags(call_sid, settings),
+        ]
         try:
             await memory.store_memory(
-                user_id=user_id,
-                content=f"[Call note] {body}",
+                user_id=note_user.user_id,
+                content=f"[Call note{note_user.label_suffix}] {body}",
                 category="voice_call",
                 extra_tags=tags,
             )

@@ -359,6 +359,7 @@ def _remembered_args(note: str) -> dict:
 async def test_both_kinds_of_follow_up_are_remembered_in_the_calls_zone(tmp_path):
     """PR #316 review 3 (S4): outcome follow-ups were stored with offset-less times, so a later "yes, do
     it" in chat read them in the calendar's zone. Deferred and outcome follow-ups are pinned alike."""
+    from pincer.voice.note_user import NoteUser
     from pincer.voice.outcome import CallOutcome
 
     settings = SimpleNamespace(db_path=tmp_path / "pincer.db", voice_timezone="Europe/Berlin", timezone="Europe/Kyiv")
@@ -374,12 +375,15 @@ async def test_both_kinds_of_follow_up_are_remembered_in_the_calls_zone(tmp_path
 
     await processor._write_memory_notes(
         CALL_SID,
-        "tester",
+        NoteUser("tester", "tester"),
         "Dr. X",
         CallOutcome(follow_up_suggestions=[{"tool": "google__create_event", "draft_args": draft}]),
     )
     await processor._write_deferred_followups(
-        CALL_SID, "tester", "Dr. X", [{"tool": "google__create_event", "draft_args": draft, "reason": "tool_timeout"}]
+        CALL_SID,
+        NoteUser("tester", "tester"),
+        "Dr. X",
+        [{"tool": "google__create_event", "draft_args": draft, "reason": "tool_timeout"}],
     )
 
     remembered = [_remembered_args(c) for c in notes.contents if "Proposed follow-up" in c]

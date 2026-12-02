@@ -708,8 +708,11 @@ enumerate the user's open matters.
 **Whose a thread is.** A thread has an owner, the Pincer identity the matter
 belongs to: the user who placed the call that opened it, or the signed-in user
 who created it through `POST /api/voice/threads`. A thread without one (opened
-by the dashboard or the website demo, or before owners existed) is claimed by
-the first call on it with a known identity; an owner is never replaced. Every
+by the dashboard or the website demo, with auth disabled, or before owners
+existed) is claimed by the first call on it with a known identity: the user who
+places a call on it, or an inbound caller whose number is a confirmed phone. An
+owner is never replaced by a later call. The owner is linked to its profile
+(`profile_id`), so renaming or merging an identity moves its threads too. Every
 memory note of a call (the thread note, the post-call outcome and follow-up
 notes, and in-call `memory_note`s) goes to one user, in this order:
 
@@ -720,11 +723,32 @@ notes, and in-call `memory_note`s) goes to one user, in this order:
    registered callee (a reminder to the user's own phone).
 3. Outbound calls only: the initiator as tracked (the website demo and the
    dashboard keep their notes to themselves), then `PINCER_DEFAULT_USER_ID`.
-4. The guest id `voice:<number>`.
+4. The other party's raw phone number, the key a live call recalls memory
+   under, so a repeat caller's notes are there on their next call
+   (`voice:unknown` without a number).
 
 An unknown caller with no owned thread is a guest even when
 `PINCER_DEFAULT_USER_ID` is set: a stranger's call does not write into the
-owner's memory. The default-user and guest fallbacks are logged.
+owner's memory. The default-user and guest fallbacks are logged when a note is
+stored under them.
+
+On a thread nobody owns, a call with no identity leaves the **thread note** with
+the person who already has it, so a thread from before owners existed stays in
+their recall when a stranger calls back. That call's other notes follow the
+order above.
+
+Two consequences to know about:
+
+- **Sharing a thread shares its notes.** When another user places a call on your
+  thread (`thread_id`), or calls in on it, every note of that call goes to your
+  memory, their in-call `memory_note`s included, and not to theirs.
+- **Caller ID is not proof of identity.** An inbound call joins a thread by
+  number alone, so someone spoofing the practice's number can get notes into the
+  owner's memory. Outcome, follow-up and in-call notes of an inbound call from an
+  unregistered number therefore read `[Call with …, unverified caller]` or
+  `[Call note, unverified caller]`, which the agent sees on recall, and carry the
+  tag `unverified_caller`. The thread note, a summary of the whole matter, is not
+  marked, and a spoofed *confirmed* phone counts as that user.
 
 ### Conversation analytics — talk ratio & sentiment
 

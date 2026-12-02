@@ -509,12 +509,11 @@ def _inbound(pincer_user_id: str = ""):
         ("", "alice", "", "alice"),  # an unknown number calling back on alice's thread
         ("bob", "alice", "", "alice"),  # the matter is alice's, whoever calls
         ("bob", "", "", "bob"),  # a registered caller with no owned thread
-        ("", "", "owner", "voice:+4930111222"),  # a stranger: a guest, never the default user
+        ("", "", "owner", "+4930111222"),  # a stranger: the caller's own key, never the default user
     ],
 )
 async def test_inbound_memory_note_user(settings, monkeypatch, caller_identity, thread_owner, default_user, expected):
-    """The turn context on a call carries the caller's raw number, as the
-    streaming path sends it: the note's user never comes from it."""
+    """The note's user comes from the call, not from the turn context."""
     from pincer.voice import threads, twiml_server
 
     monkeypatch.setattr(threads, "get_thread_manager", lambda settings=None: _OwnedThreads(thread_owner))
@@ -526,7 +525,12 @@ async def test_inbound_memory_note_user(settings, monkeypatch, caller_identity, 
     with call_context("CA_in"):
         ctx = {"pincer_user_id": caller_identity or "+4930111222"}
         assert await registry.execute("memory_note", {"note": "Rückruf Freitag"}, context=ctx) == "Note stored."
-    assert mem.stored[0]["user_id"] == expected
+    note = mem.stored[0]
+    assert note["user_id"] == expected
+    # Recall shows the text only, so the mark is in it as well as in the tags.
+    unverified = not caller_identity
+    assert note["content"].startswith("[Call note, unverified caller]" if unverified else "[Call note]")
+    assert ("unverified_caller" in note["extra_tags"]) is unverified
 
 
 async def test_memory_note_with_nothing_known_is_an_explicit_guest(settings, monkeypatch):

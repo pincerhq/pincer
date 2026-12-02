@@ -1274,8 +1274,8 @@ mounting a directory. Install the new `remote-skills` extra
   `PINCER_DEFAULT_USER_ID`, or under `voice` when that was unset, so the user
   who placed the call never found it in a memory search from their own chat.
   The other notes of the same call went elsewhere: the in-call `memory_note`
-  could fall back to `voice` too, and an unknown caller's notes went under the
-  raw phone number. A call thread now has an owner
+  could fall back to `voice` too, and an unknown number calling back on a user's
+  thread left its notes under that number. A call thread now has an owner
   (`pincer_call_threads.owner_user_id`, with a `profile_id` beside it, so a
   rename or merge moves it): the user who placed the call that opened it, the
   signed-in user of `POST /api/voice/threads`, or the first call with a known
@@ -1284,9 +1284,13 @@ mounting a directory. Install the new `remote-skills` extra
   unknown number calling back on a thread included), the call's identity (the
   user who placed it, else a registered caller, else a registered callee when
   nobody is recorded as placing the call), for an outbound call the
-  initiator as tracked or `PINCER_DEFAULT_USER_ID`, and last the guest id
-  `voice:<number>`. An unknown caller's notes never fall to the default user.
-  The default-user and guest fallbacks are logged.
+  initiator as tracked or `PINCER_DEFAULT_USER_ID`, and last the other party's
+  raw number, the key a live call recalls memory under. An unknown caller's
+  notes never fall to the default user. On a thread without an owner, a call
+  with no identity leaves the thread note with the person who has it. Notes of
+  an inbound call from an unregistered number are marked `unverified caller`, in
+  the text and as a tag, because a caller ID can be spoofed. The default-user
+  and guest fallbacks are logged when a note is stored.
 - **A Google 429 for an exhausted daily quota is no longer retried (#333, #436).**
   A 429 `RESOURCE_EXHAUSTED` whose reason is `QUOTA_EXCEEDED` or
   `dailyLimitExceeded` was retried five times (about 31 s of back-off) on a

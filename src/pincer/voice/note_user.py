@@ -11,12 +11,18 @@ post-call outcome and follow-up notes, and the thread's own note. The order:
 3. Outbound only: the initiator as tracked without an identity (a synthetic
    initiator such as the website demo keeps its notes to itself, the pre-#252
    key), then ``PINCER_DEFAULT_USER_ID``.
-4. The remote party's guest id, ``voice:<number>``: the channel middleware's
-   name for an unknown voice sender.
+4. The remote party's raw number: the id a streamed voice turn searches and
+   stores memory under (`PhoneCallChannel`'s ``canonical_id``), so a repeat
+   caller's next call recalls these notes.
 
 An unknown inbound caller never falls to the default user: a stranger's call
 does not write into the owner's memory unless it is on the owner's thread.
-Steps 3 (the default user) and 4 are logged.
+Steps 3 (the default user) and 4 are logged where a note is stored
+(`log_fallback`), not here: most calls nobody answers store none.
+
+Step 1 rests on the caller ID for an inbound call, and a caller ID can be
+spoofed. Notes of an inbound call with no identity are marked
+(`NoteUser.unverified_caller`), in the text too: recall shows only the text.
 """
 
 from __future__ import annotations
@@ -32,7 +38,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-GUEST_USER_PREFIX = "voice:"
+GUEST_UNKNOWN = "voice:unknown"
+# The thread note's user before #253 when no default user was set: nobody's.
+LEGACY_GUEST = "voice"
+
+UNVERIFIED_TAG = "unverified_caller"
+UNVERIFIED_LABEL = ", unverified caller"
 
 SOURCE_THREAD_OWNER = "thread_owner"
 SOURCE_IDENTITY = "identity"
@@ -50,6 +61,18 @@ class NoteUser:
     # claim an unowned thread. Never a guest or synthetic id.
     identity: str = ""
     source: str = SOURCE_GUEST
+    # An inbound call from a number no identity is registered on: what the
+    # caller said may be stored in the thread owner's memory.
+    unverified_caller: bool = False
+
+    @property
+    def label_suffix(self) -> str:
+        """Goes into a note's bracketed label, which recall shows the model."""
+        return UNVERIFIED_LABEL if self.unverified_caller else ""
+
+    @property
+    def tags(self) -> list[str]:
+        return [UNVERIFIED_TAG] if self.unverified_caller else []
 
 
 def real_identity(user_id: object) -> str:
@@ -60,9 +83,14 @@ def real_identity(user_id: object) -> str:
 
 
 def guest_user_id(number: str) -> str:
-    """The guest id of a phone number no identity is registered on."""
-    cleaned = str(number or "").strip()
-    return f"{GUEST_USER_PREFIX}{cleaned or 'unknown'}"
+    """The memory key of a phone number no identity is registered on."""
+    return str(number or "").strip() or GUEST_UNKNOWN
+
+
+def is_person(user_id: object) -> bool:
+    """A real identity, not a guest key (a raw number, or no number at all)."""
+    value = real_identity(user_id)
+    return bool(value) and value not in (GUEST_UNKNOWN, LEGACY_GUEST) and not value.startswith("+")
 
 
 def pick_note_user(
@@ -76,8 +104,9 @@ def pick_note_user(
 ) -> NoteUser:
     """The order in the module docstring, without any lookups."""
     identity = real_identity(identity)
+    unverified = not outbound and not identity
     if owner := real_identity(thread_owner):
-        return NoteUser(owner, identity, SOURCE_THREAD_OWNER)
+        return NoteUser(owner, identity, SOURCE_THREAD_OWNER, unverified)
     if identity:
         return NoteUser(identity, identity, SOURCE_IDENTITY)
     if outbound:
@@ -85,7 +114,7 @@ def pick_note_user(
             return NoteUser(initiator, "", SOURCE_INITIATOR)
         if default := str(default_user or "").strip():
             return NoteUser(default, "", SOURCE_DEFAULT)
-    return NoteUser(guest_user_id(remote_number), "", SOURCE_GUEST)
+    return NoteUser(guest_user_id(remote_number), "", SOURCE_GUEST, unverified)
 
 
 def log_fallback(note_user: NoteUser, ref: str) -> None:
@@ -95,8 +124,9 @@ def log_fallback(note_user: NoteUser, ref: str) -> None:
     elif note_user.source == SOURCE_GUEST:
         from pincer.voice.pii_guard import mask_phone_number
 
-        number = note_user.user_id.removeprefix(GUEST_USER_PREFIX)
-        logger.info("No identity for %s: notes stored as guest %s%s", ref, GUEST_USER_PREFIX, mask_phone_number(number))
+        guest = note_user.user_id
+        shown = guest if guest == GUEST_UNKNOWN else mask_phone_number(guest)
+        logger.info("No identity for %s: notes stored as guest %s", ref, shown)
 
 
 def _live_state(call_sid: str) -> CallState | None:
@@ -106,7 +136,7 @@ def _live_state(call_sid: str) -> CallState | None:
         engine = get_engine()
         return engine.get_call_state(call_sid) if engine is not None else None
     except Exception:
-        logger.debug("Live call state unavailable [%s]", call_sid, exc_info=True)
+        logger.warning("Live call state unavailable [%s]: its notes may go to a guest", call_sid, exc_info=True)
         return None
 
 
@@ -116,12 +146,12 @@ async def _thread_owner(call_sid: str, settings: Any) -> str:
 
         return await get_thread_manager(settings).owner_for_call(call_sid)
     except Exception:
-        logger.debug("Thread owner lookup failed [%s]", call_sid, exc_info=True)
+        logger.warning("Thread owner lookup failed [%s]: notes may miss the owner", call_sid, exc_info=True)
         return ""
 
 
 async def note_user_for_call(call_sid: str, settings: Any, state: CallState | None = None) -> NoteUser:
-    """Resolve, and log a fallback, for a live or just-ended call.
+    """Resolve for a live or just-ended call.
 
     ``state`` is the call's state when the caller has it (the post-call
     pipeline); an in-call tool passes None and the engine's live state is used.
@@ -151,7 +181,7 @@ async def note_user_for_call(call_sid: str, settings: Any, state: CallState | No
     else:
         remote = info.target_number if info is not None else ""
 
-    note_user = pick_note_user(
+    return pick_note_user(
         thread_owner=await _thread_owner(call_sid, settings),
         identity=identity,
         initiator=info.user_id if info is not None else "",
@@ -159,5 +189,3 @@ async def note_user_for_call(call_sid: str, settings: Any, state: CallState | No
         outbound=outbound,
         remote_number=remote,
     )
-    log_fallback(note_user, f"call {call_sid}")
-    return note_user
