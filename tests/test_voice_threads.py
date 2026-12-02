@@ -17,6 +17,7 @@ import pytest
 from support import SEED_ID_SQL
 
 from pincer.voice import threads as th
+from pincer.voice.note_user import NoteUser
 from pincer.voice.outcome import CallOutcome
 from pincer.voice.threads import (
     KIND_FOLLOWUP,
@@ -28,6 +29,8 @@ from pincer.voice.threads import (
     ThreadError,
     ThreadManager,
 )
+
+NOTE_USER = NoteUser("owner", "owner")
 
 
 def _settings(tmp_path, **overrides):
@@ -315,7 +318,7 @@ async def test_summary_merge_cap_and_fallback(manager, tmp_path):
 
     # An over-long LLM summary is truncated to the §6.1 cap, never stored raw.
     verbose = FakeLLM({"summary": "A" * 5000, "satisfied_commitments": []})
-    update = await manager.update_after_call("CA1", outcome=_outcome(), llm=verbose, language="de")
+    update = await manager.update_after_call("CA1", note_user=NOTE_USER, outcome=_outcome(), llm=verbose, language="de")
     assert update is not None
     assert len(update.thread.rolling_summary) <= th.MAX_SUMMARY
     assert update.summary_failed is False
@@ -324,7 +327,11 @@ async def test_summary_merge_cap_and_fallback(manager, tmp_path):
     kept = update.thread.rolling_summary
     await manager.attach("CA2", thread.thread_id, KIND_FOLLOWUP)
     broken = await manager.update_after_call(
-        "CA2", outcome=_outcome(task_result="Praxis meldet sich Freitag."), llm=FakeLLM(raises=True), language="de"
+        "CA2",
+        note_user=NOTE_USER,
+        outcome=_outcome(task_result="Praxis meldet sich Freitag."),
+        llm=FakeLLM(raises=True),
+        language="de",
     )
     assert broken is not None and broken.summary_failed is True
     assert broken.thread.rolling_summary.startswith(kept[:50])
@@ -334,7 +341,9 @@ async def test_summary_merge_cap_and_fallback(manager, tmp_path):
 async def test_summary_fallback_without_llm(manager):
     thread = await manager.create("Termin", language="en")
     await manager.attach("CA1", thread.thread_id, KIND_ORIGIN)
-    update = await manager.update_after_call("CA1", outcome=_outcome(language="en"), llm=None, language="en")
+    update = await manager.update_after_call(
+        "CA1", note_user=NOTE_USER, outcome=_outcome(language="en"), llm=None, language="en"
+    )
     assert update is not None
     assert update.summary_failed is True
     assert update.thread.rolling_summary.startswith("Status: ")
@@ -349,7 +358,7 @@ async def test_commitment_done_requires_evidence(manager):
         commitments=[{"who": "callee", "what": "Die Praxis ruft wegen der Terminbestätigung zurück", "when": None}],
     )
     llm = FakeLLM({"summary": "Erster Anruf.\nStand: wartet auf Rückruf.", "satisfied_commitments": []})
-    await manager.update_after_call("CA1", outcome=first, llm=llm, language="de")
+    await manager.update_after_call("CA1", note_user=NOTE_USER, outcome=first, llm=llm, language="de")
     thread = await manager.require(thread.thread_id)
     assert [c["status"] for c in thread.open_commitments] == ["open"]
 
@@ -357,7 +366,7 @@ async def test_commitment_done_requires_evidence(manager):
     await manager.attach("CA2", thread.thread_id, KIND_FOLLOWUP)
     unrelated = _outcome(task_result="Über das Wetter gesprochen.", key_facts=[])
     claiming = FakeLLM({"summary": "Zweiter Anruf.\nStand: offen.", "satisfied_commitments": [0]})
-    await manager.update_after_call("CA2", outcome=unrelated, llm=claiming, language="de")
+    await manager.update_after_call("CA2", note_user=NOTE_USER, outcome=unrelated, llm=claiming, language="de")
     assert [c["status"] for c in (await manager.require(thread.thread_id)).open_commitments] == ["open"]
 
     # Now the new call actually reports the callback happening.
@@ -368,6 +377,7 @@ async def test_commitment_done_requires_evidence(manager):
     )
     await manager.update_after_call(
         "CA3",
+        note_user=NOTE_USER,
         outcome=evidenced,
         llm=FakeLLM({"summary": "Dritter Anruf.\nStand: erledigt.", "satisfied_commitments": [0]}),
         language="de",
@@ -387,7 +397,9 @@ async def test_update_after_call_resolves_on_terminal_success(manager):
     thread = await manager.create("Termin", language="de")
     await manager.attach("CA1", thread.thread_id, KIND_ORIGIN)
     llm = FakeLLM({"summary": "Termin bestätigt.\nStand: erledigt.", "satisfied_commitments": []})
-    update = await manager.update_after_call("CA1", outcome=_outcome(outcome="completed"), llm=llm, language="de")
+    update = await manager.update_after_call(
+        "CA1", note_user=NOTE_USER, outcome=_outcome(outcome="completed"), llm=llm, language="de"
+    )
     assert update is not None and update.resolved_now is True
     assert (await manager.require(thread.thread_id)).status == STATUS_RESOLVED
 
@@ -397,7 +409,7 @@ async def test_update_after_call_keeps_open_while_commitments_remain(manager):
     await manager.attach("CA1", thread.thread_id, KIND_ORIGIN)
     outcome = _outcome(commitments=[{"who": "callee", "what": "schickt die Unterlagen", "when": None}])
     llm = FakeLLM({"summary": "Läuft.\nStand: offen.", "satisfied_commitments": []})
-    update = await manager.update_after_call("CA1", outcome=outcome, llm=llm, language="de")
+    update = await manager.update_after_call("CA1", note_user=NOTE_USER, outcome=outcome, llm=llm, language="de")
     assert update is not None and update.resolved_now is False
     assert (await manager.require(thread.thread_id)).status == STATUS_OPEN
 
@@ -408,14 +420,22 @@ async def test_summary_merge_leaves_room_for_thinking(manager):
     await manager.attach("CA1", thread.thread_id, KIND_ORIGIN)
     llm = FakeLLM({"summary": "Läuft.\nStand: offen.", "satisfied_commitments": []})
 
-    await manager.update_after_call("CA1", outcome=_outcome(), llm=llm, language="de")
+    await manager.update_after_call("CA1", note_user=NOTE_USER, outcome=_outcome(), llm=llm, language="de")
 
     assert llm.max_tokens == [2048]
     assert llm.pinned == [True]  # the pin is not the operator's setting
 
 
 async def test_update_after_call_is_noop_for_threadless_calls(manager):
-    assert await manager.update_after_call("CA_unknown", outcome=_outcome(), llm=FakeLLM({})) is None
+    assert (
+        await manager.update_after_call(
+            "CA_unknown",
+            note_user=NOTE_USER,
+            outcome=_outcome(),
+            llm=FakeLLM({}),
+        )
+        is None
+    )
 
 
 # ── Retention (§5) ───────────────────────────────────────────────────
@@ -431,6 +451,7 @@ async def test_purged_call_stub_survives(manager, tmp_path):
     await manager.attach("CA_old", thread.thread_id, KIND_ORIGIN)
     await manager.update_after_call(
         "CA_old",
+        note_user=NOTE_USER,
         outcome=_outcome(outcome="voicemail", task_result="Anrufbeantworter erreicht."),
         llm=FakeLLM({"summary": "Nicht erreicht.\nStand: offen.", "satisfied_commitments": []}),
         language="de",
@@ -457,6 +478,7 @@ async def test_context_block_size_bound(manager, tmp_path):
     await manager.attach("CA1", thread.thread_id, KIND_ORIGIN)
     await manager.update_after_call(
         "CA1",
+        note_user=NOTE_USER,
         outcome=_outcome(
             outcome="partial",
             task_result="X" * 400,
@@ -483,6 +505,7 @@ async def test_context_block_carries_summary_and_last_call(manager, tmp_path):
     await manager.attach("CA1", thread.thread_id, KIND_ORIGIN)
     await manager.update_after_call(
         "CA1",
+        note_user=NOTE_USER,
         outcome=_outcome(
             outcome="callback_requested",
             task_result="Praxis meldet sich.",
@@ -504,6 +527,7 @@ async def test_inbound_context_off_says_nothing(manager, tmp_path):
     await manager.attach("CA1", thread.thread_id, KIND_ORIGIN)
     await manager.update_after_call(
         "CA1",
+        note_user=NOTE_USER,
         outcome=_outcome(),
         llm=FakeLLM({"summary": "Streng geheim.\nStand: offen.", "satisfied_commitments": []}),
         language="de",
@@ -519,6 +543,7 @@ async def test_inbound_context_ack_leaks_nothing_but_the_ack(manager, tmp_path):
     await manager.attach("CA1", thread.thread_id, KIND_ORIGIN)
     await manager.update_after_call(
         "CA1",
+        note_user=NOTE_USER,
         outcome=_outcome(
             task_result="Rechnung über 400 Euro offen.",
             commitments=[{"who": "callee", "what": "schickt die Rechnung", "when": None}],

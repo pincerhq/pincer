@@ -26,6 +26,7 @@ from pincer.voice.briefing import briefing_from_state, report_adherence
 from pincer.voice.engine import END_CODE_KEY, PROVIDER_STATUS_KEY, CallDirection
 from pincer.voice.in_call_tools import draft_in_call_zone
 from pincer.voice.localtime import get_voice_timezone
+from pincer.voice.note_user import NoteUser, log_fallback, note_user_for_call
 from pincer.voice.outcome import (
     CallOutcome,
     extract_outcome,
@@ -34,7 +35,6 @@ from pincer.voice.outcome import (
     render_not_connected_report,
     render_report,
 )
-from pincer.voice.tool_policy import is_owner_identity
 from pincer.voice.transcript import Speaker
 
 if TYPE_CHECKING:
@@ -102,17 +102,16 @@ class PostCallProcessor:
         """Run the full pipeline; returns the report text that was sent."""
         info = status_notify.get_call_info(call_sid)
         language = (info.language if info and info.language else "") or state.language or "en"
-        user_id = (info.user_id if info else "") or state.pincer_user_id or state.caller_number
-        # Memory is keyed by the canonical id the owner's chat recall searches
-        # under (#252), not the channel-native id the status push uses.
-        # A synthetic initiator (demo, dashboard, canary) is no identity:
-        # those calls keep the pre-#252 key.
-        memory_user_id = info.pincer_user_id if info and is_owner_identity(info.pincer_user_id) else user_id
         target_label = state.target_name or state.target_number or state.caller_number or "unknown"
+
+        # Memory is keyed by the canonical id the owner's chat recall searches
+        # under (#252), not the channel-native id the status push uses. Every
+        # note of the call, the thread's included, goes to one user (#253).
+        note_user = await note_user_for_call(call_sid, self._settings, state)
 
         # Sprint 12: receptionist calls report to the OWNER with the §12 template
         if isinstance(state.metadata, dict) and state.metadata.get("receptionist") is True:
-            return await self._process_receptionist(call_sid, state, transcript, completed)
+            return await self._process_receptionist(call_sid, state, transcript, completed, note_user)
 
         failure_code = str(state.metadata.get("failure_code") or "")
         conversational = an.was_conversational(failure_code=failure_code)
@@ -128,7 +127,7 @@ class PostCallProcessor:
         # remember, and no transcript to link.
         if never_connected:
             return await self._process_not_connected(
-                call_sid, state, transcript, call_analytics, target_label, failure_code, language
+                call_sid, state, transcript, call_analytics, target_label, failure_code, language, note_user
             )
 
         # Answered by a machine (voicemail detected after pickup): the
@@ -162,7 +161,7 @@ class PostCallProcessor:
         # do-not-call list here, so the block applies to every user and every
         # channel from the next dial attempt onward.
         opt_out_note, thread_update = await self._run_shared_pipeline(
-            call_sid, state, transcript, outcome, call_analytics, language
+            call_sid, state, transcript, outcome, call_analytics, language, note_user
         )
 
         # The same thread/session links the in-call notes carry (#252).
@@ -172,7 +171,7 @@ class PostCallProcessor:
         if info is not None and info.session_key:
             link_tags.append(f"session:{info.session_key}")
         if outcome is not None:
-            await self._write_memory_notes(call_sid, memory_user_id, target_label, outcome, link_tags)
+            await self._write_memory_notes(call_sid, note_user, target_label, outcome, link_tags)
 
         # Did the agent actually open the call with the task it was given?
         # A smoke detector, never a gate: it only logs and counts.
@@ -216,7 +215,7 @@ class PostCallProcessor:
         deferred = list(state.metadata.get("deferred_actions") or [])
         if deferred:
             report = f"{report}\n{self._render_deferred(deferred, language)}"
-            await self._write_deferred_followups(call_sid, memory_user_id, target_label, deferred, link_tags)
+            await self._write_deferred_followups(call_sid, note_user, target_label, deferred, link_tags)
 
         if not persisted:
             report = f"{report}\n{self._persist_failure_note(language)}"
@@ -276,6 +275,7 @@ class PostCallProcessor:
         target_label: str,
         failure_code: str,
         language: str,
+        note_user: NoteUser,
     ) -> str:
         """A call that reached nobody (busy, no answer, voicemail, not placed).
 
@@ -287,7 +287,7 @@ class PostCallProcessor:
         report = render_not_connected_report(target_label, call_sid, failure_code, language, provider_status)
         persisted = await self._persist(call_sid, state, transcript)
         opt_out_note, thread_update = await self._run_shared_pipeline(
-            call_sid, state, transcript, None, call_analytics, language
+            call_sid, state, transcript, None, call_analytics, language, note_user
         )
         # Retries were already scheduled by handle_call_not_connected; this
         # only reports what happened to the appointment.
@@ -368,8 +368,11 @@ class PostCallProcessor:
         call_sid: str,
         outcome: CallOutcome | None,
         language: str,
+        note_user: NoteUser,
     ) -> threads.ThreadUpdate | None:
         """Fold the finished call into its thread; None when threadless.
+
+        The thread note goes to ``note_user``, as the call's other notes do (#253).
 
         Best effort on purpose: thread bookkeeping is a convenience layer over
         the call, and a failure in it must never cost the user the report they
@@ -377,7 +380,9 @@ class PostCallProcessor:
         """
         try:
             manager = threads.get_thread_manager(self._settings)
-            return await manager.update_after_call(call_sid, outcome=outcome, llm=self._llm, language=language)
+            return await manager.update_after_call(
+                call_sid, outcome=outcome, llm=self._llm, language=language, note_user=note_user
+            )
         except Exception:
             logger.exception("Thread update failed for call %s", call_sid)
             return None
@@ -454,6 +459,7 @@ class PostCallProcessor:
         outcome: CallOutcome | None,
         call_analytics: Any,
         language: str,
+        note_user: NoteUser,
     ) -> tuple[str, Any]:
         """The post-call steps EVERY call type owes, whatever its report looks like.
 
@@ -466,7 +472,7 @@ class PostCallProcessor:
         Returns (opt_out_note, thread_update) for the caller's report.
         """
         opt_out_note = await self._honor_opt_out(call_sid, state, transcript, outcome, language)
-        thread_update = await self._update_thread(call_sid, outcome, language)
+        thread_update = await self._update_thread(call_sid, outcome, language, note_user)
         # Sentiment rides on the extraction that already ran — no second LLM call.
         an.apply_sentiment(call_analytics, outcome)
         await an.save_analytics(self._db_path, call_sid, call_analytics)
@@ -484,6 +490,7 @@ class PostCallProcessor:
         state: CallState,
         transcript: TranscriptLogger | None,
         completed: bool,
+        note_user: NoteUser,
     ) -> str:
         from pincer.voice.receptionist import report as rp
         from pincer.voice.receptionist.profile import get_profile
@@ -524,7 +531,7 @@ class PostCallProcessor:
         # An inbound caller is owed the same handling as an outbound callee:
         # the do-not-call list is shared, and a receptionist call is a call.
         opt_out_note, _thread_update = await self._run_shared_pipeline(
-            call_sid, state, transcript, outcome, call_analytics, owner_language
+            call_sid, state, transcript, outcome, call_analytics, owner_language, note_user
         )
         delivered = False
         report = ""
@@ -606,7 +613,7 @@ class PostCallProcessor:
     async def _write_deferred_followups(
         self,
         call_sid: str,
-        user_id: str,
+        note_user: NoteUser,
         target_label: str,
         deferred: list[dict[str, Any]],
         link_tags: list[str] | None = None,
@@ -614,15 +621,24 @@ class PostCallProcessor:
         """Deferred in-call actions become follow-up drafts in memory — the
         same T3.4 shape the outcome extractor uses, so the agent loop (with
         its approval gates) can execute them when the user says so."""
-        if self._memory is None or not user_id:
+        if self._memory is None or not deferred:
             return
-        tags = ["source:voice_call", f"call:{call_sid}", "followup", "deferred_in_call", *(link_tags or ())]
+        log_fallback(note_user, f"call {call_sid}")
+        label = f"[Call with {target_label}{note_user.label_suffix}]"
+        tags = [
+            "source:voice_call",
+            f"call:{call_sid}",
+            "followup",
+            "deferred_in_call",
+            *note_user.tags,
+            *(link_tags or ()),
+        ]
         try:
             for item in deferred:
                 await self._memory.store_memory(
-                    user_id=user_id,
+                    user_id=note_user.user_id,
                     content=(
-                        f"[Call with {target_label}] Proposed follow-up (deferred during the call, "
+                        f"{label} Proposed follow-up (deferred during the call, "
                         f"{item.get('reason', '')}): {item.get('summary', '')} — {self._followup_call(item)}"
                     ),
                     category=MEMORY_CATEGORY,
@@ -692,7 +708,7 @@ class PostCallProcessor:
     async def _write_memory_notes(
         self,
         call_sid: str,
-        user_id: str,
+        note_user: NoteUser,
         target_label: str,
         outcome: CallOutcome,
         link_tags: list[str] | None = None,
@@ -700,14 +716,16 @@ class PostCallProcessor:
         """Key facts and commitments land in cross-channel memory, tagged with
         the call. If the transcript is later purged (retention), the notes keep
         the fact — only the raw transcript reference goes stale."""
-        if self._memory is None or not user_id:
+        if self._memory is None or not (outcome.key_facts or outcome.commitments or outcome.follow_up_suggestions):
             return
-        tags = ["source:voice_call", f"call:{call_sid}", *(link_tags or ())]
+        log_fallback(note_user, f"call {call_sid}")
+        label = f"[Call with {target_label}{note_user.label_suffix}]"
+        tags = ["source:voice_call", f"call:{call_sid}", *note_user.tags, *(link_tags or ())]
         try:
             for fact in outcome.key_facts:
                 await self._memory.store_memory(
-                    user_id=user_id,
-                    content=f"[Call with {target_label}] {fact}",
+                    user_id=note_user.user_id,
+                    content=f"{label} {fact}",
                     category=MEMORY_CATEGORY,
                     extra_tags=tags,
                 )
@@ -716,8 +734,8 @@ class PostCallProcessor:
                 when = commitment.get("when")
                 when_part = f" (by {when})" if when else ""
                 await self._memory.store_memory(
-                    user_id=user_id,
-                    content=f"[Call with {target_label}] Commitment ({who}): {commitment.get('what', '')}{when_part}",
+                    user_id=note_user.user_id,
+                    content=f"{label} Commitment ({who}): {commitment.get('what', '')}{when_part}",
                     category=MEMORY_CATEGORY,
                     extra_tags=tags,
                 )
@@ -726,9 +744,9 @@ class PostCallProcessor:
             # approval gates (T3.4).
             for suggestion in outcome.follow_up_suggestions:
                 await self._memory.store_memory(
-                    user_id=user_id,
+                    user_id=note_user.user_id,
                     content=(
-                        f"[Call with {target_label}] Proposed follow-up: {suggestion.get('reason', '')} — "
+                        f"{label} Proposed follow-up: {suggestion.get('reason', '')} — "
                         f"{self._followup_call(suggestion)}"
                     ),
                     category=MEMORY_CATEGORY,

@@ -156,6 +156,9 @@ class CallThread(SQLModel, table=True):
     updated_at: str = Field(sa_column=Column(IsoText(), nullable=False))
     resolved_at: str | None = Field(default=None, sa_column=Column(IsoText()))
     closed_at: str | None = Field(default=None, sa_column=Column(IsoText()))
+    # Issue #253: the Pincer identity the matter belongs to ('' = none yet).
+    owner_user_id: str = Field(default="", sa_column=Column(Text(), nullable=False, server_default=sa.text("''")))
+    profile_id: str | None = profile_ref("owner_user_id")
 
 
 class CallThreadMember(SQLModel, table=True):

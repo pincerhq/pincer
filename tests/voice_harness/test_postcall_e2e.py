@@ -300,7 +300,7 @@ class TestSharedPipelineCoversEveryCallType:
         def _fake_metrics(analytics, **kwargs):
             seen["metrics"] += 1
 
-        async def _fake_thread(self, call_sid, outcome, language):
+        async def _fake_thread(self, call_sid, outcome, language, note_user):
             seen["thread"] += 1
             return None
 

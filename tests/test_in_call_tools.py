@@ -1077,6 +1077,7 @@ async def test_tool_timeout_defers_to_followup():
     denied = [a for a in channel.get_transcript(CALL).actions if a.action_type == "tool_denied"][0]
     assert denied.deny_reason == "tool_timeout"
     # The deferred action reaches the post-call report + memory follow-ups
+    from pincer.voice.note_user import NoteUser
     from pincer.voice.postcall import PostCallProcessor
 
     class _Mem:
@@ -1089,7 +1090,7 @@ async def test_tool_timeout_defers_to_followup():
 
     mem = _Mem()
     proc = PostCallProcessor(settings, memory=mem, db_path="")
-    await proc._write_deferred_followups(CALL, "12345", "Praxis", deferred)
+    await proc._write_deferred_followups(CALL, NoteUser("12345"), "Praxis", deferred)
     assert "followup" in mem.stored[0]["extra_tags"] and "tool=google__create_event" in mem.stored[0]["content"]
     assert "⏳" in PostCallProcessor._render_deferred(deferred, "de")
     await channel.stop()

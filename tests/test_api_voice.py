@@ -854,6 +854,23 @@ async def test_create_assign_and_merge(threads_api):
     assert client.get(f"/api/voice/threads/{threads_api.thread.thread_id}").json()["status"] == "closed"
 
 
+async def test_a_thread_created_with_auth_disabled_has_no_owner(threads_api):
+    created = threads_api.client.post("/api/voice/threads", json={"subject": "Anliegen"})
+    assert (await threads_api.manager.get(created.json()["thread_id"])).owner_user_id == ""
+
+
+def test_the_signed_in_user_owns_the_thread_they_create(authed_app):
+    """#253: the owner is the JWT's user."""
+    from pincer.voice import threads as th
+
+    manager = th.ThreadManager(str(Path.cwd() / "pincer.db"))
+    th.set_thread_manager(manager)
+    created = authed_app.client.post("/api/voice/threads", json={"subject": "Anliegen"}, headers=authed_app.jwt_headers)
+    assert created.status_code == 201
+    thread = authed_app.run(lambda: manager.get(created.json()["thread_id"]))
+    assert thread.owner_user_id == authed_app.user_id
+
+
 async def test_calls_surface_carries_thread_fields(threads_api):
     client = threads_api.client
     rows = {r["call_sid"]: r for r in client.get("/api/voice/calls").json()}

@@ -380,3 +380,27 @@ def test_normalize_number_strips_formatting():
     assert normalize_number("+49 (151) 123-456-78") == "+4915112345678"
     assert normalize_number("4915112345678") == "+4915112345678"
     assert normalize_number("") == ""
+
+
+# ── Issue #253: the placing user owns the call's thread ──────────────
+
+
+async def test_a_scheduled_call_hands_its_owner_to_the_thread(settings, dialer, monkeypatch):
+    """Case 3: the schedule's owner reaches the thread through the real
+    scheduler handler and `make_phone_call`, the dial included."""
+    from pincer.voice.scheduled_calls import build_action, make_scheduled_call_handler
+
+    attached: list[dict[str, Any]] = []
+
+    async def _attach(settings: Any, call_sid: str, **kwargs: Any) -> None:
+        attached.append({"call_sid": call_sid, **kwargs})
+
+    monkeypatch.setattr(outbound, "_attach_thread", _attach)
+    handler = make_scheduled_call_handler(settings)
+    action = build_action(target_number=TARGET, purpose="Ask whether the delivery arrived.")
+
+    message = await handler(pincer_user_id="alice", action=action, channel="telegram")
+
+    assert "Placing the scheduled call" in message, message
+    assert len(dialer.placed) == 1
+    assert [(a["call_sid"], a["owner_user_id"]) for a in attached] == [("CA_1", "alice")]

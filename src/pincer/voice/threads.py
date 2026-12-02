@@ -51,6 +51,7 @@ from pincer.db.engine import get_database_url
 from pincer.db.ids import new_id
 from pincer.exceptions import DailyBudgetReachedError
 from pincer.services.voice import CallsService, ThreadsService
+from pincer.voice.note_user import NoteUser, is_person, log_fallback, real_identity
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,8 @@ class Thread:
     updated_at: str = ""
     resolved_at: str | None = None
     closed_at: str | None = None
+    # Issue #253: the Pincer identity the matter belongs to ("" = none yet).
+    owner_user_id: str = ""
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> Thread:
@@ -146,6 +149,7 @@ class Thread:
             updated_at=str(row["updated_at"] or ""),
             resolved_at=row["resolved_at"],
             closed_at=row["closed_at"],
+            owner_user_id=str(row.get("owner_user_id") or ""),
         )
 
     @property
@@ -167,6 +171,7 @@ class Thread:
             "updated_at": self.updated_at,
             "resolved_at": self.resolved_at,
             "closed_at": self.closed_at,
+            "owner_user_id": self.owner_user_id,
         }
 
 
@@ -530,9 +535,13 @@ class ThreadManager:
         primary_number: str = "",
         contact_name: str = "",
         language: str = "",
+        owner_user_id: str = "",
     ) -> Thread:
         """Open a new thread. Subject is required (a nameless matter is not a
-        matter) and capped at §2's 120 chars."""
+        matter) and capped at §2's 120 chars.
+
+        ``owner_user_id`` is kept only when it is a real Pincer identity: a
+        synthetic initiator (dashboard, demo, canary) owns nothing (#253)."""
         title = truncate(str(subject or "").strip(), MAX_SUBJECT)
         if not title:
             raise ThreadError("A thread needs a subject.")
@@ -549,6 +558,7 @@ class ThreadManager:
             language=str(language or "")[:8],
             created_at=stamp,
             updated_at=stamp,
+            owner_user_id=real_identity(owner_user_id),
         )
         store = await self._store()
         await store.create(
@@ -564,10 +574,32 @@ class ThreadManager:
                 "open_commitments": "[]",
                 "created_at": thread.created_at,
                 "updated_at": thread.updated_at,
+                "owner_user_id": thread.owner_user_id,
             }
         )
         logger.info("Thread created %s: %r (origin=%s)", thread.thread_id, thread.subject, thread.origin)
         return thread
+
+    async def owner_for_call(self, call_sid: str) -> str:
+        """The owner of the thread a call is in ("" when threadless or unowned)."""
+        return await self._owner(await self.thread_for_call(call_sid))
+
+    async def _owner(self, thread_id: str) -> str:
+        thread = await self.get(thread_id)
+        return thread.owner_user_id if thread is not None else ""
+
+    async def claim_owner(self, thread_id: str, owner_user_id: str) -> bool:
+        """Make a real Pincer identity the owner of a thread that has none
+        (one opened before #253, or without a known user). An owned thread
+        keeps its owner. True when this call set it."""
+        owner = real_identity(owner_user_id)
+        if not thread_id or not owner:
+            return False
+        store = await self._store()
+        claimed = await store.claim_owner(thread_id, owner)
+        if claimed:
+            logger.info("Thread %s owner set: %s", thread_id, owner)
+        return claimed
 
     async def get(self, thread_id: str) -> Thread | None:
         if not thread_id:
@@ -840,9 +872,15 @@ class ThreadManager:
         outcome: Any = None,
         llm: BaseLLMProvider | None = None,
         language: str = "",
+        *,
+        note_user: NoteUser,
     ) -> ThreadUpdate | None:
         """Fold a finished call into its thread: rolling summary, commitments,
         the derived lifecycle step, and the §8 memory note.
+
+        ``note_user`` is whose memory the call's notes go to
+        (`note_user.note_user_for_call`): the thread note follows it, and the
+        call's own identity claims an unowned thread (#253).
 
         Runs from the post-call pipeline AFTER Sprint 3 outcome extraction.
         Returns None when the call is threadless. Never raises: a thread
@@ -891,7 +929,15 @@ class ThreadManager:
                 thread.status = STATUS_RESOLVED
                 resolved_now = True
 
-        await self._write_thread_note(thread)
+        if not thread.owner_user_id:
+            # Read back rather than assumed: another call may have claimed the
+            # thread since it was loaded, and then the note is that owner's.
+            try:
+                await self.claim_owner(thread_id, note_user.identity)
+                thread.owner_user_id = await self._owner(thread_id)
+            except Exception:
+                logger.warning("Thread %s owner not claimed", thread_id, exc_info=True)
+        await self._write_thread_note(thread, note_user)
 
         members = await self.calls(thread_id)
         index = next((i for i, c in enumerate(members, start=1) if c.call_sid == call_sid), len(members))
@@ -904,23 +950,40 @@ class ThreadManager:
             summary_failed=failed,
         )
 
-    async def _write_thread_note(self, thread: Thread) -> None:
+    @staticmethod
+    def _thread_note_user(thread: Thread, note_user: NoteUser, previous: Sequence[Any]) -> str:
+        """Whose memory the thread note goes to (#253): the thread's owner,
+        else the call's note user, as for the call's other notes.
+
+        One exception: on an unowned thread (one from before owners existed, or
+        opened with auth disabled) a call with no identity leaves the note with
+        the person who has it. The note is rewritten on every call, so a
+        stranger calling back would otherwise take it out of their recall."""
+        if thread.owner_user_id:
+            return thread.owner_user_id
+        if not note_user.identity:
+            for note in previous:
+                if is_person(note.user_id):
+                    return str(note.user_id)
+        log_fallback(note_user, f"thread {thread.thread_id}")
+        return note_user.user_id
+
+    async def _write_thread_note(self, thread: Thread, note_user: NoteUser) -> None:
         """§8: the thread's state lives in memory under ``thread:{id}`` so
         "Was ist der Stand bei Dr. Müller?" answers from any chat channel.
         The previous note for the thread is deleted first — one note per
-        thread, no memory spam."""
+        thread, no memory spam. Its user is `_thread_note_user`'s."""
         memory = self._memory
         if memory is None or not thread.rolling_summary:
             return
         tag = f"thread:{thread.thread_id}"
-        user_id = str(getattr(self._settings, "default_user_id", "") or "") or "voice"
         try:
-            previous = await memory.list_memories(user_id=None, limit=200, tags=[tag])
+            linked = await memory.list_memories(user_id=None, limit=200, tags=[tag])
             # Only the thread's own note (marker tag "thread"): call notes carry
             # the same `thread:{id}` link (#252) and must survive the update.
+            previous = [note for note in linked if "thread" in (note.tags or ["thread"])]
+            user_id = self._thread_note_user(thread, note_user, previous)
             for note in previous:
-                if "thread" not in (note.tags or ["thread"]):
-                    continue
                 with contextlib.suppress(Exception):
                     await memory.delete_memory(note.id)
             open_items = "; ".join(
