@@ -8,12 +8,14 @@ scripted server-sent events.
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from openai_wire import (
     FIXTURES,
     GOLDEN_SCENARIOS,
+    HI,
     OPENAI_SLEEP,
     PARTIAL_ENCRYPTED,
     Call,
@@ -24,37 +26,27 @@ from openai_wire import (
     function_call_item,
     golden_chat_request,
     message_item,
+    openai_endpoint_settings,
     reasoning_item,
     response_body,
     responses_events,
 )
-from pydantic import SecretStr
 
 from pincer.exceptions import LLMRateLimitError
-from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, StreamTurnEvent
 
-_HI = [LLMMessage(role=MessageRole.USER, content="hi")]
+if TYPE_CHECKING:
+    from pincer.llm.base import LLMResponse, StreamTurnEvent
 
 
 @pytest.fixture
 def openai_settings(settings):
     """OpenAI on a reasoning model, the developer's effort/thinking env pinned empty."""
-    return settings.model_copy(
-        update={
-            "default_provider": "openai",
-            "openai_model": "gpt-5.2",
-            "openai_api_key": SecretStr("sk-test"),
-            "reasoning_effort": "",
-            "thinking": "",
-            "max_tokens": 4096,
-            "temperature": 0.5,
-        }
-    )
+    return openai_endpoint_settings(settings, "gpt-5.2", max_tokens=4096, temperature=0.5)
 
 
 async def test_a_listed_endpoint_streams_on_the_responses_api(openai_settings):
     llm = ScriptedOpenAI(openai_settings, [Turn(text=["Hel", "lo"], reasoning=True)])
-    events = [e async for e in llm.provider.stream_turn(_HI)]
+    events = [e async for e in llm.provider.stream_turn(HI)]
 
     assert llm.paths == ["/v1/responses"]  # precondition: the Responses API, not Chat Completions
     assert llm.requests[0] == {
@@ -112,8 +104,8 @@ async def test_the_same_scripted_stream_gives_the_same_events_on_both_apis(opena
     on_chat = openai_settings.model_copy(update={"responses_api_providers": []})
     chat = ScriptedOpenAI(on_chat, [turn])
     responses = ScriptedOpenAI(openai_settings, [turn])
-    chat_events = [e async for e in chat.provider.stream_turn(_HI)]
-    responses_events = [e async for e in responses.provider.stream_turn(_HI)]
+    chat_events = [e async for e in chat.provider.stream_turn(HI)]
+    responses_events = [e async for e in responses.provider.stream_turn(HI)]
 
     assert (chat.paths, responses.paths) == (["/v1/chat/completions"], ["/v1/responses"])  # precondition
     assert len(chat_events) == len(turn.text) + 1  # precondition: the script was streamed in pieces
@@ -154,7 +146,7 @@ async def test_the_final_message_holds_the_items_of_the_done_events_not_the_in_p
         added = [e for e in events if e["type"] == "response.output_item.added"]
         assert added[0]["item"]["encrypted_content"] == PARTIAL_ENCRYPTED  # type: ignore[index]  # precondition
     llm = ScriptedOpenAI(openai_settings, [RawStream(events)])
-    final = [e async for e in llm.provider.stream_turn(_HI)][-1].response
+    final = [e async for e in llm.provider.stream_turn(HI)][-1].response
 
     assert final is not None
     assert final.raw == _TOOL_TURN_ITEMS  # in output order, the reasoning item complete
@@ -241,7 +233,7 @@ async def test_a_429_before_the_first_event_is_retried_after_a_wait(openai_setti
 async def test_a_429_that_lasts_raises_after_the_attempts(openai_settings):
     llm = ScriptedOpenAI(openai_settings, [429, 429, 429])
     with patch(OPENAI_SLEEP, new=AsyncMock()), pytest.raises(LLMRateLimitError):
-        [e async for e in llm.provider.stream_turn(_HI)]
+        [e async for e in llm.provider.stream_turn(HI)]
 
     assert llm.paths == ["/v1/responses"] * 3
 
@@ -265,7 +257,7 @@ async def test_a_rate_limit_after_the_first_text_is_not_retried(openai_settings,
     llm = ScriptedOpenAI(openai_settings, [RawStream([*_up_to_the_text(), signal]), Turn(text=["Again."])])
     seen: list[StreamTurnEvent] = []
     with patch(OPENAI_SLEEP, new=AsyncMock()) as sleep, pytest.raises(LLMRateLimitError):
-        async for event in llm.provider.stream_turn(_HI):
+        async for event in llm.provider.stream_turn(HI):
             seen.append(event)
 
     assert [e.text for e in seen] == ["Hello"]  # precondition: the caller already had text
@@ -300,7 +292,7 @@ async def test_events_about_reasoning_compaction_or_unknown_to_the_sdk_are_ignor
         {"type": "response.invented_next_year", "sequence_number": 54, "delta": "INVENTED-DELTA"},
     ]
     llm = ScriptedOpenAI(openai_settings, [RawStream([base[0], *noise, *base[1:]])])
-    events = [e async for e in llm.provider.stream_turn(_HI)]
+    events = [e async for e in llm.provider.stream_turn(HI)]
 
     assert llm.paths == ["/v1/responses"]  # precondition: the stream was read
     assert [e.text for e in events] == ["Hello", ""]
@@ -312,7 +304,7 @@ async def test_events_about_reasoning_compaction_or_unknown_to_the_sdk_are_ignor
 
 async def test_a_caller_that_stops_reading_closes_the_http_stream_and_gets_no_final_response(openai_settings):
     llm = ScriptedOpenAI(openai_settings, [RawStream(_up_to_the_text(), hang=True)])
-    stream = llm.provider.stream_turn(_HI)
+    stream = llm.provider.stream_turn(HI)
     first = await asyncio.wait_for(anext(stream), timeout=5)
 
     assert (first.text, first.response) == ("Hello", None)  # precondition: mid-reply
@@ -327,7 +319,7 @@ async def test_a_cancelled_read_closes_the_http_stream(openai_settings):
     final: list[StreamTurnEvent] = []
 
     async def read() -> None:
-        async for event in llm.provider.stream_turn(_HI):
+        async for event in llm.provider.stream_turn(HI):
             if event.response is not None:
                 final.append(event)
             else:

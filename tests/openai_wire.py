@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from pincer.config import Settings
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+# The messages of a plain one-line turn
+HI = [LLMMessage(role=MessageRole.USER, content="hi")]
 # What a test patches to skip the provider's waits after a rate limit
 OPENAI_SLEEP = "pincer.llm.openai_common.asyncio.sleep"
 # The cache key every scenario request carries (a fixed UUIDv7-shaped value)
@@ -174,6 +176,14 @@ def chat_text_chunk(text: str, model: str = "gpt-4o") -> dict[str, Any]:
         "model": model,
         "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
     }
+
+
+def chat_tool_call_chunk(name: str, arguments: str, model: str = "gpt-4o") -> dict[str, Any]:
+    """A streamed Chat Completions chunk starting a tool call, with the (partial) JSON `arguments`."""
+    chunk = chat_text_chunk("", model)
+    call = {"index": 0, "id": "call_0", "type": "function", "function": {"name": name, "arguments": arguments}}
+    chunk["choices"][0]["delta"] = {"role": "assistant", "tool_calls": [call]}
+    return chunk
 
 
 def chat_error_chunk(kind: str | None, code: str | None = None, message: str = "boom") -> dict[str, Any]:
@@ -533,26 +543,28 @@ class ScriptedOpenAI:
         return httpx.Response(200, json=completion_body(reply, self._prompt_tokens, self._model))
 
 
+def openai_endpoint_settings(settings: Settings, model: str, **update: Any) -> Settings:
+    """`settings` for OpenAI on `model`, the developer's effort/thinking env pinned empty."""
+    base = {
+        "default_provider": "openai",
+        "openai_model": model,
+        "openai_api_key": SecretStr("sk-test"),
+        "reasoning_effort": "",
+        "thinking": "",
+    }
+    return settings.model_copy(update={**base, **update})
+
+
 def chat_completions_settings(settings: Settings) -> Settings:
-    """`settings` for OpenAI on gpt-4o with the Responses API off, so `stream_turn` streams on Chat
-    Completions; the developer's effort/thinking env pinned empty."""
-    return settings.model_copy(
-        update={
-            "default_provider": "openai",
-            "openai_model": "gpt-4o",
-            "openai_api_key": SecretStr("sk-test"),
-            "responses_api_providers": [],
-            "reasoning_effort": "",
-            "thinking": "",
-        }
-    )
+    """OpenAI with the Responses API off, so `stream_turn` streams on Chat Completions."""
+    return openai_endpoint_settings(settings, "gpt-4o", responses_api_providers=[])
 
 
 async def drain_stream(provider: OpenAICompatibleProvider) -> tuple[list[StreamTurnEvent], LLMError | None]:
     """The events a "hi" turn's stream gave before it raised (or all of them) and the LLMError, if any."""
     seen: list[StreamTurnEvent] = []
     try:
-        async for event in provider.stream_turn([LLMMessage(role=MessageRole.USER, content="hi")]):
+        async for event in provider.stream_turn(HI):
             seen.append(event)
     except LLMError as error:
         return seen, error

@@ -10,7 +10,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import anthropic_sse as sse
 import httpx
 import pytest
-from openai_wire import RawStream, ScriptedOpenAI, chat_completions_settings, chat_error_chunk
+from openai_wire import (
+    OPENAI_SLEEP,
+    RawStream,
+    ScriptedOpenAI,
+    chat_completions_settings,
+    chat_error_chunk,
+    chat_text_chunk,
+)
 
 from pincer.core.log_once import LogOncePerKey
 from pincer.exceptions import LLMError, LLMRateLimitError
@@ -785,6 +792,34 @@ async def test_a_permanent_error_chunk_is_raised_when_the_failover_fails(setting
     assert not raised.value.retryable
     assert len(primary.requests) == 1  # not asked again
     assert len(fallback.requests) == 1
+
+
+async def test_a_rate_limit_chunk_fails_over_without_a_wait(settings):
+    """The provider's wait-and-retry is off while a failover is left, as for an HTTP 429."""
+    primary = _chat_primary(settings, [RawStream([chat_error_chunk("rate_limit_exceeded")])])
+    with patch(OPENAI_SLEEP, new_callable=AsyncMock) as sleep:
+        async with sse.ScriptedAnthropic(settings, [([sse.text("from the fallback")], "end_turn")]) as fallback:
+            router = _router_with_pool("a", ["b"], {"a": primary.provider, "b": fallback.provider})
+            answer = await _answer(router, "stream_turn")
+
+    assert answer.content == "from the fallback"
+    assert len(primary.requests) == 1
+    sleep.assert_not_awaited()
+
+
+async def test_an_error_chunk_after_text_does_not_fail_over(settings):
+    """The caller already has the primary's text: a failover would answer on top of it."""
+    primary = _chat_primary(settings, [RawStream([chat_text_chunk("Hel"), chat_error_chunk("server_error")])])
+    seen: list[str] = []
+    async with sse.ScriptedAnthropic(settings, [([sse.text("from the fallback")], "end_turn")]) as fallback:
+        router = _router_with_pool("a", ["b"], {"a": primary.provider, "b": fallback.provider})
+        with pytest.raises(LLMError, match="openai stream error: boom"):
+            async for event in router.stream_turn([LLMMessage(role=MessageRole.USER, content="hi")]):
+                seen.append(event.text)
+
+    assert seen == ["Hel"]
+    assert len(primary.requests) == 1
+    assert fallback.requests == []
 
 
 async def test_one_no_retry_copy_per_sdk_client():
