@@ -311,7 +311,7 @@ def _fill_conversation_ids(bind: sa.Connection) -> None:
 def _conversation_of(key: str) -> str | None:
     """The conversation id of a `web:<user>:<conversation>` key: a canonical lowercase UUID after a user.
 
-    A copy of `pincer.repositories.sessions.conversation_of`, on purpose: a migration keeps the rule it
+    A copy of `pincer.db.session_keys.conversation_of`, on purpose: a migration keeps the rule it
     shipped with, whatever the application code does later."""
     head, _, last = key.rpartition(":")
     if not head.startswith("web:") or len(head) <= len("web:"):

@@ -33,7 +33,7 @@ from pincer.repositories.identity import (
     IdentityProfileRepository,
     profile_owned,
 )
-from pincer.repositories.sessions import SessionRepository, rekeyed_session_id
+from pincer.repositories.sessions import SessionRepository
 from pincer.services.identity import IdentityService, SeedEntry
 from pincer.services.sessions import MessageChanges, SessionService
 
@@ -528,27 +528,6 @@ async def test_renaming_moves_only_keys_ending_in_the_identity(url):
     await service.rename_identity("usr_hash", "alice")
 
     assert await _session_ids(url) == set(moved.values()) | untouched
-
-
-@pytest.mark.parametrize(
-    ("session_id", "moved"),
-    [
-        ("web:usr_ha", "web:bob"),
-        (f"web:usr_ha:{_CONVERSATION}", f"web:bob:{_CONVERSATION}"),
-        ("teams-chat-19:abc@thread.v2:usr_ha", "teams-chat-19:abc@thread.v2:bob"),
-        ("web:usr_hash", None),
-        (f"web:usr_hash:{_CONVERSATION}", None),
-        (f"web:xusr_ha:{_CONVERSATION}", None),
-        # The id appears as a whole segment, but not as the user's: the prefix holds it.
-        (f"teams:usr_ha:usr_hash:{_CONVERSATION}", None),
-        ("web:usr_ha:not-a-conversation", None),
-        ("web:usr_ha:2222AAAA-2222-4222-8222-222222222222", None),  # not the canonical spelling
-        ("voice:usr_ha", None),
-        (f"voice:usr_ha:{_CONVERSATION}", None),
-    ],
-)
-def test_a_rename_moves_a_key_only_where_the_id_is_its_user_segment(session_id, moved):
-    assert rekeyed_session_id(session_id, "usr_ha", "bob") == moved
 
 
 async def test_renaming_moves_conversations_nested_under_the_identity(url):

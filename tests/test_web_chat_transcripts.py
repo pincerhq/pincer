@@ -17,7 +17,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from pincer.core.agent import Agent, StreamEventType
-from pincer.core.session import SessionManager, conversation_key
+from pincer.core.session import SessionManager
+from pincer.db.session_keys import conversation_key
 from pincer.llm.base import ImageContent, LLMMessage, LLMResponse, MessageRole, StreamTurnEvent, ToolCall
 from pincer.services.sessions import SessionService, get_session_service
 

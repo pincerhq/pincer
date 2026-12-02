@@ -27,10 +27,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from pincer.db.ids import uuid7_after, uuid7_ms
+from pincer.db.session_keys import channel_session_key, rekeyed_session_id
 from pincer.db.types import epoch_ms, from_epoch_ms
 from pincer.llm.base import ImageContent, LLMMessage, MessageRole, StoredRow, ToolCall
 from pincer.models.sessions import MEMORY_FREE_KEY
-from pincer.repositories.sessions import rekeyed_session_id
 from pincer.services.onboarding import OnboardingService
 from pincer.services.sessions import (
     ImageSet,
@@ -61,26 +61,12 @@ _DEFAULT_MAX_CACHED_PHOTO_BYTES = 256 * 1024 * 1024
 _EVICTION_SPARE_ATTEMPTS = 2
 
 
-def _session_key(user_id: str, channel: str) -> str:
-    return f"{channel}:{user_id}"
-
-
 def _resolve_session_key(user_id: str, channel: str, pincer_user_id: str = "", session_key: str | None = None) -> str:
     if session_key:
         return session_key
     if pincer_user_id:
-        return _session_key(pincer_user_id, "unified")
-    return _session_key(user_id, channel)
-
-
-def channel_session_key(user_id: str, channel: str) -> str:
-    """A user's main session on a channel (no conversation, no identity)."""
-    return _session_key(user_id, channel)
-
-
-def conversation_key(user_id: str, channel: str, conversation_id: str) -> str:
-    """One conversation of a user's, nested under their channel session."""
-    return f"{_session_key(user_id, channel)}:{conversation_id}"
+        return channel_session_key(pincer_user_id, "unified")
+    return channel_session_key(user_id, channel)
 
 
 # Session metadata the onboarding flow wrote before `pincer_onboarding`; now

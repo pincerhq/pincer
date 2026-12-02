@@ -46,7 +46,6 @@ class OnboardingRecord:
     asked_session_id: str | None
     asked_at: float | None
     completed_at: float | None
-    attempts: int
     closed_by: ClosedBy | None
 
 
@@ -66,7 +65,7 @@ class OnboardingService(DatabaseService):
                 return None
             if row.completed_at is not None:
                 _remember_completed(self._url, user_id, channel)
-            return OnboardingRecord(row.asked_session_id, row.asked_at, row.completed_at, row.attempts, row.closed_by)
+            return OnboardingRecord(row.asked_session_id, row.asked_at, row.completed_at, row.closed_by)
 
     async def claim_prompt(self, user_id: str, channel: str, session_id: str, *, now: float) -> bool:
         """Record that `session_id` asked the question. False when another turn

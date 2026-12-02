@@ -16,9 +16,9 @@ import pytest
 
 from pincer.config.pricing import TokenUsage, load_price_table
 from pincer.core.agent import Agent
-from pincer.core.session import conversation_key
 from pincer.db.engine import get_database_url
 from pincer.db.session import session_scope
+from pincer.db.session_keys import conversation_key
 from pincer.llm.base import BaseLLMProvider, LLMResponse, StreamTurnEvent, ToolCall
 from pincer.llm.cost_tracker import CostTracker
 from pincer.repositories.costs import CostLogRepository
