@@ -702,6 +702,10 @@ class VoiceEngine(ABC):
         the caller decides what an unknown status means."""
         return await self._rest.fetch_call_status(call_sid, timeout=CALL_STATUS_FETCH_TIMEOUT_S)
 
+    async def fetch_call_end(self, call_sid: str) -> tuple[str, datetime | None]:
+        """`fetch_call_status`, with when the call ended if Twilio says."""
+        return await self._rest.fetch_call_end(call_sid, timeout=CALL_STATUS_FETCH_TIMEOUT_S)
+
     def _status_callback_url(self) -> str:
         """The /status webhook URL, or "" without an http(s) webhook base."""
         base = str(getattr(self._settings, "voice_webhook_base_url", "") or "").strip().rstrip("/")

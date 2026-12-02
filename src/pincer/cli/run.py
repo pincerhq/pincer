@@ -1651,7 +1651,7 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
                 reconcile_task = asyncio.create_task(
                     status_notify.reconcile(
                         restored_calls,
-                        voice_engine.fetch_call_status,
+                        voice_engine.fetch_call_end,
                         lambda sid: voice_engine.get_call_state(sid) is not None,
                     ),
                     name="voice-call-reconcile",

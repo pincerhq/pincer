@@ -515,10 +515,6 @@ class ThreadManager:
     def db_path(self) -> str:
         return self._db_path
 
-    @property
-    def settings(self) -> Any:
-        return self._settings
-
     def _url_for_store(self) -> str:
         return get_database_url(Path(self._db_path))
 
@@ -954,14 +950,15 @@ class ThreadManager:
             summary_failed=failed,
         )
 
-    async def locate_call(self, call_sid: str) -> ThreadUpdate | None:
-        """Where a call sits in its thread, with nothing folded in: for a call
-        that ended without a post-call pipeline. None when it is threadless."""
+    async def decorate_call_report(self, call_sid: str, report: str, language: str = "") -> str:
+        """`decorate_report` for a call that is not folded into its thread,
+        because no post-call pipeline ran for it. Unchanged when it is threadless."""
         thread = await self.get(await self.thread_for_call(call_sid))
         if thread is None:
-            return None
+            return report
         index, total = await self._position(call_sid, thread.thread_id)
-        return ThreadUpdate(thread=thread, call_index=index, call_total=total)
+        update = ThreadUpdate(thread=thread, call_index=index, call_total=total)
+        return decorate_report(report, update, self._settings, language)
 
     async def _position(self, call_sid: str, thread_id: str) -> tuple[int, int]:
         """(the call's 1-based place in its thread, the thread's number of calls)"""

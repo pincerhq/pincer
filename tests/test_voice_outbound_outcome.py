@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -512,7 +514,7 @@ async def test_a_call_that_rang_across_a_restart_keeps_its_status(rig, thread_ma
     assert loaded == ["CA_lost"]
 
     if via == "reconcile":
-        await status_notify.reconcile(loaded, AsyncMock(return_value=status), lambda _sid: False)
+        await status_notify.reconcile(loaded, AsyncMock(return_value=(status, None)), lambda _sid: False)
     # With `reconcile`, Twilio's late callback for the same call: one report, one row.
     await rig.post("status", CallSid="CA_lost", CallStatus=status)
 
@@ -522,6 +524,100 @@ async def test_a_call_that_rang_across_a_restart_keeps_its_status(rig, thread_ma
     assert call["direction"] == "outbound"
     assert call["started_at"] and call["ended_at"]
     assert call["purged"] is False
+
+
+@pytest.mark.parametrize("via", ["status_callback", "reconcile"])
+@pytest.mark.parametrize("twilio_says", [True, False])
+async def test_the_downtime_is_not_part_of_the_call(rig, thread_manager, monkeypatch, via, twilio_says):
+    """Busy after 20 s, handled half an hour later: the row ends when the call
+    did, or, when Twilio does not say, at its start."""
+    placed = datetime.now(UTC).replace(microsecond=0)
+    ended = placed + timedelta(seconds=20)
+    loaded = await _restart_while_ringing(rig, "CA_late_end")
+    info = status_notify.get_call_info("CA_late_end")
+    assert info is not None
+    info.placed_at = placed.isoformat()
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return placed + timedelta(minutes=30)
+
+    monkeypatch.setattr(status_notify, "datetime", Later)
+    if via == "reconcile":
+        fetch = AsyncMock(return_value=("busy", ended if twilio_says else None))
+        await status_notify.reconcile(loaded, fetch, lambda _sid: False)
+    else:
+        extra = {"Timestamp": format_datetime(ended)} if twilio_says else {}
+        await rig.post("status", CallSid="CA_late_end", CallStatus="busy", **extra)
+
+    call = await _linked_call(rig, thread_manager)
+    assert datetime.fromisoformat(call["started_at"]) == placed
+    assert datetime.fromisoformat(call["ended_at"]) == (ended if twilio_says else placed)
+
+
+async def test_a_call_whose_row_cannot_be_stored_gets_no_thread_link(rig, thread_manager, monkeypatch):
+    """Issue #438: a link only after the call is stored. The report still goes out."""
+    from pincer.services.voice import CallsService
+
+    await _restart_while_ringing(rig, "CA_unsaved")
+    monkeypatch.setattr(CallsService, "add_ended_call", AsyncMock(side_effect=RuntimeError("disk full")))
+    await rig.post("status", CallSid="CA_unsaved", CallStatus="busy")
+
+    (report,) = rig.sent
+    assert "the line was busy" in report
+    assert "https://" not in report and "🧵" not in report
+
+
+async def test_reconcile_and_a_late_callback_write_one_row(rig, thread_manager):
+    """Both at once: the first row stays, the second writer changes nothing."""
+    from pincer.services.voice import CallsService
+
+    loaded = await _restart_while_ringing(rig, "CA_race")
+    await asyncio.gather(
+        status_notify.reconcile(loaded, AsyncMock(return_value=("busy", None)), lambda _sid: False),
+        rig.post("status", CallSid="CA_race", CallStatus="busy"),
+    )
+    assert len(rig.sent) == 1
+    calls = CallsService(thread_manager._url_for_store())
+    before = await calls.get("CA_race")
+    assert before is not None and before["thread_id"]
+    late = {**{k: before[k] for k in ("call_sid", "direction")}, "started_at": "2020-01-01T00:00:00+00:00"}
+    await calls.add_ended_call({**late, "ended_at": late["started_at"], "failure_code": "unknown"})
+    assert await calls.get("CA_race") == before
+
+
+async def test_completed_before_any_state_links_to_a_stored_call(rig, thread_manager):
+    await _restart_while_ringing(rig, "CA_nostate")
+    info = status_notify.get_call_info("CA_nostate")
+    assert info is not None
+    info.restored = False  # same process: the call ended before it had state
+    await rig.post("status", CallSid="CA_nostate", CallStatus="completed")
+    call = await _linked_call(rig, thread_manager)
+    assert (call["failure_code"], call["purged"]) == ("unknown", False)
+
+
+async def test_a_lost_briefing_report_links_to_a_stored_call(rig, thread_manager):
+    from pincer.voice.twiml_server import _record_briefing_lost
+
+    await _restart_while_ringing(rig, "CA_nobrief")
+    await _record_briefing_lost("CA_nobrief", status_notify.get_call_info("CA_nobrief"))
+    call = await _linked_call(rig, thread_manager)
+    assert (call["failure_code"], call["purged"]) == ("briefing_lost", False)
+
+
+@pytest.mark.parametrize("processor", ["crashes", "not wired"])
+async def test_fallback_status_links_to_a_stored_call(rig, thread_manager, processor):
+    """The post-call pipeline did not report: the plain status still links."""
+    if processor == "crashes":
+        rig.channel.set_post_call_processor(MagicMock(process=AsyncMock(side_effect=RuntimeError("boom"))))
+    status_notify.set_report_store(rig.settings.db_path)
+    await rig.dial("CA_fallback")
+    await _attach(rig, "CA_fallback")
+    await rig.post("status", CallSid="CA_fallback", CallStatus="busy")
+    await rig.settle()
+    call = await _linked_call(rig, thread_manager)
+    assert (call["failure_code"], call["purged"]) == ("busy", False)
 
 
 async def test_an_interrupted_call_keeps_the_row_it_already_has(rig, thread_manager):

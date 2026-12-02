@@ -34,6 +34,15 @@ Status any time: `pincer voice ops slo` or `GET /api/ops/slo`.
 
 Everything else is ours: transport, media, model, tools, our own bugs.
 
+**Calls that crossed a restart** are in this SLI. They are read from
+`pincer_voice_calls`, and since #438 a call that was still ringing when Pincer
+went down gets its row there too. Busy and unanswered ones are excluded like any
+other; one that was cut off is `shutdown` and burns budget, the same as a call
+ended by a deploy drain or left open by a crash: the restart is ours. The row is
+all such a call has. It gets no `call_analytics` row and is not folded into its
+thread's summary, and its telemetry row is never closed, so `/api/telephony`
+does not show how it ended.
+
 **Error budget.** 1% of eligible attempts. Over a month with 1,000 eligible
 attempts, 10 may fail before the SLO is missed.
 

@@ -2178,6 +2178,7 @@ class VoiceChannel(BaseChannel):
                 outcome_code=final_outcome_code(
                     completed, end_code, str(state.metadata.get(PROVIDER_STATUS_KEY) or "")
                 ),
+                state=state,
             )
 
     async def _close_call_trace(
@@ -2337,7 +2338,9 @@ class VoiceChannel(BaseChannel):
                 str(state.metadata.get(PROVIDER_STATUS_KEY) or ""),
             )
             with contextlib.suppress(Exception):
-                await notify_ended(call_sid, "completed" if completed else "did not complete", outcome_code=code)
+                await notify_ended(
+                    call_sid, "completed" if completed else "did not complete", outcome_code=code, state=state
+                )
 
     def _find_active_call_for_user(self, user_id: str) -> str:
         """Find the active call SID for a given user."""

@@ -730,10 +730,12 @@ the `thread_lookup` tool finds the `thread_id` to pass to the next call. That
 tool is Tier X on calls — the person on the phone must never be able to
 enumerate the user's open matters.
 
-The call report links to the thread's page in the web app,
-`{PINCER_DASHBOARD_URL}/telephony/threads/{id}`, whether or not the call was
-answered. `PINCER_DASHBOARD_URL` must be the web app's address; without it the
-report shows the bare thread id.
+The report of an outbound call in a thread links to the thread's page in the
+web app, `{PINCER_DASHBOARD_URL}/telephony/threads/{id}`, whether or not the
+call was answered. `PINCER_DASHBOARD_URL` must be the web app's address; without
+it the report shows the bare thread id. A call that ended without the post-call
+pipeline (it rang across a restart, or the pipeline failed) gets the link only
+once its call row is stored.
 
 **Whose a thread is.** A thread has an owner, the Pincer identity the matter
 belongs to: the user who placed the call that opened it, or the signed-in user

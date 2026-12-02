@@ -20,6 +20,28 @@ from pincer.services.base import DatabaseService
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+
+async def _sync_thread(session: AsyncSession, values: dict[str, Any]) -> None:
+    """Match the call row and its `call_thread_members` row (see `CallsService.save_call`)."""
+    members = ThreadMemberRepository(session)
+    call_sid = str(values["call_sid"])
+    membership = await members.for_call(call_sid)
+    await CallRepository(session).set_fields(
+        call_sid,
+        {
+            "thread_id": membership.thread_id if membership else "",
+            "thread_attach_kind": membership.attach_kind if membership else "",
+        },
+    )
+    if membership is not None:
+        await members.backfill_call_facts(
+            call_sid,
+            call_started_at=values.get("started_at"),
+            direction=values.get("direction"),
+        )
+
 
 class CallsService(DatabaseService):
     async def save_call(self, values: dict[str, Any], *, thread_columns_from_members: bool = False) -> None:
@@ -31,25 +53,16 @@ class CallsService(DatabaseService):
         call, so a purged call still shows a date in its thread.
         """
         async with session_scope(self._url) as session:
-            calls = CallRepository(session)
-            await calls.save(values)
+            await CallRepository(session).save(values)
             if thread_columns_from_members:
-                members = ThreadMemberRepository(session)
-                call_sid = str(values["call_sid"])
-                membership = await members.for_call(call_sid)
-                await calls.set_fields(
-                    call_sid,
-                    {
-                        "thread_id": membership.thread_id if membership else "",
-                        "thread_attach_kind": membership.attach_kind if membership else "",
-                    },
-                )
-                if membership is not None:
-                    await members.backfill_call_facts(
-                        call_sid,
-                        call_started_at=values.get("started_at"),
-                        direction=values.get("direction"),
-                    )
+                await _sync_thread(session, values)
+
+    async def add_ended_call(self, values: dict[str, Any]) -> None:
+        """The whole row of a call that ended without one, with its thread
+        columns (see `save_call`). A row that already exists is left as it is."""
+        async with session_scope(self._url) as session:
+            if await CallRepository(session).insert_if_absent(values):
+                await _sync_thread(session, values)
 
     async def record_call_start(self, values: dict[str, Any]) -> None:
         """The row of a call that just started. A row that already exists (the

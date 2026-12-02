@@ -41,9 +41,12 @@ class CallRepository(BaseRepository[VoiceCall, str]):
             )
         )
 
-    async def insert_if_absent(self, values: dict[str, Any]) -> None:
-        """Insert the call row unless one exists for its `call_sid`."""
-        await self.session.exec(upsert(dialect_of(self.session), VoiceCall, dict(values), index_elements=["call_sid"]))
+    async def insert_if_absent(self, values: dict[str, Any]) -> bool:
+        """Insert the call row; False when its `call_sid` already has one."""
+        result = await self.session.exec(
+            upsert(dialect_of(self.session), VoiceCall, dict(values), index_elements=["call_sid"])
+        )
+        return int(result.rowcount) == 1
 
     async def close_open(self, failure_code: str) -> int:
         """End every row left without `ended_at`. The end is unknown, so it is
