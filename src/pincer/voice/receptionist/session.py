@@ -29,7 +29,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from pincer.voice import tool_policy
+from pincer.voice import call_emails, spoken_email, tool_policy
+from pincer.voice.call_emails import EmailDialog
 from pincer.voice.prompts import get_prompt
 from pincer.voice.receptionist import booking as bk
 from pincer.voice.receptionist import slots as sl
@@ -155,7 +156,7 @@ _GOODBYE_MARKERS = (
     "це все",
     "ні, дякую",
 )
-_DECLINE_EMAIL = ("nein", "no", "kein", "nicht nötig", "not needed", "ні", "keine")
+_DECLINE_EMAIL_RE = re.compile(r"\b(?:nein|nee|no|kein|keine|nicht nötig|not needed|ні|не треба)\b", re.IGNORECASE)
 _HUMAN_MARKERS = (
     "mensch",
     "mitarbeiter",
@@ -187,7 +188,7 @@ class BookingState:
     candidates: list[datetime] = field(default_factory=list)
     chosen: datetime | None = None
     declines: int = 0
-    email_attempts: int = 0
+    email: EmailDialog = field(default_factory=EmailDialog)
     booked: bool = False
     calendar_link: str = ""
     event_id: str = ""
@@ -853,30 +854,7 @@ class ReceptionSession:
             return self._handled()
 
         if step == "b_email":
-            if any(w in lowered for w in _DECLINE_EMAIL) and "@" not in lowered and " at " not in f" {lowered} ":
-                return await self._booking_verify()
-            email = sl.extract_spelled_email(text)
-            self.booking.email_attempts += 1
-            if email:
-                self.slots.email = email
-                self.step = "b_email_confirm"
-                await self.speak(self.line("email_readback", email=sl.spell_email(email, self.language)))
-                return self._handled()
-            if self.booking.email_attempts >= 2:
-                self.slots.email = ""
-                return await self._booking_verify()
-            await self.speak(self.line("ask_email"))
-            return self._handled()
-
-        if step == "b_email_confirm":
-            if confirm == ConfirmationStatus.CONFIRMED:
-                return await self._booking_verify()
-            if self.booking.email_attempts >= 2:
-                self.slots.email = ""
-                return await self._booking_verify()
-            self.step = "b_email"
-            await self.speak(self.line("ask_email"))
-            return self._handled()
+            return await self._take_email(text)
 
         if step == "b_verify":
             if confirm == ConfirmationStatus.CONFIRMED:
@@ -910,10 +888,47 @@ class ReceptionSession:
     async def _booking_after_identity(self) -> TurnPlan:
         if self.profile.booking.ask_email:
             self.step = "b_email"
-            self.booking.email_attempts = 0
+            self.booking.email.reset()
             await self.speak(self.line("ask_email"))
             return self._handled()
         return await self._booking_verify()
+
+    async def _take_email(self, text: str) -> TurnPlan:
+        """Collect, read back and confirm the address for the invitation
+        (issue #295). Without a clean yes the booking goes on without one."""
+        dialog = self.booking.email
+        if not dialog.awaiting_yes and _DECLINE_EMAIL_RE.search(text):
+            found = spoken_email.parse(text)
+            if found is None or not (found.complete or dialog.collecting):
+                dialog.reset()
+                return await self._booking_verify()
+        step = dialog.hear(text, expecting=True, heard_question=self._last_line_heard())
+        call_emails.record_heard(self.state, step.address)
+        if step.kind == "confirmed":
+            self.slots.email = step.address
+            if self.gate is not None:
+                self.gate.confirm_email(step.address)
+            return await self._booking_verify()
+        if step.kind == "readback":
+            spelled = spoken_email.spell_email(step.address, self.language)
+            await self.speak(self.line("email_readback", email=spelled))
+        elif step.kind == "umlaut":
+            await self.speak(call_emails.umlaut_question(str(get_prompt("EMAIL_UMLAUT", self.language)), step.options))
+        elif step.kind == "partial":
+            await self.speak(str(get_prompt("EMAIL_GO_ON", self.language)))
+        elif step.kind == "uncertain":
+            # No model in this flow to ask about the doubt: read the likeliest
+            # one back, the caller corrects it.
+            spelled = spoken_email.spell_email(dialog.read_back(step.address).address, self.language)
+            await self.speak(self.line("email_readback", email=spelled))
+        elif step.kind == "failed" or (step.kind == "none" and dialog.unusable()):
+            return await self._booking_verify()
+        else:
+            await self.speak(self.line("ask_email"))
+        return self._handled()
+
+    def _last_line_heard(self) -> bool:
+        return self.transcript is None or self.transcript.last_reply_heard()
 
     async def _booking_verify(self) -> TurnPlan:
         self.step = "b_verify"

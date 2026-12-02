@@ -310,6 +310,19 @@ VERIFY_ACTION = "Zur Bestätigung: Ich würde jetzt {action}. Ist das so richtig
 
 VERIFY_REASK = "Entschuldigung, das habe ich nicht verstanden. {question}"
 
+# Email addresses said on the call (issue #295): read back before anything uses them.
+VERIFY_ACTION_EMAIL = (
+    "Zur Bestätigung: Ich würde jetzt {action} und die Einladung an {email} senden. Ist das so richtig?"
+)
+EMAIL_READBACK = "Ich habe {email} — richtig?"
+EMAIL_UMLAUT = "Schreibt sich das mit {with_e} oder nur mit {plain}?"
+EMAIL_GO_ON = "Ja, weiter bitte."
+EMAIL_REPORT = {
+    "confirmed": "📧 E-Mail-Adresse (im Gespräch bestätigt): {emails}",
+    "heard": "📧 E-Mail-Adresse gehört, NICHT bestätigt — bitte prüfen: {emails}",
+    "mark": "(nicht bestätigt)",
+}
+
 # Anruf-Briefing (Anliegen + Anweisungen des Nutzers).
 CALL_BRIEF = """\
 ANLASS UND ZIEL DIESES ANRUFS:
@@ -364,7 +377,10 @@ nie so, als ob, und lassen Sie nie eine Aktion bestätigen, die Sie nicht ausfü
 - Rufen Sie ein Tool nie erneut mit denselben Argumenten auf. Beantwortet das Ergebnis die Frage nicht, \
 sagen Sie das einmal.
 - Fehlt für eine Abfrage eine wesentliche Angabe, fragen Sie zuerst danach (z. B. bei Spritpreisen: \
-E5, E10 oder Diesel?).\
+E5, E10 oder Diesel?).
+- E-Mail-Adressen: Das System liest eine Adresse vor und lässt sie bestätigen. Tun Sie das nur selbst, \
+wenn es Sie dazu auffordert. Verwenden Sie nur eine Adresse, die das System Ihnen als bestätigt nennt, \
+Zeichen für Zeichen; raten oder ergänzen Sie nie eine.\
 """
 
 ACTION_DESCRIPTIONS = {
@@ -546,6 +562,9 @@ DU_OVERRIDES = {
     "TOOL_TIMEOUT_DEFER": "Das kläre ich im Nachgang und melde mich bei dir.",
     "VERIFY_ACTION": "Kurz zur Bestätigung: Ich würde jetzt {action}. Passt das so?",
     "VERIFY_REASK": "Sorry, das habe ich nicht verstanden. {question}",
+    "VERIFY_ACTION_EMAIL": (
+        "Kurz zur Bestätigung: Ich würde jetzt {action} und die Einladung an {email} schicken. Passt das so?"
+    ),
 }
 
 

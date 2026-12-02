@@ -176,6 +176,11 @@ class TranscriptLogger:
         reply.reverse()
         return reply
 
+    def last_reply_heard(self) -> bool:
+        """Whether the reply the caller is answering was played to the end."""
+        reply = self.current_reply(skip_trailing_caller=True)
+        return not any(e.state == INTERRUPTED or e.state in NOT_PLAYED_STATES for e in reply)
+
     def mark_interrupted(self, heard: str) -> int:
         """Re-mark the agent lines of the current reply the caller did not hear.
 

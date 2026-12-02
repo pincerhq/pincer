@@ -221,16 +221,13 @@ def test_extract_digits_and_normalize():
     assert slots.normalize_callback_number("12", "+49301") is None
 
 
-def test_matter_cap_urgency_email():
+def test_matter_cap_urgency():
     short, needs = slots.cap_matter("Ich möchte einen Rückruf wegen der Rechnung.")
     assert not needs and short.startswith("Ich möchte")
     long_text = "wort " * 120
     capped, needs = slots.cap_matter(long_text)
     assert needs and capped.endswith("…") and len(capped) <= slots.MATTER_SUMMARY_CHARS + 1
     assert slots.sounds_urgent("Ich habe starke Schmerzen") and not slots.sounds_urgent("Rechnung")
-    assert slots.extract_spelled_email("m punkt mueller at praxis punkt de") == "m.mueller@praxis.de"
-    assert slots.extract_spelled_email("nein danke") == ""
-    assert slots.spell_email("a.b@c.de", "de") == "A Punkt B at C Punkt D E"
 
 
 # ── §9 inbound tool set + free/busy windows only ─────────────────────

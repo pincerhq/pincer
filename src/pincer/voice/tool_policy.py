@@ -150,6 +150,8 @@ REASON_CALENDAR_UNCHECKED = "calendar_unchecked"
 # A write that waives a safety check (allow_overlap) asked for by someone other than the owner:
 # only the owner may accept a double-booking of their own calendar.
 REASON_CONSENT_NOT_OWNER = "consent_needs_owner"
+# An invitation to an address the caller did not confirm (issue #295).
+REASON_EMAIL_UNCONFIRMED = "email_unconfirmed"
 DENY_REASONS: tuple[str, ...] = (
     REASON_TIER_X,
     REASON_NOT_IN_SCOPE,
@@ -162,6 +164,7 @@ DENY_REASONS: tuple[str, ...] = (
     REASON_CALENDAR_OVERLAP,
     REASON_CALENDAR_UNCHECKED,
     REASON_CONSENT_NOT_OWNER,
+    REASON_EMAIL_UNCONFIRMED,
 )
 
 # Per-purpose narrowing (§5.3). The appointment set is fixed. On a generic

@@ -515,6 +515,28 @@ busy events on the owner's calendars (`NOT SAVED`; see
   would turn a visible double-booking into a missed appointment. The post-call
   report names the events it overlaps so you can move one.
 
+#### Email addresses said on a call
+
+Addresses are parsed from speech in German and English: "at"/"ät", "dot"/"Punkt",
+"underscore"/"Unterstrich", single letters, spelling alphabets ("M wie Martha",
+"B as in Bravo"), double letters, and numbers. An address may be spelled over
+several turns. Ukrainian covers the symbol words only.
+
+- **Nothing is sent to an address nobody confirmed.** Before `google__create_event`
+  invites someone, the address is read back letter by letter, and only a plain
+  yes counts. "Yes, but with ue" is a correction and leads to a new read-back.
+  So does a yes spoken over a read-back that was cut off. After two failed tries
+  the appointment can only be booked without that invitee.
+- Addresses you wrote yourself are not read back: those in the task or
+  instructions of a call you placed, and the attendees of a scheduled
+  appointment call. Addresses from memory or earlier calls are.
+- The caller's yes covers the spelling. Whether the write itself may run is still
+  decided as described below, by the caller, your policy or your approval card.
+- Doubts are asked about, not guessed: "müller" is `mueller` or `muller`, and
+  "john smith" may be one word or have a dot.
+- The report lists the address and whether it was confirmed. Follow-up drafts
+  never contain an unconfirmed address, so a plain "yes" in chat cannot send to it.
+
 #### Registered users and guests
 
 At call start Pincer looks up the other party's number — the caller on an

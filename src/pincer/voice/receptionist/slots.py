@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from pincer.voice.spoken_email import DIGIT_WORDS
+
 SPELLBACK_CONFIDENCE_THRESHOLD = 0.85
 MAX_SLOT_ATTEMPTS = 2
 MATTER_MAX_CHARS = 400  # ≈ 60s of speech
@@ -149,51 +151,6 @@ _NAME_TAIL_RE = re.compile(r"\s*(?:,|\.|!|\?| und | and |$).*", re.IGNORECASE)
 _HONORIFIC_RE = re.compile(r"^(?:herr|frau|mr\.?|mrs\.?|ms\.?|dr\.?|пан|пані)\s+", re.IGNORECASE)
 _NAME_TRAILERS = frozenset({"speaking", "here", "hier", "apparat", "calling", "anrufend"})
 
-DIGIT_WORDS: dict[str, dict[str, str]] = {
-    "de": {
-        "null": "0",
-        "eins": "1",
-        "ein": "1",
-        "eine": "1",
-        "zwei": "2",
-        "zwo": "2",
-        "drei": "3",
-        "vier": "4",
-        "fünf": "5",
-        "fuenf": "5",
-        "sechs": "6",
-        "sieben": "7",
-        "acht": "8",
-        "neun": "9",
-    },
-    "en": {
-        "zero": "0",
-        "oh": "0",
-        "one": "1",
-        "two": "2",
-        "three": "3",
-        "four": "4",
-        "five": "5",
-        "six": "6",
-        "seven": "7",
-        "eight": "8",
-        "nine": "9",
-    },
-    "uk": {
-        "нуль": "0",
-        "один": "1",
-        "одна": "1",
-        "два": "2",
-        "дві": "2",
-        "три": "3",
-        "чотири": "4",
-        "п'ять": "5",
-        "шість": "6",
-        "сім": "7",
-        "вісім": "8",
-        "дев'ять": "9",
-    },
-}
 _SPOKEN_DIGITS = {
     "de": ["null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun"],
     "en": ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"],
@@ -223,22 +180,6 @@ URGENT_KEYWORDS = (
     "біль",
     "сьогодні",
 )
-
-_EMAIL_WORDS = {
-    "at": "@",
-    "ät": "@",
-    "klammeraffe": "@",
-    "punkt": ".",
-    "dot": ".",
-    "крапка": ".",
-    "собака": "@",
-    "minus": "-",
-    "bindestrich": "-",
-    "dash": "-",
-    "hyphen": "-",
-    "unterstrich": "_",
-    "underscore": "_",
-}
 
 
 @dataclass
@@ -383,7 +324,7 @@ def spoken_last4(number: str, language: str = "de") -> str:
     return readback_number(last4(number), language)
 
 
-# ── Matter / urgency / email ─────────────────────────────────────────
+# ── Matter / urgency ─────────────────────────────────────────
 
 
 def cap_matter(text: str) -> tuple[str, bool]:
@@ -401,32 +342,6 @@ def sounds_urgent(text: str) -> bool:
     return any(k in lowered for k in URGENT_KEYWORDS)
 
 
-def extract_spelled_email(utterance: str) -> str:
-    """'m punkt mueller at praxis punkt de' → 'm.mueller@praxis.de'. Letters
-    spelled one by one are joined; returns '' when no '@' results."""
-    tokens = re.findall(r"[^\W_]+|@|\.|-|_", str(utterance or "").lower())
-    out: list[str] = []
-    for tok in tokens:
-        if tok in _EMAIL_WORDS:
-            out.append(_EMAIL_WORDS[tok])
-        elif tok in ("@", ".", "-", "_"):
-            out.append(tok)
-        elif re.fullmatch(r"[a-z0-9äöüß]+", tok):
-            out.append(tok.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss"))
-    email = "".join(out)
-    return email if re.fullmatch(r"[a-z0-9._-]+@[a-z0-9.-]+\.[a-z]{2,}", email) else ""
-
-
-def spell_email(email: str, language: str = "de") -> str:
-    lang = str(language or "de")[:2]
-    words = {
-        "de": {"@": " at ", ".": " Punkt ", "-": " Minus ", "_": " Unterstrich "},
-        "en": {"@": " at ", ".": " dot ", "-": " dash ", "_": " underscore "},
-        "uk": {"@": " собака ", ".": " крапка ", "-": " мінус ", "_": " підкреслення "},
-    }.get(lang, {"@": " at ", ".": " dot ", "-": " dash ", "_": " underscore "})
-    return "".join(words.get(ch, ch.upper() + " ") for ch in email).replace("  ", " ").strip()
-
-
 __all__ = [
     "COMMON_NAMES",
     "MATTER_MAX_CHARS",
@@ -436,7 +351,6 @@ __all__ = [
     "MessageSlots",
     "cap_matter",
     "extract_digits",
-    "extract_spelled_email",
     "is_common_name",
     "last4",
     "needs_spellback",
@@ -444,7 +358,6 @@ __all__ = [
     "normalize_name",
     "readback_number",
     "sounds_urgent",
-    "spell_email",
     "spell_out",
     "spoken_last4",
 ]
