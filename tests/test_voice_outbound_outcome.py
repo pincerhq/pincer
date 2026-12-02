@@ -18,6 +18,7 @@ from email.utils import format_datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import aiosqlite
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -453,6 +454,14 @@ async def _attach(rig, call_sid: str) -> None:
     )
 
 
+async def _member_rows(manager: th.ThreadManager) -> list[dict[str, Any]]:
+    """The thread membership rows, which outlive their calls."""
+    async with aiosqlite.connect(manager.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT call_sid, call_started_at, direction FROM pincer_call_thread_members")
+        return [dict(row) for row in await cursor.fetchall()]
+
+
 async def _linked_call(rig, manager: th.ThreadManager) -> dict[str, Any]:
     """Follow the report's thread link: the thread's one call, as the API returns it."""
     from pincer.api.voice import router as voice_api_router
@@ -585,6 +594,9 @@ async def test_reconcile_and_a_late_callback_write_one_row(rig, thread_manager):
     late = {**{k: before[k] for k in ("call_sid", "direction")}, "started_at": "2020-01-01T00:00:00+00:00"}
     await calls.add_ended_call({**late, "ended_at": late["started_at"], "failure_code": "unknown"})
     assert await calls.get("CA_race") == before
+    # Nor the date the thread keeps for a purged call: it is the stored row's, not the late writer's.
+    (member,) = await _member_rows(thread_manager)
+    assert member["call_started_at"] == before["started_at"]
 
 
 async def test_completed_before_any_state_links_to_a_stored_call(rig, thread_manager):
@@ -618,6 +630,66 @@ async def test_fallback_status_links_to_a_stored_call(rig, thread_manager, proce
     await rig.settle()
     call = await _linked_call(rig, thread_manager)
     assert (call["failure_code"], call["purged"]) == ("busy", False)
+
+
+@pytest.mark.parametrize("processor", ["crashes", "not wired"])
+async def test_an_answered_call_without_a_pipeline_report_stays_in_its_thread(rig, thread_manager, processor):
+    """Its row exists since the answer, written before anything knew its thread."""
+    from pincer.services.voice import CallsService
+
+    if processor == "crashes":
+        rig.channel.set_post_call_processor(MagicMock(process=AsyncMock(side_effect=RuntimeError("boom"))))
+    status_notify.set_report_store(rig.settings.db_path)
+    state = await rig.dial("CA_answered")
+    await _attach(rig, "CA_answered")
+    await rig.answer("CA_answered")
+    for task in list(rig.channel._call_row_tasks.values()):
+        await task
+    await rig.post("status", CallSid="CA_answered", CallStatus="completed")
+    await rig.settle()
+
+    (thread,) = await thread_manager.list_threads()
+    calls = CallsService(thread_manager._url_for_store())
+    listed = await calls.page_with_thread(thread_id=thread.thread_id, limit=10, offset=0)
+    assert [c["call_sid"] for c in listed] == ["CA_answered"]
+    (member,) = await _member_rows(thread_manager)
+    assert (member["call_started_at"], member["direction"]) == (state.started_at.isoformat(), "outbound")
+
+
+@pytest.mark.parametrize(
+    ("placed_at", "ended_at"),
+    [("not a date", datetime(2026, 12, 2, 10, 0, 20, tzinfo=UTC)), ("not a date", None), (None, "not a date")],
+)
+async def test_an_unreadable_time_does_not_cost_the_report(rig, thread_manager, placed_at, ended_at):
+    loaded = await _restart_while_ringing(rig, "CA_badtime")
+    info = status_notify.get_call_info("CA_badtime")
+    assert info is not None
+    if placed_at is not None:
+        info.placed_at = placed_at
+    await status_notify.reconcile(loaded, AsyncMock(return_value=("busy", ended_at)), lambda _sid: False)
+
+    call = await _linked_call(rig, thread_manager)
+    assert call["failure_code"] == "busy"
+    assert call["ended_at"] == call["started_at"]
+
+
+async def test_a_call_state_that_cannot_be_built_does_not_cost_the_report(rig, thread_manager, monkeypatch):
+    """The report matters more than the row, and one bad call must not stop the reconcile."""
+    loaded = await _restart_while_ringing(rig, "CA_bad")
+    await status_notify.track_outbound_call("CA_next", "user1", channel="telegram", target_number=TARGET)
+    real = status_notify._ended_state
+
+    def broken(call_sid, *args):
+        if call_sid == "CA_bad":
+            raise TypeError("boom")
+        return real(call_sid, *args)
+
+    monkeypatch.setattr(status_notify, "_ended_state", broken)
+    fetch = AsyncMock(return_value=("busy", None))
+    await status_notify.reconcile([*loaded, "CA_next"], fetch, lambda _sid: False)
+
+    assert len(rig.sent) == 2
+    assert "https://" not in rig.sent[0]
 
 
 async def test_an_interrupted_call_keeps_the_row_it_already_has(rig, thread_manager):

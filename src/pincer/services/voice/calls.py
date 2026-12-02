@@ -58,11 +58,17 @@ class CallsService(DatabaseService):
                 await _sync_thread(session, values)
 
     async def add_ended_call(self, values: dict[str, Any]) -> None:
-        """The whole row of a call that ended without one, with its thread
-        columns (see `save_call`). A row that already exists is left as it is."""
+        """The whole row of a call that ended without one. A row that already
+        exists (written at the answer) keeps its facts. Either way the thread
+        columns are synced as in `save_call`, from the facts that are stored."""
         async with session_scope(self._url) as session:
-            if await CallRepository(session).insert_if_absent(values):
-                await _sync_thread(session, values)
+            calls = CallRepository(session)
+            facts = values
+            if not await calls.insert_if_absent(values):
+                stored = await calls.by_sid(str(values["call_sid"]))
+                if stored is not None:
+                    facts = _as_dict(stored)
+            await _sync_thread(session, facts)
 
     async def record_call_start(self, values: dict[str, Any]) -> None:
         """The row of a call that just started. A row that already exists (the

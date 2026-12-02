@@ -597,10 +597,12 @@ async def _finalize_without_pipeline(
     with no status (issue #438). No row, no link.
     """
     info = await ensure_tracked(call_sid)
-    if info is not None and (state is not None or failure_code):
-        ended = state or _ended_state(call_sid, info, failure_code, ended_at)
-        if await _ensure_row(ended):
-            text = await _link_to_thread(call_sid, text, info.language)
+    if (
+        info is not None
+        and (state is not None or failure_code)
+        and await _ensure_row(call_sid, info, failure_code, ended_at, state)
+    ):
+        text = await _link_to_thread(call_sid, text, info.language)
     return await finalize_report(call_sid, text, outcome_code)
 
 
@@ -610,7 +612,8 @@ def _ended_state(call_sid: str, info: _OutboundCallInfo, failure_code: str, ende
     `CallRepository.close_open`: no duration rather than the downtime's."""
     from pincer.voice.engine import CallDirection, CallState
 
-    placed_at = _utc(datetime.fromisoformat(info.placed_at)) if info.placed_at else datetime.now(UTC)
+    ended = _utc(ended_at)
+    placed_at = _utc(info.placed_at) or ended or datetime.now(UTC)
     return CallState(
         call_sid=call_sid,
         direction=CallDirection.OUTBOUND,
@@ -621,24 +624,36 @@ def _ended_state(call_sid: str, info: _OutboundCallInfo, failure_code: str, ende
         pincer_user_id=info.pincer_user_id,
         started_at=placed_at,
         # Twilio's clock counts whole seconds: never before the start.
-        ended_at=max(placed_at, _utc(ended_at)) if ended_at is not None else placed_at,
+        ended_at=max(placed_at, ended or placed_at),
         metadata={"failure_code": failure_code},
     )
 
 
-def _utc(moment: datetime) -> datetime:
-    return moment.astimezone(UTC) if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+def _utc(moment: datetime | str | None) -> datetime | None:
+    """A stored or reported time in UTC; None when there is none, or it is unreadable."""
+    if not moment:
+        return None
+    try:
+        parsed = datetime.fromisoformat(moment) if isinstance(moment, str) else moment
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except (AttributeError, TypeError, ValueError):
+        logger.warning("Unreadable call time %r", moment)
+        return None
 
 
-async def _ensure_row(state: CallState) -> bool:
-    """Write the ended call's row unless it has one; whether it has one now."""
+async def _ensure_row(
+    call_sid: str, info: _OutboundCallInfo, failure_code: str, ended_at: datetime | None, state: CallState | None
+) -> bool:
+    """Write the ended call's row unless it has one; whether it has one now.
+    Best effort throughout: the report matters more than the row."""
     service = await _store()
     if service is None:
         return False
     try:
-        await service.add_ended_call(state.history_row())
+        ended = state or _ended_state(call_sid, info, failure_code, ended_at)
+        await service.add_ended_call(ended.history_row())
     except Exception:
-        logger.warning("Call row not stored [%s]", state.call_sid, exc_info=True)
+        logger.warning("Call row not stored [%s]", call_sid, exc_info=True)
         return False
     return True
 
