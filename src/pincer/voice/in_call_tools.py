@@ -690,7 +690,7 @@ class InCallToolGate:
                 "draft_args": draft,
                 "reason": reason,
                 # What the caller heard: the same wall clock as the pinned draft.
-                "summary": describe_action(tool_name, args, lang),
+                "summary": describe_action(tool_name, args, lang, self.call_zone),
             }
         )
 
@@ -706,7 +706,7 @@ class InCallToolGate:
         decision: tool_policy.ToolDecision,
     ) -> GateResult:
         lang, _ = self.language()
-        description = describe_action(tool_name, args, lang)
+        description = describe_action(tool_name, args, lang, self.call_zone)
         fingerprint = tool_policy.action_fingerprint(tool_name, args)
         self._metric(tool_name, decision, "need_verbal", decision.reason)
 
@@ -834,7 +834,7 @@ class InCallToolGate:
         decision: tool_policy.ToolDecision,
     ) -> GateResult:
         lang, _ = self.language()
-        description = describe_action(tool_name, args, lang)
+        description = describe_action(tool_name, args, lang, self.call_zone)
         user_id, channel = self.approval_target or ("", "")
         timeout = float(getattr(self.settings, "voice_approval_timeout_s", 25) or 25)
         self._metric(tool_name, decision, "need_user_approval", decision.reason)
