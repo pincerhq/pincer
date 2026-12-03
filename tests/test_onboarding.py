@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from support import onboarding_row
 
 from pincer.core.agent import (
     _ONBOARDING_ANSWER_WINDOW_S,
@@ -23,16 +24,13 @@ from pincer.core.onboarding import (
     ONBOARDING_FOLLOWUP_INSTRUCTION,
     ONBOARDING_QUESTION_EN,
 )
-from pincer.core.session import (
-    ONBOARDING_COMPLETE_KEY,
-    ONBOARDING_PROMPT_SENT_KEY,
-    conversation_key,
-)
+from pincer.core.session import ONBOARDING_COMPLETE_KEY, ONBOARDING_PROMPT_SENT_KEY
 from pincer.db.engine import get_database_url
+from pincer.db.session_keys import conversation_key
 from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, StreamTurnEvent
 from pincer.memory.store import MemoryStore
+from pincer.models.onboarding import Onboarding
 from pincer.repositories.onboarding import OnboardingRepository
-from pincer.services.onboarding import OnboardingRecord, OnboardingService
 
 
 @pytest_asyncio.fixture
@@ -107,9 +105,9 @@ async def _reply(
     return [c.content for c in chunks if c.type == StreamEventType.DONE][-1]
 
 
-async def _record(tmp_path: Path, user_id: str, channel: str) -> OnboardingRecord | None:
+async def _record(tmp_path: Path, user_id: str, channel: str) -> Onboarding | None:
     """The stored onboarding row, read past every cache (the fixture's db is at head)."""
-    return await OnboardingService(get_database_url(tmp_path / "test.db")).get(user_id, channel)
+    return await onboarding_row(get_database_url(tmp_path / "test.db"), user_id, channel)
 
 
 def _long_ago() -> datetime:
@@ -917,7 +915,7 @@ async def test_releasing_a_claim_leaves_others_and_read_ones(session_manager):
 
 
 async def test_inflight_answer_after_empty_closure_writes_profile(
-    settings, session_manager, cost_tracker, tool_registry, memory_store
+    settings, session_manager, cost_tracker, tool_registry, memory_store, tmp_path
 ):
     answer = '{"answers_question": true, "name": "Bob"}'
     llm = _scripted_llm(answer)
@@ -929,7 +927,7 @@ async def test_inflight_answer_after_empty_closure_writes_profile(
 
     await agent._ingest_onboarding_reply("I'm Bob", "user-race", "web", _Onboarding(prompt=False, ingest=True))
 
-    record = await onboarding.get("user-race", "web")
+    record = await _record(tmp_path, "user-race", "web")
     assert record is not None and record.attempts == 2
     profiles = await memory_store.list_memories(user_id="user-race", category="profile")
     assert len(profiles) == 1 and "Bob" in profiles[0].content

@@ -10,9 +10,12 @@ where a uuid would be unreadable.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pincer.db.ids import Uuid7Sequence
+
+if TYPE_CHECKING:
+    from pincer.models.onboarding import Onboarding
 
 _MINTED: dict[str, str] = {}
 _SEQUENCE = Uuid7Sequence()
@@ -96,3 +99,12 @@ def saved_count(kwargs: dict[str, Any]) -> int:
     """How many messages a `SessionService.save` call wrote (inserted or rewrote), for a spy on it."""
     changes = kwargs.get("messages")
     return len(changes.insert) + len(changes.update) if changes else 0
+
+
+async def onboarding_row(url: str, user_id: str, channel: str) -> Onboarding | None:
+    """The stored onboarding row, read past the service's cache and with the columns its record leaves out."""
+    from pincer.db.session import session_scope
+    from pincer.repositories.onboarding import OnboardingRepository
+
+    async with session_scope(url) as session:
+        return await OnboardingRepository(session).get_by(user_id=user_id, channel=channel)

@@ -134,6 +134,17 @@ Always on, without setting anything:
 
 ### Changed
 
+#### One definition of the session key format (#277)
+
+Internal only: stored keys and the API do not change.
+
+- `pincer.db.session_keys` builds and parses web conversation, channel and
+  call keys. `channel_session_key` and `conversation_key` moved there from
+  `pincer.core.session`, and `rekeyed_session_id` and `conversation_of` from
+  `pincer.repositories.sessions`; the old imports are gone.
+- `OnboardingRecord` no longer has `attempts`, which nothing read. The
+  `pincer_onboarding.attempts` column stays.
+
 #### BREAKING: one cache backend and prefix; `PINCER_TASK_BROKER` and `PINCER_REDIS_PREFIX` are removed (#404)
 
 - `PINCER_CACHE_BACKEND_URL` (`memory://` by default, or `redis://…`) is the

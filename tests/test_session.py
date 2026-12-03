@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pincer.core.session import ONBOARDING_PROMPT_SENT_KEY, SessionManager, conversation_key
+from pincer.core.session import ONBOARDING_PROMPT_SENT_KEY, SessionManager
+from pincer.db.session_keys import conversation_key
 from pincer.llm.base import ImageContent, LLMMessage, MessageRole
 from pincer.services.sessions import SessionService
 

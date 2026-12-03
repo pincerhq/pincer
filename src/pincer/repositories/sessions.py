@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +18,7 @@ from sqlalchemy.orm import aliased
 from sqlmodel import col, select
 
 from pincer.db.dialect import dialect_of, json_text_field, upsert
+from pincer.db.session_keys import conversation_of, rekeyed_session_id
 from pincer.db.types import UtcDateTime, Uuid7
 from pincer.models.identity import profile_id_of
 from pincer.models.sessions import MEMORY_FREE_KEY, ChatSession, SessionImage, SessionMessage
@@ -28,42 +28,6 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
 logger = logging.getLogger(__name__)
-
-
-def rekeyed_session_id(session_id: str, old_user_id: str, new_user_id: str) -> str | None:
-    """The key a session moves to when its user is renamed, or None if it stays.
-
-    Session keys are `<prefix>:<user_id>`, where the prefix is a channel, a
-    Slack or Teams conversation, or `unified`, or a web chat conversation
-    nested under one of those: `<prefix>:<user_id>:<conversation uuid>`. The
-    id must be a whole segment, exactly the old id; a key that only contains
-    it does not move. `voice:` keys belong to a call, not a user, and never do.
-    """
-    if session_id.startswith("voice:"):
-        return None
-    suffix = f":{old_user_id}"
-    if session_id.endswith(suffix):
-        return f"{session_id.removesuffix(suffix)}:{new_user_id}"
-    head, _, conversation = session_id.rpartition(":")
-    if head.endswith(suffix) and _is_conversation_id(conversation):
-        return f"{head.removesuffix(suffix)}:{new_user_id}:{conversation}"
-    return None
-
-
-def conversation_of(session_id: str) -> str | None:
-    """The web chat conversation a `web:<user>:<conversation>` key is, or None for any other key."""
-    head, _, conversation = session_id.rpartition(":")
-    if not head.startswith("web:") or len(head) <= len("web:") or not _is_conversation_id(conversation):
-        return None
-    return conversation
-
-
-def _is_conversation_id(segment: str) -> bool:
-    """A web chat conversation id: a canonical lowercase UUID (see `api/chat.py`)."""
-    try:
-        return str(uuid.UUID(segment)) == segment
-    except ValueError:
-        return False
 
 
 def _merged_session(source: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
@@ -196,15 +160,8 @@ class SessionRepository(BaseRepository[ChatSession, str]):
         joined into the target (`_merged_session`) and the old row removed, so
         neither conversation is dropped. Returns the number of rows changed or removed.
         """
-        suffix = f":{old_user_id}"
-        keys = select(ChatSession.session_id).where(
-            col(ChatSession.user_id) == old_user_id,
-            or_(
-                col(ChatSession.session_id).endswith(suffix, autoescape=True),
-                col(ChatSession.session_id).contains(f"{suffix}:", autoescape=True),
-            ),
-            ~col(ChatSession.session_id).startswith("voice:", autoescape=True),
-        )
+        # Which of them move is `rekeyed_session_id`'s to say: no key format here
+        keys = select(ChatSession.session_id).where(col(ChatSession.user_id) == old_user_id)
         candidates = (await self.session.exec(keys)).all()
         moves = {
             key: new_key

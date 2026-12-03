@@ -39,7 +39,7 @@ from pincer.api.approvals import (
 from pincer.api.auth import OptionalIdentity
 from pincer.core.agent import StreamEventType
 from pincer.core.ratelimit import Rate, RateLimitResult, rate_limit
-from pincer.core.session import channel_session_key, conversation_key
+from pincer.db.session_keys import canonical_conversation_id, channel_session_key, conversation_key
 from pincer.db.types import to_millis
 from pincer.exceptions import BudgetCheckFailedError, LLMError
 from pincer.services.sessions import SessionServiceDep
@@ -100,7 +100,7 @@ class ChatIn(BaseModel):
     @classmethod
     def _canonical_uuid(cls, value: str | None) -> str | None:
         """One spelling per id, so a change of case is not a second session."""
-        return None if value is None else str(uuid.UUID(value))
+        return None if value is None else canonical_conversation_id(value)
 
     @model_validator(mode="after")
     def _memory_free_needs_conversation(self) -> ChatIn:
@@ -412,7 +412,7 @@ async def get_call_reports(
     """Final reports of the calls placed from this conversation (or the main
     web chat), oldest first. Web chat has no push path, so the browser polls
     this after a call is placed and once when a conversation is opened."""
-    conversation = None if conversation_id is None else str(uuid.UUID(conversation_id))
+    conversation = None if conversation_id is None else canonical_conversation_id(conversation_id)
     session_key = _conversation_session_key(user_id, conversation) or channel_session_key(user_id, _CHANNEL)
     # Stored timestamps are UTC ISO text, compared as such on SQLite.
     cutoff = None
@@ -498,7 +498,7 @@ async def get_conversation_messages(
         HTTPException: 404 unless the caller owns the conversation; 422 for a cursor this endpoint did
             not hand out.
     """
-    key = await _require_own_conversation(sessions, user_id, str(uuid.UUID(conversation_id)), claimed=True)
+    key = await _require_own_conversation(sessions, user_id, canonical_conversation_id(conversation_id), claimed=True)
     cursor = None if before is None else _decode_cursor(before)
     rows = await sessions.transcript(key, limit=limit + 1, before=cursor)
     has_more = len(rows) > limit

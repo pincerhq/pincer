@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from support import onboarding_row
 
 from pincer.db.engine import get_engine
 from pincer.db.session import session_scope
@@ -99,12 +100,12 @@ async def test_an_empty_reply_counts_and_the_second_closes(url):
     await service.claim_prompt("u", "web", "web:u", now=10.0)
 
     assert await service.record_empty_reply("u", "web", max_empty=2, now=20.0) is False
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.attempts, record.completed_at) == (1, None)
 
     assert await service.record_empty_reply("u", "web", max_empty=2, now=30.0) is True
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.attempts, record.completed_at) == (2, 30.0)
 
@@ -119,7 +120,7 @@ async def test_a_real_answer_can_win_after_an_empty_reply_closes_the_gate(url):
 
     assert await service.complete("u", "web", now=35.0) is False
     assert await service.complete_answer("u", "web", now=40.0) is True
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.attempts, record.completed_at) == (2, 40.0)
     assert await service.complete_answer("u", "web", now=50.0) is False
@@ -149,7 +150,7 @@ async def test_nothing_takes_over_an_answer(url, first):
     takeover = service.complete_answer if first == "answer" else service.complete
     assert await takeover("u", "web", now=30.0) is False
 
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.attempts, record.completed_at, record.closed_by) == (1, 20.0, "answer")
 
@@ -161,7 +162,7 @@ async def test_an_empty_reply_without_a_row_inserts_one(url):
 
     assert await service.record_empty_reply("u", "web", max_empty=2, now=20.0) is False
 
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.asked_session_id, record.asked_at, record.attempts, record.completed_at) == (None, 20.0, 1, None)
 
@@ -177,7 +178,7 @@ async def test_an_empty_reply_starts_the_window_of_a_row_without_one(url):
 
     await service.record_empty_reply("u", "web", max_empty=3, now=20.0)
 
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.asked_at, record.attempts) == (20.0, 1)
 
@@ -189,7 +190,7 @@ async def test_failed_late_reads_close_the_gate_as_expired(url):
     assert await service.record_failed_late_read("u", "web", max_reads=2, now=20.0) is False
     assert await service.record_failed_late_read("u", "web", max_reads=2, now=30.0) is True
 
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.attempts, record.completed_at, record.closed_by) == (2, 30.0, "expired")
     assert await service.complete_answer("u", "web", now=40.0) is True
@@ -201,7 +202,7 @@ async def test_a_later_empty_reply_keeps_the_start_time(url):
 
     await service.record_empty_reply("u", "web", max_empty=3, now=20.0)
 
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.asked_at, record.attempts) == (10.0, 1)
 
@@ -224,7 +225,7 @@ async def test_closing_a_known_user_creates_a_completed_row(url, reason):
 
     assert await service.complete_known("u", "web", now=20.0, reason=reason) is True
 
-    record = await service.get("u", "web")
+    record = await onboarding_row(url, "u", "web")
     assert record is not None
     assert (record.asked_session_id, record.asked_at, record.completed_at, record.attempts) == (None, None, 20.0, 0)
     assert record.closed_by == reason

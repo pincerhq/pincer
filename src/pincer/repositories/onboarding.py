@@ -8,10 +8,10 @@ from sqlalchemy import case, func, update
 from sqlmodel import col, select
 
 from pincer.db.dialect import dialect_of, upsert
+from pincer.db.session_keys import rekeyed_session_id
 from pincer.models.identity import profile_id_of
 from pincer.models.onboarding import Onboarding
 from pincer.repositories.base import BaseRepository
-from pincer.repositories.sessions import rekeyed_session_id
 
 _TABLE = Onboarding.__table__  # type: ignore[attr-defined]
 
