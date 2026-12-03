@@ -26,7 +26,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 from pincer.integrations.google.calendar_conflicts import CONFLICT_MARKER, UNCHECKED_MARKER, listed_conflicts
@@ -88,6 +88,12 @@ class AppointmentTask:
     # Which surface asked for this booking (dashboard | chat | api); redials
     # are attributed to the scheduler.
     source: str = ""
+    # The identity and the chat session that asked for the booking: every
+    # attempt reports back there (issue #303). "" for the dashboard.
+    pincer_user_id: str = ""
+    session_key: str = ""
+    # The first dial's SID, which every redial is linked to.
+    first_call_sid: str = ""
 
 
 _tasks: dict[str, AppointmentTask] = {}
@@ -367,6 +373,8 @@ async def schedule_appointment_call(
     channel: str = "",
     thread_id: str = "",
     source: str = "",
+    pincer_user_id: str = "",
+    session_key: str = "",
 ) -> str:
     """Full pre-call phase: free/busy → candidates → place the call.
 
@@ -455,6 +463,8 @@ async def schedule_appointment_call(
         candidates=[c.isoformat() for c in candidates],
         thread_id=str(thread_id or "").strip(),
         source=str(source or "").strip(),
+        pincer_user_id=pincer_user_id,
+        session_key=session_key,
     )
     result = await _place_call(task, settings)
     if result.startswith("Error"):
@@ -478,6 +488,7 @@ async def _place_call(task: AppointmentTask, settings: Any) -> str:
     from pincer.voice.briefing import SOURCE_CHAT, SOURCE_SCHEDULER
     from pincer.voice.outbound import make_phone_call, placed_call_sid
     from pincer.voice.threads import KIND_FOLLOWUP, KIND_ORIGIN, KIND_RETRY, get_thread_manager
+    from pincer.voice.tool_policy import CALL_KIND_APPOINTMENT
 
     purpose = f"Schedule appointment with {task.contact_name or task.target_number}: {task.topic}"
     # A redial is placed by the scheduler, not by the user who is asleep.
@@ -490,7 +501,14 @@ async def _place_call(task: AppointmentTask, settings: Any) -> str:
         target_number=task.target_number,
         purpose=purpose,
         language=task.language,
-        context={"user_id": task.user_id, "channel": task.channel},
+        context={
+            "user_id": task.user_id,
+            "channel": task.channel,
+            "pincer_user_id": task.pincer_user_id,
+            "session_key": task.session_key,
+            "first_call_sid": task.first_call_sid,
+            "call_kind": CALL_KIND_APPOINTMENT,
+        },
         target_name=task.contact_name,
         thread_id=task.thread_id,
         thread_kind=kind,
@@ -503,6 +521,7 @@ async def _place_call(task: AppointmentTask, settings: Any) -> str:
     call_sid = placed_call_sid(result)
     if call_sid:
         register_appointment(call_sid, task)
+        task.first_call_sid = task.first_call_sid or call_sid
         if not task.thread_id:
             with contextlib.suppress(Exception):
                 task.thread_id = await get_thread_manager(settings).thread_for_call(call_sid)
@@ -514,7 +533,30 @@ async def _place_call(task: AppointmentTask, settings: Any) -> str:
 # ── Retry policy (voicemail / no-answer) ─────────────────────────────
 
 
+def _report_language(task: AppointmentTask) -> str:
+    """The language of the retry notices: the call's, as its report."""
+    return task.language if task.language in ("de", "uk") else "en"
+
+
+def _report_slot(iso: str, lang: str) -> str:
+    slot = datetime.fromisoformat(iso)
+    if lang == "uk":
+        from pincer.voice.tool_speech import spoken_datetime
+
+        return spoken_datetime(slot, lang)
+    return describe_slot(slot, lang)
+
+
 def _report_strings(lang: str) -> dict[str, str]:
+    if lang == "uk":
+        return {
+            "retrying": "📞 {reason} — повторний дзвінок через {delay} хв (спроба {next_attempt}/{total}).",
+            "gave_up": (
+                "📵 Не вдалося додзвонитися до {contact}, спроб: {attempts} ({reason}). "
+                "Запропонований час: {slots}. Спробувати ще раз пізніше?"
+            ),
+            "redial_failed": "⚠️ Не вдалося здійснити повторний дзвінок до {contact}: {error}",
+        }
     if lang == "de":
         return {
             "retrying": "📞 {reason} — neuer Versuch in {delay} Min (Versuch {next_attempt}/{total}).",
@@ -542,7 +584,7 @@ async def handle_call_not_connected(call_sid: str, reason: str, settings: Any) -
     if task is None:
         return False
 
-    lang = "de" if task.language == "de" else "en"
+    lang = _report_language(task)
     strings = _report_strings(lang)
     contact = task.contact_name or task.target_number
     max_retries = int(getattr(settings, "voice_retry_attempts", 2) or 0)
@@ -552,18 +594,18 @@ async def handle_call_not_connected(call_sid: str, reason: str, settings: Any) -
         text = strings["retrying"].format(
             reason=reason, delay=delay_min, next_attempt=task.attempts + 1, total=max_retries + 1
         )
-        await _notify_user(task, text)
+        redial_at = datetime.now(UTC) + timedelta(minutes=delay_min)
+        await _tell_with_report(task, call_sid, text, redial_at)
         _schedule_redial(task, settings, delay_s=delay_min * 60.0)
         return True
 
-    slots = "; ".join(describe_slot(datetime.fromisoformat(c), lang) for c in task.candidates)
+    slots = "; ".join(_report_slot(c, lang) for c in task.candidates)
     # Sprint 9: the retry policy is exhausted — this task is one unreachable
     # booking attempt, not N failed calls (keyed by task_id, so redials of the
     # same task never inflate the denominator).
     await _record_booking(settings, task, call_sid, BookingResult.UNREACHABLE, reason)
-    await _notify_user(
-        task, strings["gave_up"].format(contact=contact, attempts=task.attempts, reason=reason, slots=slots)
-    )
+    gave_up = strings["gave_up"].format(contact=contact, attempts=task.attempts, reason=reason, slots=slots)
+    await _tell_with_report(task, call_sid, gave_up)
     return True
 
 
@@ -571,11 +613,15 @@ def _schedule_redial(task: AppointmentTask, settings: Any, delay_s: float) -> No
     async def _redial() -> None:
         try:
             await asyncio.sleep(delay_s)
-            result = await _place_call(task, settings)
+            try:
+                result = await _place_call(task, settings)
+            except Exception:
+                # Raised before the dial (a database error in its checks). The
+                # last report promised this attempt: its end is reported too.
+                logger.exception("Appointment redial raised [task=%s]", task.task_id)
+                result = "Error: internal error"
             if result.startswith("Error"):
-                lang = "de" if task.language == "de" else "en"
-                contact = task.contact_name or task.target_number
-                await _notify_user(task, _report_strings(lang)["redial_failed"].format(contact=contact, error=result))
+                await _report_unplaced_redial(task, settings, result)
         except asyncio.CancelledError:  # shutdown
             raise
         except Exception:
@@ -606,6 +652,45 @@ async def _record_booking(
             attempts=max(1, task.attempts),
             detail=detail,
         )
+
+
+async def _tell_with_report(task: AppointmentTask, call_sid: str, text: str, redial_at: datetime | None = None) -> None:
+    """Say `text` in the attempt's final report, which follows right after and
+    reaches the chat session and web chat too; on its own when none is coming."""
+    from pincer.voice.status_notify import add_report_note
+
+    if not await add_report_note(call_sid, text, redial_at=redial_at):
+        await _notify_user(task, text)
+
+
+def _unplaced_redial_ref(task: AppointmentTask) -> str:
+    """What a redial without a Twilio SID is reported under, in place of one."""
+    return f"redial-{task.task_id}-{task.attempts + 1}"
+
+
+async def _report_unplaced_redial(task: AppointmentTask, settings: Any, error: str) -> None:
+    """Report a redial that was refused or failed, the way a placed one is:
+    whoever waits for the attempt the last report announced learns that none is
+    coming. The booking ends here, so its outcome is recorded too."""
+    from pincer.voice import status_notify
+
+    await _record_booking(settings, task, task.first_call_sid, BookingResult.UNREACHABLE, error)
+    text = _report_strings(_report_language(task))["redial_failed"].format(
+        contact=task.contact_name or task.target_number, error=error
+    )
+    ref = _unplaced_redial_ref(task)
+    status_notify.register_outbound_call(
+        ref,
+        task.user_id,
+        channel=task.channel,
+        target_number=task.target_number,
+        language=task.language,
+        target_name=task.contact_name,
+        pincer_user_id=task.pincer_user_id,
+        session_key=task.session_key,
+        first_call_sid=task.first_call_sid,
+    )
+    await status_notify.finalize_report(ref, text, status_notify.OUTCOME_FAILED)
 
 
 async def _notify_user(task: AppointmentTask, text: str) -> None:

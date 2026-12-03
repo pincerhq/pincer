@@ -117,6 +117,13 @@ class CallReportOut(BaseModel):
     text: str
     created_at: str
     reported_at: str
+    first_call_sid: str = Field(
+        description="The first dial this call belongs to: its own SID, or on an automatic redial the first call's"
+    )
+    redial_at: str | None = Field(
+        default=None,
+        description="When the next attempt is due: another report with this `first_call_sid` follows",
+    )
 
 
 class ConversationOut(BaseModel):
@@ -426,6 +433,8 @@ async def get_call_reports(
             text=str(row.get("report_text") or ""),
             created_at=str(row.get("created_at") or ""),
             reported_at=str(row.get("reported_at") or ""),
+            first_call_sid=str(row.get("first_call_sid") or row["call_sid"]),
+            redial_at=row.get("redial_at") or None,
         )
         for row in rows
     ]

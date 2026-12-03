@@ -229,13 +229,25 @@ class CallOriginRepository(BaseRepository[CallOrigin, str]):
             )
         )
 
-    async def complete(self, call_sid: str, outcome: str, text: str, reported_at: str) -> int:
-        """Write the final report, only if none was written yet: 1 when this
-        call wrote it, 0 when it was already reported (or no row exists)."""
+    async def complete(
+        self, call_sid: str, outcome: str, text: str, reported_at: str, redial_at: str | None = None
+    ) -> int:
+        """Write the final report, only if none was written yet.
+
+        Args:
+            call_sid: The call.
+            outcome: The short outcome code.
+            text: The report as sent.
+            reported_at: Now, ISO.
+            redial_at: When the call is dialled again, ISO; None when it is not.
+
+        Returns:
+            1 when this call wrote it, 0 when it was already reported (or no row exists).
+        """
         stmt = (
             update(CallOrigin)
             .where(col(CallOrigin.call_sid) == call_sid, col(CallOrigin.reported_at).is_(None))
-            .values(report_outcome=outcome, report_text=text, reported_at=reported_at)
+            .values(report_outcome=outcome, report_text=text, reported_at=reported_at, redial_at=redial_at)
         )
         return int((await self.session.exec(stmt)).rowcount)
 

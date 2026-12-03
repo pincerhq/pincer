@@ -222,6 +222,22 @@ async def test_state_is_registered_before_the_dial(voice):
     assert state.purpose == TASK
 
 
+async def test_the_call_kind_is_on_the_state_before_anyone_can_answer(voice):
+    """An appointment call keeps its narrow scope even if answered before it is
+    registered as one; any other call carries no kind."""
+    from pincer.voice.tool_policy import CALL_KIND_APPOINTMENT, META_CALL_KIND
+
+    voice.server._engine = voice.engine
+    context = {"user_id": "u1", "pincer_user_id": "alice", "call_kind": CALL_KIND_APPOINTMENT}
+    sid = outbound.placed_call_sid(await outbound.make_phone_call(TARGET, TASK, context=context))
+    state = voice.engine.get_call_state(sid)
+    assert state is not None and state.metadata[META_CALL_KIND] == CALL_KIND_APPOINTMENT
+
+    sid = outbound.placed_call_sid(await outbound.make_phone_call("+4930999999", TASK, context={"user_id": "u1"}))
+    state = voice.engine.get_call_state(sid)
+    assert state is not None and META_CALL_KIND not in state.metadata
+
+
 async def test_setup_before_registration_outbound_waits_then_binds(voice):
     """setup fires first, registration lands later → the briefing still binds.
 

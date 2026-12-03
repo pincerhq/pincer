@@ -368,6 +368,40 @@ async def test_call_reports_are_scoped_to_the_user_and_conversation(tmp_path):
     assert [x["call_sid"] for x in r.json()] == ["CA_main"]
 
 
+async def test_call_reports_link_redials_to_the_first_dial(tmp_path):
+    from pincer.services.voice import CallsService
+    from pincer.services.voice.calls import get_calls_service
+
+    service = await CallsService.for_path(tmp_path / "pincer.db")
+    rows = [
+        ("CA1", "", "2026-12-03T10:00:00+00:00", "2026-12-03T10:30:00+00:00"),
+        ("CA2", "CA1", "2026-12-03T10:31:00+00:00", "2026-12-03T11:01:00+00:00"),
+        # The second redial was refused: it has no Twilio SID.
+        ("redial-t1-3", "CA1", "2026-12-03T11:01:00+00:00", None),
+    ]
+    for sid, first, at, redial_at in rows:
+        await service.save_call_origin(
+            {
+                "call_sid": sid,
+                "user_id": UUID,
+                "pincer_user_id": UUID,
+                "session_key": f"web:{UUID}",
+                "first_call_sid": first,
+                "created_at": at,
+            }
+        )
+        await service.complete_call_report(sid, "no-answer", "report", at, redial_at)
+
+    client = _make_client()
+    client.app.dependency_overrides[get_calls_service] = lambda: service
+    r = client.get("/api/chat/call-reports", headers={"X-Pincer-User": UUID})
+    assert [(x["call_sid"], x["first_call_sid"], x["redial_at"]) for x in r.json()] == [
+        ("CA1", "CA1", "2026-12-03T10:30:00+00:00"),
+        ("CA2", "CA1", "2026-12-03T11:01:00+00:00"),
+        ("redial-t1-3", "CA1", None),
+    ]
+
+
 def test_call_reports_need_a_user_and_a_valid_conversation():
     client = _make_client()
     assert client.get("/api/chat/call-reports").status_code == 400

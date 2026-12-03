@@ -635,6 +635,39 @@ def test_0037_adds_the_thread_owner_and_keeps_existing_threads(tmp_path: Path) -
     assert "owner_user_id" not in cols
 
 
+def test_0038_links_redials_and_keeps_existing_origins(tmp_path: Path) -> None:
+    """Issue #303: a call from before the columns is a first dial with no redial due."""
+    db_path = tmp_path / "pincer.db"
+    cfg = build_config(db_path)
+    command.upgrade(cfg, "0037")
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "INSERT INTO pincer_call_origins (id, call_sid, user_id, created_at) "
+            "VALUES (?, 'CA1', 'u', '2026-11-01T00:00:00+00:00')",
+            (str(uuid.uuid4()),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    command.upgrade(cfg, "0038")
+    con = sqlite3.connect(str(db_path))
+    try:
+        assert con.execute("SELECT first_call_sid, redial_at FROM pincer_call_origins").fetchall() == [("", None)]
+    finally:
+        con.close()
+
+    command.downgrade(cfg, "0037")
+    con = sqlite3.connect(str(db_path))
+    try:
+        cols = {row[1] for row in con.execute("PRAGMA table_info(pincer_call_origins)").fetchall()}
+        assert con.execute("SELECT call_sid FROM pincer_call_origins").fetchall() == [("CA1",)]
+    finally:
+        con.close()
+    assert not {"first_call_sid", "redial_at"} & cols
+
+
 def test_voice_briefing_schema_is_alembic_managed(tmp_path: Path) -> None:
     db_path = tmp_path / "pincer.db"
     cfg = build_config(db_path)

@@ -239,3 +239,8 @@ class CallOrigin(SQLModel, table=True):
     report_outcome: str | None = Field(default=None, sa_column=Column(Text(), server_default=sa.text("''")))
     report_text: str | None = Field(default=None, sa_column=Column(Text(), server_default=sa.text("''")))
     reported_at: str | None = Field(default=None, sa_column=Column(IsoText()))
+    # An appointment call nobody answered is redialled, each time under a new SID:
+    # the first dial's SID on a redial ('' on a first dial), and when the next
+    # attempt is due (set with the report; NULL when there is none).
+    first_call_sid: str | None = Field(default=None, sa_column=Column(Text(), server_default=sa.text("''")))
+    redial_at: str | None = Field(default=None, sa_column=Column(IsoText()))

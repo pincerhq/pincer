@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
 TOOL_NAME = "make_phone_call"
+# Dials through make_phone_call too, and its result names the call the same way.
+APPOINTMENT_TOOL_NAME = "schedule_appointment_call"
 # What every surface gets back when the daily budget is reached (Q12). The
 # dashboard maps it to 402 (api/voice._ERROR_STATUS).
 BUDGET_REFUSAL = "Error: daily budget reached, call not placed."
@@ -304,6 +306,8 @@ class _OutboundDial:
     channel: str
     pincer_user_id: str
     session_key: str
+    #: On an appointment redial, the SID of the first dial ("" otherwise).
+    first_call_sid: str
     tool_grants: list[str]
     purpose: str
     instructions: str
@@ -408,6 +412,7 @@ class _OutboundDial:
             instructions=self.instructions,
             pincer_user_id=self.pincer_user_id,
             session_key=self.session_key,
+            first_call_sid=self.first_call_sid,
             tool_grants=self.tool_grants,
         )
         return finished
@@ -637,6 +642,7 @@ async def make_phone_call(
         pre_state = None
         if engine is not None:
             from pincer.voice.tool_policy import (
+                META_CALL_KIND,
                 META_OWNER_CHANNEL,
                 META_OWNER_GRANTS,
                 META_OWNER_PINCER_ID,
@@ -644,17 +650,19 @@ async def make_phone_call(
                 META_OWNER_USER,
             )
 
-            owner_meta: dict[str, Any] = {}
+            call_meta: dict[str, Any] = {}
             if user_id and user_id != "unknown" and is_owner_identity(owner_identity):
-                owner_meta = {
+                call_meta = {
                     META_OWNER_USER: user_id,
                     META_OWNER_CHANNEL: str(ctx.get("channel", "") or ""),
                     META_OWNER_GRANTS: tool_grants,
                     META_OWNER_PINCER_ID: owner_identity,
                     META_OWNER_SESSION: str(ctx.get("session_key") or ""),
                 }
+            if ctx.get("call_kind"):
+                call_meta[META_CALL_KIND] = str(ctx["call_kind"])
             pre_state = await engine.register_pending_outbound(
-                briefing, validated, language=call_language, instructions=briefing.instructions, metadata=owner_meta
+                briefing, validated, language=call_language, instructions=briefing.instructions, metadata=call_meta
             )
 
         # Telephony telemetry starts BEFORE the dial: an outbound call that
@@ -703,6 +711,7 @@ async def make_phone_call(
             channel=ctx.get("channel", ""),
             pincer_user_id=str(ctx.get("pincer_user_id") or ""),
             session_key=str(ctx.get("session_key") or ""),
+            first_call_sid=str(ctx.get("first_call_sid") or ""),
             tool_grants=tool_grants,
             purpose=purpose,
             instructions=str(instructions or "").strip(),

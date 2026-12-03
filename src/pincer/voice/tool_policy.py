@@ -210,6 +210,11 @@ META_OWNER_USER = "owner_user_id"
 META_OWNER_CHANNEL = "owner_channel"
 META_OWNER_PINCER_ID = "owner_pincer_user_id"
 META_OWNER_SESSION = "owner_session_key"
+# What the call was dialled for, recorded pre-dial by trusted code: a callee who
+# answers before the appointment is registered under the SID must still get the
+# appointment scope, not a generic call with the owner's authority.
+META_CALL_KIND = "call_kind"
+CALL_KIND_APPOINTMENT = "appointment"
 # The callee's identity on an outbound call (a confirmed phone), and whether
 # it is the identity that placed the call: the owner calling their own phone
 # keeps the full R/W scope; any other registered callee gets the owner's

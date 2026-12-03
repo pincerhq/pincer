@@ -678,6 +678,8 @@ class VoiceChannel(BaseChannel):
         from pincer.voice import scheduling, status_notify
         from pincer.voice.in_call_tools import InCallToolGate
         from pincer.voice.tool_policy import (
+            CALL_KIND_APPOINTMENT,
+            META_CALL_KIND,
             META_OWNER_CHANNEL,
             META_OWNER_USER,
             META_REMOTE_IS_OWNER,
@@ -689,8 +691,11 @@ class VoiceChannel(BaseChannel):
 
         if self._receptionist_call(state):
             kind = "receptionist"  # Sprint 12 §9: the public line's exact, minimal tool set
-        elif scheduling.get_appointment(call_sid) is not None:
-            kind = "appointment"
+        elif (
+            scheduling.get_appointment(call_sid) is not None
+            or state.metadata.get(META_CALL_KIND) == CALL_KIND_APPOINTMENT
+        ):
+            kind = CALL_KIND_APPOINTMENT
         else:
             kind = "generic"
         caller = caller_class_of(state)
