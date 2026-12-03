@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from pincer.db.session_keys import (
+    call_session_key,
     canonical_conversation_id,
     channel_session_key,
     conversation_key,
@@ -29,12 +30,43 @@ def test_a_built_conversation_key_is_recognized_and_follows_a_rename(user_id, se
     assert rekeyed_session_id(key, user_id, "bob") == conversation_key("bob", "web", conversation)
 
 
-@pytest.mark.parametrize("user_id", ["alice", "teams:abc"])
+@pytest.mark.parametrize("user_id", ["alice", "teams:abc", _VISITOR])
 def test_a_built_channel_key_follows_a_rename_and_is_no_conversation(user_id):
     key = channel_session_key(user_id, "web")
 
     assert parse_conversation_key(key) is None
     assert rekeyed_session_id(key, user_id, "bob") == channel_session_key("bob", "web")
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        _CONVERSATION,
+        f":{_CONVERSATION}",
+        f"web:{_VISITOR}",
+        f"web::{_CONVERSATION}",
+        f":alice:{_CONVERSATION}",
+        f"web:alice:{_UPPERCASE}",
+        "web:alice:not-a-conversation",
+        "web:alice:",
+        "",
+    ],
+)
+def test_only_a_canonical_uuid_after_a_channel_and_a_user_parses(key):
+    assert parse_conversation_key(key) is None
+
+
+def test_a_user_id_ending_in_a_uuid_reads_as_a_conversation():
+    """The format's known ambiguity: the key alone cannot tell the two apart."""
+    assert parse_conversation_key(channel_session_key(f"teams:{_VISITOR}", "web")) == ("web:teams", _VISITOR)
+
+
+@pytest.mark.parametrize("call_sid", ["CA123", "alice", f"alice:{_CONVERSATION}"])
+def test_a_call_key_never_follows_a_rename(call_sid):
+    key = call_session_key(call_sid)
+
+    assert key == f"voice:{call_sid}"
+    assert rekeyed_session_id(key, "alice", "bob") is None
 
 
 def test_a_conversation_id_has_one_spelling():

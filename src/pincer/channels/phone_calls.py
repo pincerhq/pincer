@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pincer.channels.base import BaseChannel, ChannelType, IncomingMessage, MessageHandler
+from pincer.db.session_keys import call_session_key
 from pincer.exceptions import LLMOutputTruncatedError
 from pincer.observability.failure_codes import FailureCode, classify_failure
 from pincer.voice import call_end
@@ -426,7 +427,7 @@ class VoiceChannel(BaseChannel):
         """The call's own LLM session. Keyed by call, not by number: two calls
         with the same party (an inbound one while an outbound one is live)
         must never share or clear each other's history."""
-        return f"voice:{state.call_sid}"
+        return call_session_key(state.call_sid)
 
     async def _prepare_thread_context(self, call_sid: str, state: CallState) -> None:
         """Sprint 13 §4.3/§7: resolve this call's thread and freeze its prompt

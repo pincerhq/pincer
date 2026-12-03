@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from support import onboarding_row
 
 from pincer.core.agent import (
     _ONBOARDING_ANSWER_WINDOW_S,
@@ -25,7 +26,6 @@ from pincer.core.onboarding import (
 )
 from pincer.core.session import ONBOARDING_COMPLETE_KEY, ONBOARDING_PROMPT_SENT_KEY
 from pincer.db.engine import get_database_url
-from pincer.db.session import session_scope
 from pincer.db.session_keys import conversation_key
 from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, StreamTurnEvent
 from pincer.memory.store import MemoryStore
@@ -107,8 +107,7 @@ async def _reply(
 
 async def _record(tmp_path: Path, user_id: str, channel: str) -> Onboarding | None:
     """The stored onboarding row, read past every cache (the fixture's db is at head)."""
-    async with session_scope(get_database_url(tmp_path / "test.db")) as session:
-        return await OnboardingRepository(session).get_by(user_id=user_id, channel=channel)
+    return await onboarding_row(get_database_url(tmp_path / "test.db"), user_id, channel)
 
 
 def _long_ago() -> datetime:

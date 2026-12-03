@@ -160,15 +160,8 @@ class SessionRepository(BaseRepository[ChatSession, str]):
         joined into the target (`_merged_session`) and the old row removed, so
         neither conversation is dropped. Returns the number of rows changed or removed.
         """
-        suffix = f":{old_user_id}"
-        keys = select(ChatSession.session_id).where(
-            col(ChatSession.user_id) == old_user_id,
-            or_(
-                col(ChatSession.session_id).endswith(suffix, autoescape=True),
-                col(ChatSession.session_id).contains(f"{suffix}:", autoescape=True),
-            ),
-            ~col(ChatSession.session_id).startswith("voice:", autoescape=True),
-        )
+        # Which of them move is `rekeyed_session_id`'s to say: no key format here
+        keys = select(ChatSession.session_id).where(col(ChatSession.user_id) == old_user_id)
         candidates = (await self.session.exec(keys)).all()
         moves = {
             key: new_key
