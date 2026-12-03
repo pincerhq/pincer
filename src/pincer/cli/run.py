@@ -532,7 +532,7 @@ async def _build_core(settings: Settings) -> CoreComponents:
             # Sprint 6: appointment scheduling — free/busy → candidate slots →
             # bounded in-call negotiation → calendar event + invitations.
             from pincer.voice.briefing import SOURCE_CHAT
-            from pincer.voice.outbound import APPOINTMENT_TOOL_NAME
+            from pincer.voice.outbound import APPOINTMENT_TOOL_NAME, CallRouting
             from pincer.voice.scheduling import schedule_appointment_call as _schedule_impl
 
             async def _schedule_appointment_handler(
@@ -561,8 +561,7 @@ async def _build_core(settings: Settings) -> CoreComponents:
                     location_or_meet=location_or_meet,
                     user_id=ctx.get("user_id", ""),
                     channel=ctx.get("channel", ""),
-                    pincer_user_id=ctx.get("pincer_user_id", ""),
-                    session_key=ctx.get("session_key", ""),
+                    routing=CallRouting.from_context(ctx),
                     thread_id=thread_id,
                     source=SOURCE_CHAT,
                 )

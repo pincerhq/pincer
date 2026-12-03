@@ -19,6 +19,7 @@ from pincer.integrations.google.calendar_conflicts import UNCHECKED_MARKER
 from pincer.tools.registry import ToolRegistry
 from pincer.voice import scheduling
 from pincer.voice.engine import CallDirection
+from pincer.voice.outbound import CallRouting
 from pincer.voice.postcall import PostCallProcessor
 from pincer.voice.scheduling import AppointmentTask, schedule_appointment_call
 
@@ -197,8 +198,7 @@ class TestScheduleTool:
             attendees="user@example.com",
             user_id="u1",
             channel="telegram",
-            pincer_user_id="alice",
-            session_key="unified:alice",
+            routing=CallRouting(pincer_user_id="alice", session_key="unified:alice"),
         )
         assert not result.startswith("Error")
         assert "Terminvorschläge" in result  # German report for a German call
@@ -220,7 +220,7 @@ class TestScheduleTool:
         assert task.topic == "Zahnreinigung"
 
         # A redial reports to the same chat and names the first dial.
-        assert task.first_call_sid == "CA_appt_1"
+        assert task.routing.first_call_sid == "CA_appt_1"
         await scheduling._place_call(task, _settings())
         assert dialed[1]["context"] == {**dialed[0]["context"], "first_call_sid": "CA_appt_1"}
 
@@ -369,10 +369,9 @@ class TestRedialReports:
         status_notify._reset_for_tests()
 
     @staticmethod
-    def _web_task(**overrides) -> AppointmentTask:
-        return _task(
-            user_id="alice", channel="web", pincer_user_id="alice", session_key="web:alice", language="en", **overrides
-        )
+    def _web_task(first_call_sid: str = "", **overrides) -> AppointmentTask:
+        routing = CallRouting(pincer_user_id="alice", session_key="web:alice", first_call_sid=first_call_sid)
+        return _task(user_id="alice", channel="web", routing=routing, language="en", **overrides)
 
     @staticmethod
     async def _track(call_sid: str, first_call_sid: str = "") -> None:
@@ -405,6 +404,20 @@ class TestRedialReports:
         assert datetime.fromisoformat(row["redial_at"]) - before >= timedelta(minutes=30)
         assert notifications == [], "the notice is in the report, not a second message"
 
+    async def test_the_redial_time_is_stored_when_the_report_is_already_out(self, reports, notifications, monkeypatch):
+        from pincer.voice import status_notify
+
+        monkeypatch.setattr(scheduling, "_schedule_redial", lambda *a, **kw: None)
+        await self._track("CA1")
+        scheduling.register_appointment("CA1", self._web_task(attempts=1))
+        await status_notify.finalize_report("CA1", "Couldn't reach them.", "no-answer")
+
+        await scheduling.handle_call_not_connected("CA1", "no-answer", _settings())
+
+        (row,) = await reports()
+        assert row["redial_at"], "a redial is scheduled, so a further report is announced"
+        assert "retrying in 30 min" in notifications[-1][2]
+
     async def test_the_last_attempt_announces_no_redial(self, reports, notifications):
         from pincer.voice import status_notify
 
@@ -422,7 +435,7 @@ class TestRedialReports:
         [("Error: quiet hours", "quiet hours"), (RuntimeError("database is locked"), "internal error")],
         ids=["refused", "raised"],
     )
-    async def test_an_unplaced_redial_is_reported_once_and_ends_the_wait(
+    async def test_a_failed_redial_is_reported_once_and_ends_the_wait(
         self, reports, monkeypatch, tmp_path, result, reason
     ):
         from pincer.observability.bookings import booking_breakdown

@@ -369,15 +369,24 @@ async def test_call_reports_are_scoped_to_the_user_and_conversation(tmp_path):
 
 
 async def test_call_reports_link_redials_to_the_first_dial(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
     from pincer.services.voice import CallsService
     from pincer.services.voice.calls import get_calls_service
 
     service = await CallsService.for_path(tmp_path / "pincer.db")
+    now = datetime.now(UTC)
+
+    def at_min(minutes: int) -> str:
+        return (now + timedelta(minutes=minutes)).isoformat()
+
     rows = [
-        ("CA1", "", "2026-12-03T10:00:00+00:00", "2026-12-03T10:30:00+00:00"),
-        ("CA2", "CA1", "2026-12-03T10:31:00+00:00", "2026-12-03T11:01:00+00:00"),
-        # The second redial was refused: it has no Twilio SID.
-        ("redial-t1-3", "CA1", "2026-12-03T11:01:00+00:00", None),
+        # A restart dropped this booking's redial: its report can no longer come.
+        ("CA0", "", at_min(-300), at_min(-270)),
+        ("CA1", "", at_min(-31), at_min(-1)),
+        ("CA2", "CA1", at_min(-1), at_min(29)),
+        # A refused redial has no Twilio SID.
+        ("redial-t1-3", "CA1", at_min(0), None),
     ]
     for sid, first, at, redial_at in rows:
         await service.save_call_origin(
@@ -396,8 +405,9 @@ async def test_call_reports_link_redials_to_the_first_dial(tmp_path):
     client.app.dependency_overrides[get_calls_service] = lambda: service
     r = client.get("/api/chat/call-reports", headers={"X-Pincer-User": UUID})
     assert [(x["call_sid"], x["first_call_sid"], x["redial_at"]) for x in r.json()] == [
-        ("CA1", "CA1", "2026-12-03T10:30:00+00:00"),
-        ("CA2", "CA1", "2026-12-03T11:01:00+00:00"),
+        ("CA0", "CA0", None),
+        ("CA1", "CA1", at_min(-1)),
+        ("CA2", "CA1", at_min(29)),
         ("redial-t1-3", "CA1", None),
     ]
 

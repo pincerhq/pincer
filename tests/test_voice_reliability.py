@@ -365,7 +365,8 @@ class TestCallReportPersistence:
             "CA2", "123", channel="web", pincer_user_id="alice", session_key="k1", first_call_sid="CA1"
         )
         due = datetime(2026, 12, 3, 12, 30, tzinfo=UTC)
-        assert await status_notify.add_report_note("CA2", "retrying in 30 min", redial_at=due)
+        await status_notify.set_redial_at("CA2", due)
+        assert await status_notify.add_report_note("CA2", "retrying in 30 min")
         await status_notify.finalize_report("CA2", "no answer", "no-answer")
         await status_notify.drain()
 

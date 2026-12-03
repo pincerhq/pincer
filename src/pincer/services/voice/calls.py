@@ -220,7 +220,7 @@ class CallsService(DatabaseService):
             outcome: The short outcome code.
             text: The report as sent.
             reported_at: Now, ISO.
-            redial_at: When the call is dialled again, ISO; None when it is not.
+            redial_at: When the call is dialled again, ISO; None keeps what `set_redial_at` stored.
 
         Returns:
             False when it was already reported (or the call has no origin row): the report must not go
@@ -228,6 +228,11 @@ class CallsService(DatabaseService):
         """
         async with session_scope(self._url) as session:
             return await CallOriginRepository(session).complete(call_sid, outcome, text, reported_at, redial_at) > 0
+
+    async def set_redial_at(self, call_sid: str, redial_at: str) -> None:
+        """Store when the call is dialled again (ISO), whether or not its report is written yet."""
+        async with session_scope(self._url) as session:
+            await CallOriginRepository(session).set_redial_at(call_sid, redial_at)
 
     async def get_call_origin(self, call_sid: str) -> dict[str, Any] | None:
         async with session_scope(self._url) as session:

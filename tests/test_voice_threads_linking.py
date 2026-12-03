@@ -215,6 +215,7 @@ async def test_a_missed_booking_and_its_redial_report_to_the_chat_that_asked(dia
     the asking session, and the redial's names the first dial."""
     from pincer.services.voice import CallsService
     from pincer.voice import status_notify
+    from pincer.voice.outbound import CallRouting
 
     status_notify._reset_for_tests()
     scheduling._reset_for_tests()
@@ -230,8 +231,7 @@ async def test_a_missed_booking_and_its_redial_report_to_the_chat_that_asked(dia
         timeframe="next_week",
         duration_minutes=30,
         language="de",
-        pincer_user_id="alice",
-        session_key="web:alice",
+        routing=CallRouting(pincer_user_id="alice", session_key="web:alice"),
     )
     try:
         await scheduling._place_call(task, settings)

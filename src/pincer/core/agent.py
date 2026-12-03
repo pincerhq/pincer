@@ -130,7 +130,7 @@ _SELECTION_EXTRA_CHARS = 500
 _LOAD_SKILL_TOOL = "load_skill"
 _CALL_TOOL = CALL_TOOL_NAME
 # The tools whose result names a call they placed
-_DIALING_TOOLS = frozenset({CALL_TOOL_NAME, APPOINTMENT_TOOL_NAME})
+_DIALING_TOOLS = frozenset({_CALL_TOOL, APPOINTMENT_TOOL_NAME})
 _MAX_SANITIZE_ATTEMPTS = 2
 # How many times a turn cuts its history in half and retries when the endpoint says it is too long
 _MAX_SHRINK_ATTEMPTS = 4

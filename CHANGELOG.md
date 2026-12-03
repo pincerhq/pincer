@@ -1178,7 +1178,11 @@ agent's history ended at "now ringing".
 - An unanswered appointment call says in its report when it is retried, or that
   Pincer gave up, instead of in a second message. Every redial is linked to the
   first dial: `/api/chat/call-reports` returns `first_call_sid` and `redial_at`
-  (migration `0038`). A redial that could not be placed is reported as `failed`.
+  (migration `0038`). `redial_at` is best effort: it turns `null` once the redial's
+  report can no longer come. A redial that failed before it became a call is
+  reported as `failed` and counts as an unreachable booking.
+- A placed call whose cooldown entry cannot be written is no longer reported as
+  "Error placing call" while the phone rings.
 
 #### Google OAuth token from `PINCER_GOOGLE_TOKEN_JSON` (#268)
 

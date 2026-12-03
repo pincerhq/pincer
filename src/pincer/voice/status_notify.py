@@ -369,13 +369,51 @@ def final_outcome_code(completed: bool, end_code: str = "", provider_status: str
     return OUTCOME_COMPLETED if completed else OUTCOME_FAILED
 
 
-async def add_report_note(call_sid: str, text: str, *, redial_at: datetime | None = None) -> bool:
+async def set_redial_at(call_sid: str, redial_at: datetime) -> None:
+    """Store when a call is dialled again, whatever becomes of its report: the
+    report may still be coming, be on its way, or be out already.
+
+    Args:
+        call_sid: The call nobody answered.
+        redial_at: When the next attempt is due.
+    """
+    value = redial_at.astimezone(UTC).isoformat()
+    info = await ensure_tracked(call_sid)
+    if info is not None:
+        info.redial_at = value  # for an origin row that is only written with the report
+    service = await _store()
+    if service is None:
+        return
+    try:
+        await service.set_redial_at(call_sid, value)
+    except Exception:
+        logger.warning("Redial time not stored [%s]", call_sid, exc_info=True)
+
+
+def expected_redial_at(redial_at: str | None, max_call_duration_s: int) -> str | None:
+    """A stored `redial_at` while its report can still come, else None.
+
+    Pending redials live in memory, so a restart drops them and nothing clears
+    the stored time. Once the attempt would have rung and talked its longest,
+    no report is coming any more.
+    """
+    due = _utc(redial_at)
+    if due is None or datetime.now(UTC) > due + _longest_call(max_call_duration_s):
+        return None
+    return redial_at
+
+
+def _longest_call(max_call_duration_s: int) -> timedelta:
+    """From the dial to the end of the longest call, ringing included."""
+    return timedelta(seconds=max_call_duration_s + RINGING_ALLOWANCE_S)
+
+
+async def add_report_note(call_sid: str, text: str) -> bool:
     """End the call's coming final report with a note, so it reaches everyone the report does.
 
     Args:
         call_sid: The call whose report is still to come.
         text: The note.
-        redial_at: When the call is dialled again; None when it is not.
 
     Returns:
         False when no report is coming (the call is not tracked, or its report is
@@ -385,8 +423,6 @@ async def add_report_note(call_sid: str, text: str, *, redial_at: datetime | Non
     if info is None or call_sid in _finalizing or STAGE_ENDED in info.notified_stages:
         return False
     info.report_note = f"{info.report_note}\n{text}" if info.report_note else text
-    if redial_at is not None:
-        info.redial_at = redial_at.astimezone(UTC).isoformat()
     return True
 
 
@@ -504,9 +540,8 @@ async def _claim_report(call_sid: str, info: _OutboundCallInfo, outcome: str, te
     if service is None:
         return True
     now = datetime.now(UTC).isoformat()
-    redial_at = info.redial_at or None
     try:
-        if await service.complete_call_report(call_sid, outcome, text, now, redial_at):
+        if await service.complete_call_report(call_sid, outcome, text, now, info.redial_at or None):
             return True
         row = await service.get_call_origin(call_sid)
         if row is not None:
@@ -514,7 +549,7 @@ async def _claim_report(call_sid: str, info: _OutboundCallInfo, outcome: str, te
                 return False
             # The dial-time insert landed between the UPDATE and this read (a
             # call over before `make_phone_call` returned): claim it now.
-            await service.complete_call_report(call_sid, outcome, text, now, redial_at)
+            await service.complete_call_report(call_sid, outcome, text, now, info.redial_at or None)
             return True
         await service.save_call_origin(
             {
@@ -522,7 +557,7 @@ async def _claim_report(call_sid: str, info: _OutboundCallInfo, outcome: str, te
                 "report_outcome": outcome,
                 "report_text": text,
                 "reported_at": now,
-                "redial_at": redial_at,
+                "redial_at": info.redial_at or None,
             }
         )
     except Exception:
@@ -580,7 +615,7 @@ async def hydrate(max_call_duration_s: int) -> list[str]:
     service = await _store()
     if service is None:
         return []
-    cutoff = datetime.now(UTC) - timedelta(seconds=max_call_duration_s + RINGING_ALLOWANCE_S)
+    cutoff = datetime.now(UTC) - _longest_call(max_call_duration_s)
     try:
         rows = await service.list_unreported_since(cutoff.isoformat())
     except Exception:

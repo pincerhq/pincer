@@ -714,6 +714,50 @@ async def test_a_failed_write_does_not_swallow_the_cancellation(voice, monkeypat
         await dial
 
 
+async def test_a_failed_cooldown_write_does_not_unplace_a_ringing_appointment(voice, monkeypatch):
+    """Twilio accepted the call: a database error after that must not report the
+    redial as failed, or leave the live call without its appointment."""
+    from pincer.voice import safety_gates, scheduling
+
+    async def _broken(settings: Any, number: str, **kwargs: Any) -> None:
+        raise RuntimeError("database is locked")
+
+    class Accepted:
+        async def create_async(self, **kwargs: Any) -> Any:
+            return types.SimpleNamespace(sid="CA_redial")
+
+    failed: list[str] = []
+
+    async def _report(_task: Any, _settings: Any, text: str, **_kw: Any) -> None:
+        failed.append(text)
+
+    monkeypatch.setattr(safety_gates, "record_outbound_call", _broken)
+    monkeypatch.setattr(scheduling, "_report_failed_redial", _report)
+    voice.engine._rest._client = types.SimpleNamespace(calls=Accepted())
+    task = scheduling.AppointmentTask(
+        task_id="t1",
+        user_id="u1",
+        channel="telegram",
+        target_number=TARGET,
+        contact_name="Dr. Schmidt",
+        topic="checkup",
+        timeframe="",
+        duration_minutes=30,
+        language="en",
+        attempts=1,
+        routing=outbound.CallRouting(first_call_sid="CA_first"),
+    )
+
+    scheduling._schedule_redial(task, voice.settings, delay_s=0)
+    await asyncio.gather(*scheduling._retry_tasks)
+
+    assert failed == []
+    assert scheduling.get_appointment("CA_redial") is task
+    info = status_notify.get_call_info("CA_redial")
+    assert info is not None and info.first_call_sid == "CA_first"
+    scheduling.clear_appointment("CA_redial")
+
+
 async def test_a_failed_cooldown_write_still_closes_the_trace(voice, dial_outcomes, monkeypatch):
     """The cooldown is written first; if it fails, the unknown outcome is
     still recorded, or the pre-dial trace stays open as a stuck dial."""

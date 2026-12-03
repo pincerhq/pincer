@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 TOOL_NAME = "make_phone_call"
 # Dials through make_phone_call too, and its result names the call the same way.
 APPOINTMENT_TOOL_NAME = "schedule_appointment_call"
+# make_phone_call `context`: what the call is for (a tool_policy.CALL_KIND_*), set by trusted code only.
+CTX_CALL_KIND = "call_kind"
 # What every surface gets back when the daily budget is reached (Q12). The
 # dashboard maps it to 402 (api/voice._ERROR_STATUS).
 BUDGET_REFUSAL = "Error: daily budget reached, call not placed."
@@ -37,6 +39,29 @@ BUDGET_CHECK_FAILED = "Error: could not check the daily budget, call not placed.
 # it; an "Error..." result may name a SID in passing, but no report follows it.
 _CALL_SID_LINE = "Call SID: {}"
 _CALL_SID_LINE_RE = re.compile(r"^Call SID: (\S+)$", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class CallRouting:
+    """Who a call reports to, and which booking it belongs to.
+
+    The field names are the keys of make_phone_call's `context` and the keyword
+    arguments of `status_notify.register_outbound_call`.
+    """
+
+    #: The Pincer identity that asked for the call ("" for the dashboard).
+    pincer_user_id: str = ""
+    #: The chat session it was asked for in ("" for calls with no chat).
+    session_key: str = ""
+    #: On an appointment redial, the SID of the first dial ("" otherwise).
+    first_call_sid: str = ""
+
+    @classmethod
+    def from_context(cls, context: dict[str, Any]) -> CallRouting:
+        return cls(**{f.name: str(context.get(f.name) or "") for f in fields(cls)})
+
+    def as_fields(self) -> dict[str, str]:
+        return {f.name: getattr(self, f.name) for f in fields(self)}
 
 
 def placed_call_sid(result: str) -> str:
@@ -304,10 +329,7 @@ class _OutboundDial:
     #: The Pincer identity the call log names.
     logged_user: str
     channel: str
-    pincer_user_id: str
-    session_key: str
-    #: On an appointment redial, the SID of the first dial ("" otherwise).
-    first_call_sid: str
+    routing: CallRouting
     tool_grants: list[str]
     purpose: str
     instructions: str
@@ -381,7 +403,12 @@ class _OutboundDial:
         log_briefing_bound(call_sid, self.briefing)
 
         _increment_daily_count(self.user_id)
-        await self.record(call_sid)
+        try:
+            await self.record(call_sid)
+        except Exception:
+            # The phone is ringing: an error here would report the call as not
+            # placed and leave it without a thread or a report.
+            logger.exception("Placed call %s not recorded: the daily cap and the cooldown miss it", call_sid)
 
         # Sprint 13: the call joins (or starts) the thread for this matter
         # before any status update, so the thread id is already on the call row
@@ -395,7 +422,7 @@ class _OutboundDial:
             number=self.number,
             contact_name=self.target_name,
             language=self.language,
-            owner_user_id=self.pincer_user_id,
+            owner_user_id=self.routing.pincer_user_id,
         )
 
         # T1.5: live status updates back to the initiating user (max 3/call)
@@ -410,10 +437,8 @@ class _OutboundDial:
             language=self.language,
             target_name=self.target_name,
             instructions=self.instructions,
-            pincer_user_id=self.pincer_user_id,
-            session_key=self.session_key,
-            first_call_sid=self.first_call_sid,
             tool_grants=self.tool_grants,
+            **self.routing.as_fields(),
         )
         return finished
 
@@ -542,7 +567,8 @@ async def make_phone_call(
     # Issue #252: grants are owner authority, and only a real Pincer identity
     # holds it (demo, dashboard, canary and context-less calls stay `remote`,
     # where a grant would be silently ignored) — so refuse instead of dropping.
-    owner_identity = str(ctx.get("pincer_user_id") or "")
+    routing = CallRouting.from_context(ctx)
+    owner_identity = routing.pincer_user_id
     # The call log and the audit trail name the Pincer identity when there is
     # one, so `profile_id` resolves and the rows follow a rename; `user_id` is
     # the channel's own id (Telegram `12345`), which names no profile.
@@ -657,10 +683,10 @@ async def make_phone_call(
                     META_OWNER_CHANNEL: str(ctx.get("channel", "") or ""),
                     META_OWNER_GRANTS: tool_grants,
                     META_OWNER_PINCER_ID: owner_identity,
-                    META_OWNER_SESSION: str(ctx.get("session_key") or ""),
+                    META_OWNER_SESSION: routing.session_key,
                 }
-            if ctx.get("call_kind"):
-                call_meta[META_CALL_KIND] = str(ctx["call_kind"])
+            if ctx.get(CTX_CALL_KIND):
+                call_meta[META_CALL_KIND] = str(ctx[CTX_CALL_KIND])
             pre_state = await engine.register_pending_outbound(
                 briefing, validated, language=call_language, instructions=briefing.instructions, metadata=call_meta
             )
@@ -709,9 +735,7 @@ async def make_phone_call(
             user_id=user_id,
             logged_user=logged_user,
             channel=ctx.get("channel", ""),
-            pincer_user_id=str(ctx.get("pincer_user_id") or ""),
-            session_key=str(ctx.get("session_key") or ""),
-            first_call_sid=str(ctx.get("first_call_sid") or ""),
+            routing=routing,
             tool_grants=tool_grants,
             purpose=purpose,
             instructions=str(instructions or "").strip(),

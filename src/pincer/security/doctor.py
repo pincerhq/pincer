@@ -877,6 +877,9 @@ class SecurityDoctor:
         kind and assert no Tier X tool is in it. FAIL (critical) if one is."""
         settings = self._cfg(cfg)
         from pincer.voice.tool_policy import (
+            CALL_KIND_APPOINTMENT,
+            CALL_KIND_GENERIC,
+            CALL_KIND_RECEPTIONIST,
             CALLER_GUEST,
             CALLER_USER,
             PRINCIPAL_OWNER,
@@ -898,10 +901,10 @@ class SecurityDoctor:
         probe_names |= set(match_tool_patterns(guest_list)) | set(split_csv(guest_list))
         schemas = [{"name": name} for name in sorted(probe_names)]
 
-        probes = [("receptionist", "inbound", CALLER_GUEST)]
-        probes += [("appointment", direction, CALLER_GUEST) for direction in ("outbound", "inbound")]
+        probes = [(CALL_KIND_RECEPTIONIST, "inbound", CALLER_GUEST)]
+        probes += [(CALL_KIND_APPOINTMENT, direction, CALLER_GUEST) for direction in ("outbound", "inbound")]
         probes += [
-            ("generic", direction, caller)
+            (CALL_KIND_GENERIC, direction, caller)
             for caller in (CALLER_USER, CALLER_GUEST)
             for direction in ("outbound", "inbound")
         ]

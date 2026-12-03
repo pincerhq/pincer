@@ -215,6 +215,8 @@ META_OWNER_SESSION = "owner_session_key"
 # appointment scope, not a generic call with the owner's authority.
 META_CALL_KIND = "call_kind"
 CALL_KIND_APPOINTMENT = "appointment"
+CALL_KIND_RECEPTIONIST = "receptionist"
+CALL_KIND_GENERIC = "generic"
 # The callee's identity on an outbound call (a confirmed phone), and whether
 # it is the identity that placed the call: the owner calling their own phone
 # keeps the full R/W scope; any other registered callee gets the owner's
@@ -364,7 +366,7 @@ def max_writes_per_call(settings: Any) -> int:
 def allowed_tools_for_call(
     settings: Any,
     *,
-    kind: str = "generic",
+    kind: str = CALL_KIND_GENERIC,
     direction: str = "outbound",
     caller_class: str = CALLER_GUEST,
     principal: str = PRINCIPAL_REMOTE,
@@ -373,8 +375,8 @@ def allowed_tools_for_call(
 ) -> frozenset[str]:
     """The call's tool scope, computed once at call creation.
 
-    ``kind``: ``"receptionist"`` (Sprint 12 inbound line), ``"appointment"``
-    (Sprint 6 scheduling call) or ``"generic"`` (make_phone_call / inbound).
+    ``kind``: a ``CALL_KIND_*``: receptionist (Sprint 12 inbound line), appointment
+    (Sprint 6 scheduling call) or generic (make_phone_call / inbound).
     Receptionist and appointment calls have fixed sets. On a generic call a
     registered ``user`` gets every R+W tool; a guest gets the default generic
     set (without ``CALL_OPT_IN_TOOLS``), or — when ``PINCER_VOICE_GUESTS_TOOLS_ALLOWED`` is set — exactly the
@@ -388,10 +390,10 @@ def allowed_tools_for_call(
     ``PINCER_VOICE_GUESTS_TOOLS_ALLOWED`` does not apply to it, and the
     grants never apply to any other kind of call.
     """
-    if kind == "receptionist":
+    if kind == CALL_KIND_RECEPTIONIST:
         # Fixed by spec; the guest list does NOT widen the public line.
         return frozenset(name for name in INBOUND_RECEPTIONIST_TOOLS if tier_of(name) != TIER_X)
-    if kind == "appointment":
+    if kind == CALL_KIND_APPOINTMENT:
         scope = set(APPOINTMENT_CALL_TOOLS)
     elif principal == PRINCIPAL_OWNER and not str(direction).lower().endswith("inbound"):
         # Checked BEFORE the registered-caller branch: on a call the owner
