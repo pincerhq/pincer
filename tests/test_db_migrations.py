@@ -2797,6 +2797,45 @@ def test_a_failed_sqlite_downgrade_rolls_back_whole_and_can_be_retried(migration
     command.downgrade(cfg, "0033")
 
 
+@pytest.mark.parametrize(
+    ("step", "start", "target"), [("add_column", "0037", "0038"), ("drop_column", "0038", "0037")], ids=["up", "down"]
+)
+def test_a_failed_sqlite_0038_rolls_back_whole_and_can_be_retried(
+    migration_url, tmp_path, monkeypatch, step, start, target
+):
+    """Both directions change two columns: a failure on the second must not keep the first."""
+    if not migration_url.startswith("sqlite"):
+        pytest.skip("Postgres DDL is transactional")
+    from alembic import op
+
+    cfg = _config(migration_url, tmp_path)
+    command.upgrade(cfg, start)
+    move = command.upgrade if target > start else command.downgrade
+
+    def columns() -> set[str]:
+        with _connect(migration_url) as conn:
+            return {row[1] for row in conn.execute(sa.text("PRAGMA table_info(pincer_call_origins)"))}
+
+    before = columns()
+    real, calls = getattr(op, step), 0
+
+    def fail_second(*args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("fails part-way")
+        real(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(op, step, fail_second)
+        with pytest.raises(RuntimeError, match="part-way"):
+            move(cfg, target)
+    assert columns() == before
+
+    move(cfg, target)
+    assert columns() != before
+
+
 def test_0034_downgrade_drops_and_logs_photos_whose_session_is_gone(migration_url, tmp_path, caplog):
     if not migration_url.startswith("sqlite"):
         pytest.skip("Postgres enforces the CASCADE: no such photo can exist")

@@ -714,6 +714,60 @@ async def test_a_failed_write_does_not_swallow_the_cancellation(voice, monkeypat
         await dial
 
 
+async def _redial(voice: Any, monkeypatch: Any, language: str = "en") -> tuple[Any, list[tuple[str, str]]]:
+    """Run an appointment redial through the real make_phone_call: the booking,
+    and the (text, outcome) reported when the redial became no tracked call."""
+    from pincer.voice import scheduling
+
+    failed: list[tuple[str, str]] = []
+
+    async def _report(_task: Any, _settings: Any, text: str, outcome: str, **_kw: Any) -> None:
+        failed.append((text, outcome))
+
+    monkeypatch.setattr(scheduling, "_report_failed_redial", _report)
+    task = scheduling.AppointmentTask(
+        task_id="t1",
+        user_id="u1",
+        channel="telegram",
+        target_number=TARGET,
+        contact_name="Dr. Schmidt",
+        topic="checkup",
+        timeframe="",
+        duration_minutes=30,
+        language=language,
+        attempts=1,
+        routing=outbound.CallRouting(first_call_sid="CA_first"),
+    )
+    scheduling._schedule_redial(task, voice.settings, delay_s=0)
+    await asyncio.gather(*scheduling._retry_tasks)
+    return task, failed
+
+
+@pytest.mark.parametrize(
+    ("language", "status", "said", "outcome"),
+    [
+        ("en", "busy", "ended before a conversation started (the line was busy).", "busy"),
+        ("de", "no-answer", "bevor ein Gespräch zustande kam (keine Antwort).", "no-answer"),
+        ("en", "completed", "ended before a conversation started.", "failed"),
+        ("en", "", "It is unclear whether the retry call to Dr. Schmidt went through", "failed"),
+        ("uk", "", "Невідомо, чи відбувся повторний дзвінок до Dr. Schmidt", "failed"),
+    ],
+)
+async def test_an_unbound_redial_is_reported_in_words_for_the_user(voice, monkeypatch, language, status, said, outcome):
+    """The call was over before Twilio confirmed it, or never confirmed (no
+    status): the tool's result speaks to the agent and must not be passed on."""
+    from datetime import UTC, datetime
+
+    listed = [types.SimpleNamespace(sid="CA_done", status=status, date_created=datetime.now(UTC))] if status else []
+    voice.engine._rest._client = types.SimpleNamespace(calls=_TimedOutCalls(listed))
+
+    _task, ((text, code),) = await _redial(voice, monkeypatch, language)
+
+    assert said in text and code == outcome
+    for internal in ("Error", "CA_done", TARGET, "check the call log"):
+        assert internal not in text
+
+
 async def test_a_failed_cooldown_write_does_not_unplace_a_ringing_appointment(voice, monkeypatch):
     """Twilio accepted the call: a database error after that must not report the
     redial as failed, or leave the live call without its appointment."""
@@ -726,30 +780,9 @@ async def test_a_failed_cooldown_write_does_not_unplace_a_ringing_appointment(vo
         async def create_async(self, **kwargs: Any) -> Any:
             return types.SimpleNamespace(sid="CA_redial")
 
-    failed: list[str] = []
-
-    async def _report(_task: Any, _settings: Any, text: str, **_kw: Any) -> None:
-        failed.append(text)
-
     monkeypatch.setattr(safety_gates, "record_outbound_call", _broken)
-    monkeypatch.setattr(scheduling, "_report_failed_redial", _report)
     voice.engine._rest._client = types.SimpleNamespace(calls=Accepted())
-    task = scheduling.AppointmentTask(
-        task_id="t1",
-        user_id="u1",
-        channel="telegram",
-        target_number=TARGET,
-        contact_name="Dr. Schmidt",
-        topic="checkup",
-        timeframe="",
-        duration_minutes=30,
-        language="en",
-        attempts=1,
-        routing=outbound.CallRouting(first_call_sid="CA_first"),
-    )
-
-    scheduling._schedule_redial(task, voice.settings, delay_s=0)
-    await asyncio.gather(*scheduling._retry_tasks)
+    task, failed = await _redial(voice, monkeypatch)
 
     assert failed == []
     assert scheduling.get_appointment("CA_redial") is task

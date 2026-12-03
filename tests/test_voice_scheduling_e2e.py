@@ -452,7 +452,7 @@ class TestRedialReports:
 
         (row,) = await reports()
         assert (row["report_outcome"], row["first_call_sid"], row["redial_at"]) == ("failed", "CA1", None)
-        assert reason in row["report_text"]
+        assert reason in row["report_text"] and "Error" not in row["report_text"]
         assert "database is locked" not in row["report_text"]
         assert (await booking_breakdown(settings)).get("unreachable") == 1
 

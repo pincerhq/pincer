@@ -221,7 +221,8 @@ An appointment call nobody answers is redialled (`PINCER_VOICE_RETRY_ATTEMPTS`,
   effort: pending redials are kept in memory, so a restart drops them. The field turns `null` once the
   attempt could no longer be ringing or talking (`PINCER_VOICE_MAX_CALL_DURATION` plus 10 minutes).
 - A redial that failed before it became a call (quiet hours, daily limit, a Twilio error) is reported
-  as `failed`, under an id of its own instead of a Twilio SID, and counts as an unreachable booking.
+  under an id of its own instead of a Twilio SID, and counts as an unreachable booking. Its outcome is
+  `failed`, or Twilio's status (`busy`, `no-answer`) for a call that was over before Twilio confirmed it.
 
 ### Live-PSTN release checklist (5 manual calls)
 

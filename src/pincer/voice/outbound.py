@@ -41,6 +41,29 @@ _CALL_SID_LINE = "Call SID: {}"
 _CALL_SID_LINE_RE = re.compile(r"^Call SID: (\S+)$", re.MULTILINE)
 
 
+# The results of a dial that was never bound: over before Twilio confirmed it,
+# or never confirmed. They speak to the agent; a notice to the user tells them
+# apart with the two functions below and words them itself.
+_ENDED_DIAL = "Error: the call to {number} was placed ({call_sid}) but already ended: {status}."
+_ENDED_DIAL_RE = re.compile(r"^Error: the call to \S+ was placed \(\S+\) but already ended: (\S+)\.$")
+_UNCONFIRMED_DIAL_START = "Error: Twilio did not confirm the call to "
+_UNCONFIRMED_DIAL = (
+    _UNCONFIRMED_DIAL_START + "{number}, and it may still be ringing. "
+    "Do not call again right away; check the call log first."
+)
+
+
+def ended_dial_status(result: str) -> str:
+    """Twilio's status of a call that was over before its dial was confirmed, or "" for any other result."""
+    match = _ENDED_DIAL_RE.match(result)
+    return match.group(1) if match else ""
+
+
+def is_unconfirmed_dial(result: str) -> bool:
+    """Whether a make_phone_call result says Twilio never confirmed the call: it may have rung."""
+    return result.startswith(_UNCONFIRMED_DIAL_START)
+
+
 @dataclass(frozen=True)
 class CallRouting:
     """Who a call reports to, and which booking it belongs to.
@@ -818,9 +841,7 @@ async def make_phone_call(
                     "Outbound dial to %s unconfirmed; placed as %s but already ended (%s)", validated, found_sid, status
                 )
                 await dial.settle_unbound(ended_sid=found_sid, ended_status=status)
-                return (
-                    f"Error: the call to {validated} was placed ({found_sid}) but already ended: {status or 'unknown'}."
-                )
+                return _ENDED_DIAL.format(number=validated, call_sid=found_sid, status=status or "unknown")
 
         if not call_sid:
             logger.warning(
@@ -828,10 +849,7 @@ async def make_phone_call(
             )
             # A relay setup for an unbriefed outbound call is hung up.
             await dial.settle_unbound(unknown_error=dial_error)
-            return (
-                f"Error: Twilio did not confirm the call to {validated}, and it may still "
-                "be ringing. Do not call again right away; check the call log first."
-            )
+            return _UNCONFIRMED_DIAL.format(number=validated)
 
         finished = await _shielded(dial.bind_placed_call(call_sid))
         if finished:
