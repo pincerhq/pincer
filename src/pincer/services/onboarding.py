@@ -16,11 +16,37 @@ if TYPE_CHECKING:
 # (database url, user id, channel) pairs known to be done with onboarding, so
 # their turns read nothing. Done is final, short of a rename (`forget_user`).
 _COMPLETED_CACHE_SIZE = 4096
+# Pairs whose reads are failing (`_failed_reads`).
+_FAILED_READS_SIZE = 4096
 
 _completed: OrderedDict[tuple[str | None, str, str], None] = OrderedDict()
 
 
+@dataclass(frozen=True, slots=True)
+class FailedReadsRule:
+    """When failed reads of a user's messages pause reading, in seconds."""
+
+    max_failures: int  # this many in a row pause it
+    pause_s: float  # for this long after the last one
+    run_s: float  # a failure this old is no longer part of the run; longer than `pause_s`
+
+
+@dataclass(slots=True)
+class _FailedReads:
+    """A run of failed reads; times are monotonic."""
+
+    failures: int = 0
+    failed_at: float = 0.0
+    retried_at: float | None = None  # when the read trying again after a pause began, while it runs
+
+
+# Process-wide and never stored: a restart or another process only costs a few
+# more failing calls.
+_failed_reads: OrderedDict[tuple[str | None, str, str], _FailedReads] = OrderedDict()
+
+
 def _remember_completed(url: str | None, user_id: str, channel: str) -> None:
+    _failed_reads.pop((url, user_id, channel), None)
     _completed[(url, user_id, channel)] = None
     _completed.move_to_end((url, user_id, channel))
     while len(_completed) > _COMPLETED_CACHE_SIZE:
@@ -28,17 +54,20 @@ def _remember_completed(url: str | None, user_id: str, channel: str) -> None:
 
 
 def forget_user(url: str | None, user_id: str) -> None:
-    """Drop a user's cached pairs (an identity rename moves or merges their rows).
+    """Drop a user's cached pairs and failed reads (an identity rename moves or merges their rows).
 
     Only this process's cache: a rename made by another process reaches it
     when that process restarts.
     """
     for key in [key for key in _completed if key[0] == url and key[1] == user_id]:
         del _completed[key]
+    for key in [key for key in _failed_reads if key[0] == url and key[1] == user_id]:
+        del _failed_reads[key]
 
 
 def _reset_for_tests() -> None:
     _completed.clear()
+    _failed_reads.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +86,51 @@ class OnboardingService(DatabaseService):
             return False
         _completed.move_to_end(key)
         return True
+
+    def begin_read(self, user_id: str, channel: str, *, now: float, rule: FailedReadsRule) -> bool:
+        """Whether a message may be read now, at monotonic time `now`; False while reads are paused.
+
+        Once the pause is over, the first caller gets the one read that tries
+        again, and the others stay paused until it ends. Pass the same `now` as
+        `started` to the method that ends the read.
+        """
+        run = _failed_reads.get((self._url, user_id, channel))
+        if run is None or run.failures < rule.max_failures or now - run.failed_at >= rule.run_s:
+            return True
+        if now - (run.failed_at if run.retried_at is None else run.retried_at) < rule.pause_s:
+            return False
+        run.retried_at = now
+        return True
+
+    def fail_read(self, user_id: str, channel: str, *, started: float, now: float, rule: FailedReadsRule) -> bool:
+        """Count a read whose extraction call failed; True when reads are now
+        paused. A read begun `run_s` or more after the last failure starts a new run."""
+        key = (self._url, user_id, channel)
+        run = _failed_reads.get(key)
+        if run is None or started - run.failed_at >= rule.run_s:
+            run = _failed_reads[key] = _FailedReads()
+        run.failures += 1
+        run.failed_at = now
+        run.retried_at = None
+        _failed_reads.move_to_end(key)
+        while len(_failed_reads) > _FAILED_READS_SIZE:
+            _failed_reads.popitem(last=False)
+        return run.failures >= rule.max_failures
+
+    def pass_read(self, user_id: str, channel: str, *, started: float) -> None:
+        """An extraction call went through: the run of failures is over, unless
+        one of them came after this read began."""
+        key = (self._url, user_id, channel)
+        run = _failed_reads.get(key)
+        if run is not None and run.failed_at <= started:
+            del _failed_reads[key]
+
+    def abandon_read(self, user_id: str, channel: str, *, started: float) -> None:
+        """A read ended with nothing learned: if it was the one trying again
+        after a pause, the next message may."""
+        run = _failed_reads.get((self._url, user_id, channel))
+        if run is not None and run.retried_at == started:
+            run.retried_at = None
 
     async def get(self, user_id: str, channel: str) -> OnboardingRecord | None:
         async with session_scope(self._url) as session:

@@ -59,6 +59,7 @@ from pincer.memory.base import (
     PINCER_MEMORY_USER_REQUEST_PREFIX,
 )
 from pincer.memory.profile import get_preferred_language
+from pincer.services.onboarding import FailedReadsRule
 from pincer.tools.approval import asks_for_consent, consent_flags_set
 from pincer.tools.builtin.language_pref import TOOL_NAME as LANGUAGE_TOOL_NAME
 from pincer.tools.path_sandbox import SandboxDenied
@@ -180,6 +181,14 @@ _CALL_PLACED_THEN_FAILED_TEXT = (
 # close it too.
 _ONBOARDING_ANSWER_WINDOW_S = 24 * 60 * 60
 _ONBOARDING_MAX_EMPTY_REPLIES = 2
+# Within the window, three failed extraction calls in a row pause reading for an
+# hour: each one delays the turn it belongs to (issue #279). Failures two hours
+# apart are separate incidents; a retry failing within an hour of a pause's end
+# still belongs to its run, and pauses again.
+_ONBOARDING_FAILED_READS = FailedReadsRule(max_failures=3, pause_s=60 * 60, run_s=2 * 60 * 60)
+# A turn cancelled after waiting this long for the extraction counts as a failed
+# one; a healthy call takes a few seconds.
+_ONBOARDING_SLOW_READ_S = 15
 # Output room for the onboarding answer extraction: a model that thinks spends
 # tokens before the JSON (issue #345, Q17)
 _ONBOARDING_EXTRACTION_MAX_TOKENS = 1024
@@ -2758,7 +2767,25 @@ class Agent:
         gate as expired instead.
 
         A failed extraction call is not a reply at all. Within the window it
-        leaves the gate as it was. After it, the failure is counted in
+        leaves the gate as it was, but a run of them pauses reading
+        (`_ONBOARDING_FAILED_READS`), so an outage does not delay every turn.
+        One read is then tried, and its failure pauses again. Turns already
+        past the check when the pause starts still finish their calls.
+
+        A message sent during a pause is not read later, and the reply does not
+        say so: only the extraction could tell an answer from a task, so the
+        notice would go out on every message. The first message after the
+        question is never paused, and the conversation and its exchange memory
+        keep an unread answer.
+
+        A turn cancelled during the call (a web client that went away) says
+        nothing about the provider, unless it had already waited
+        `_ONBOARDING_SLOW_READ_S`: a client giving up on a call stuck in
+        retries must count, or an outage would never pause reading for it.
+        That is for the pause only. After the window a counted failure closes
+        the gate for good, so a cancelled read never counts there.
+
+        After the window nothing is paused: the failure is counted in
         `attempts` with the empty replies, and the gate closes as expired at
         `_ONBOARDING_MAX_EMPTY_REPLIES`: a failing extractor costs a user a
         bounded number of extra calls, and a transient outage still drops no
@@ -2773,6 +2800,14 @@ class Agent:
         use_case: str | None = None
         language: str | None = None
 
+        reads = self._sessions.onboarding
+        started = time.monotonic()
+        if not onboarding.last_chance and not reads.begin_read(
+            user_id, channel, now=started, rule=_ONBOARDING_FAILED_READS
+        ):
+            logger.debug("onboarding.read_paused user=%s channel=%s", user_id, channel)
+            return
+
         try:
             extraction_msg = LLMMessage(
                 role=MessageRole.USER,
@@ -2786,6 +2821,21 @@ class Agent:
                 thinking=STRUCTURED_CALL_THINKING,
                 pinned=True,
             )
+        except asyncio.CancelledError:
+            if not onboarding.last_chance:
+                now = time.monotonic()
+                if now - started >= _ONBOARDING_SLOW_READ_S:
+                    paused = reads.fail_read(user_id, channel, started=started, now=now, rule=_ONBOARDING_FAILED_READS)
+                    logger.warning(
+                        "Onboarding extraction cancelled after %.0fs; paused=%s user=%s channel=%s",
+                        now - started,
+                        paused,
+                        user_id,
+                        channel,
+                    )
+                else:
+                    reads.abandon_read(user_id, channel, started=started)
+            raise
         except Exception as e:
             if onboarding.last_chance:
                 closed = await self._sessions.onboarding.record_failed_late_read(
@@ -2799,8 +2849,18 @@ class Agent:
                     e,
                 )
                 return
-            logger.warning("Onboarding extraction failed; the gate is left as it was: %s", e)
+            paused = reads.fail_read(
+                user_id, channel, started=started, now=time.monotonic(), rule=_ONBOARDING_FAILED_READS
+            )
+            logger.warning(
+                "Onboarding extraction failed; the gate is left open: paused=%s user=%s channel=%s: %s",
+                paused,
+                user_id,
+                channel,
+                e,
+            )
             return
+        reads.pass_read(user_id, channel, started=started)
         await self._record_cost(response, None)
         data = _safe_json_loads(response.content or "")
         if isinstance(data, dict) and data.get("answers_question") is True:

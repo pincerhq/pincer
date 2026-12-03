@@ -15,7 +15,7 @@ from pincer.repositories.identity import profile_owned
 from pincer.repositories.sessions import SessionRepository
 from pincer.services import onboarding as onboarding_module
 from pincer.services.identity import IdentityService
-from pincer.services.onboarding import OnboardingService
+from pincer.services.onboarding import FailedReadsRule, OnboardingService
 from pincer.services.sessions import SessionService
 
 _TABLES = [
@@ -30,6 +30,7 @@ _TABLES = [
 ]
 
 _CONVERSATION = "22222222-2222-4222-8222-222222222222"
+_RULE = FailedReadsRule(max_failures=3, pause_s=60.0, run_s=120.0)
 
 
 @pytest.fixture
@@ -54,6 +55,14 @@ async def _store_session(
         created_at=from_epoch_seconds(created_at),
         updated_at=from_epoch_seconds(created_at),
     )
+
+
+def _fail(service: OnboardingService, *times: float, user_id: str = "u") -> bool:
+    """Reads that began and failed at ``times``; whether the last one paused reading."""
+    paused = False
+    for at in times:
+        paused = service.fail_read(user_id, "web", started=at, now=at, rule=_RULE)
+    return paused
 
 
 async def test_an_unknown_user_has_no_record(url):
@@ -409,3 +418,77 @@ async def test_merging_keeps_the_target_s_onboarding(url):
     assert record is not None
     assert (record.asked_session_id, record.completed_at) == ("web:alice", 6.0)
     assert await onboarding.get("usr_hash", "web") is None
+
+
+@pytest.mark.parametrize("ending", ["rename", "close"])
+async def test_a_rename_or_a_closed_gate_drops_the_failed_reads(url, ending):
+    service = OnboardingService(url)
+    for user_id in ("u", "other"):
+        _fail(service, 10.0, 11.0, 12.0, user_id=user_id)
+
+    if ending == "rename":
+        onboarding_module.forget_user(url, "u")
+    else:
+        await service.complete_answer("u", "web", now=20.0)
+
+    assert service.begin_read("u", "web", now=13.0, rule=_RULE)
+    assert not service.begin_read("other", "web", now=13.0, rule=_RULE)
+
+
+def test_failures_far_apart_do_not_pause():
+    service = OnboardingService(None)
+    assert not _fail(service, 0.0, 1.0)
+    assert not _fail(service, 1.0 + _RULE.run_s)  # a new run
+    assert service.begin_read("u", "web", now=122.0, rule=_RULE)
+    assert _fail(service, 122.0, 123.0)
+
+
+def test_an_old_pause_does_not_make_one_new_failure_pause():
+    service = OnboardingService(None)
+    assert _fail(service, 0.0, 1.0, 2.0)
+    assert service.begin_read("u", "web", now=2.0 + _RULE.run_s, rule=_RULE)
+    assert not _fail(service, 2.0 + _RULE.run_s)
+
+
+def test_one_of_the_turns_at_once_tries_again_after_a_pause():
+    service = OnboardingService(None)
+    _fail(service, 0.0, 1.0, 2.0)
+    assert [service.begin_read("u", "web", now=at, rule=_RULE) for at in (61.0, 62.0, 62.5, 63.0)] == [
+        False,
+        True,
+        False,
+        False,
+    ]
+    # Its failure pauses again, from when it failed
+    assert service.fail_read("u", "web", started=62.0, now=90.0, rule=_RULE)
+    assert not service.begin_read("u", "web", now=149.0, rule=_RULE)
+    # and its success ends the run
+    assert service.begin_read("u", "web", now=150.0, rule=_RULE)
+    service.pass_read("u", "web", started=150.0)
+    assert service.begin_read("u", "web", now=151.0, rule=_RULE)
+    assert service.begin_read("u", "web", now=151.0, rule=_RULE)
+
+
+def test_a_retry_still_running_holds_back_no_read_once_the_run_is_old():
+    service = OnboardingService(None)
+    _fail(service, 0.0, 1.0, 2.0)
+    run_ends = 2.0 + _RULE.run_s
+    assert service.begin_read("u", "web", now=run_ends - 10.0, rule=_RULE)  # the retry, which never ends
+    assert not service.begin_read("u", "web", now=run_ends - 1.0, rule=_RULE)
+
+    assert [service.begin_read("u", "web", now=run_ends + at, rule=_RULE) for at in (0.0, 1.0)] == [True, True]
+
+
+def test_a_read_begun_before_the_failures_does_not_end_their_run():
+    service = OnboardingService(None)
+    _fail(service, 1.0, 2.0, 3.0)
+    service.pass_read("u", "web", started=0.0)
+    assert not service.begin_read("u", "web", now=4.0, rule=_RULE)
+
+
+def test_the_failed_reads_are_bounded(monkeypatch):
+    monkeypatch.setattr(onboarding_module, "_FAILED_READS_SIZE", 2)
+    service = OnboardingService(None)
+    for user_id in ("a", "b", "c"):
+        _fail(service, 0.0, 1.0, 2.0, user_id=user_id)
+    assert [service.begin_read(u, "web", now=3.0, rule=_RULE) for u in ("a", "b", "c")] == [True, False, False]
