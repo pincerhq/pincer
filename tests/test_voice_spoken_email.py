@@ -74,7 +74,9 @@ def test_lookalike_letters_are_no_address():
     assert found is not None and not found.certain and not found.address
 
 
-@pytest.mark.parametrize("text", ["Ja, o.k.", "O.K.", "Ja.", "Ja, genau, danke", "Yes, that's right", "Так, правильно"])
+@pytest.mark.parametrize(
+    "text", ["Richtig, ne?", "Ja, o.k.", "O.K.", "Ja.", "Ja, genau, danke", "Yes, that's right", "Так, правильно"]
+)
 def test_clean_yes(text):
     assert spoken_email.is_clean_yes(text)
 
@@ -101,7 +103,9 @@ def test_unclear_reply(text):
     assert spoken_email.is_unclear(text) and not spoken_email.is_clean_yes(text)
 
 
-@pytest.mark.parametrize("text", ["Nein", "Ні", "Ja", "Da fehlt was", "mit ue", "max at web punkt de"])
+@pytest.mark.parametrize(
+    "text", ["Nein", "Ne", "Ні", "Нет", "Неправда", "Ja", "Da fehlt was", "mit ue", "max at web punkt de"]
+)
 def test_not_an_unclear_reply(text):
     assert not spoken_email.is_unclear(text)
 
@@ -112,6 +116,18 @@ def test_the_parser_understands_every_symbol_a_read_back_says(language):
     names = spoken_email.spell_email(address, language)
     found = spoken_email.parse(names)
     assert found is not None and (found.address, found.certain) == (address, True)
+
+
+@pytest.mark.parametrize("text", ["Kein Problem, M A X", "No problem, M A X", "Nee, warte, M A X", "No wait: M A X"])
+def test_a_polite_opening_is_no_refusal(text):
+    assert not spoken_email.declines(text)
+    found = spoken_email.parse(text)
+    assert found is not None and found.so_far == "max"
+
+
+@pytest.mark.parametrize("text", ["Nein danke", "Ne, danke", "No problem, but no thanks", "Нет, спасибо", "Не треба"])
+def test_declines(text):
+    assert spoken_email.declines(text)
 
 
 def test_spell_email():
@@ -184,6 +200,14 @@ def test_dialog_a_time_is_no_address(text):
         "Яка ваша електронна адреса?",
         "Продиктуйте, будь ласка, вашу електронну пошту.",
         "Який у вас імейл?",
+        "What email should I send the invite to?",
+        "Do you have an email I can send the invitation to?",
+        "Wie lautet Ihre Mail?",
+        "An welche E-Mail möchten Sie die Einladung bekommen?",
+        "Скажіть вашу пошту.",
+        "На яку пошту надіслати запрошення?",
+        "What's your email address? You can spell it.",
+        "Dann brauche ich Ihre Mailadresse. Können Sie die bitte buchstabieren?",
     ],
 )
 def test_asks_for_email(said):
@@ -199,6 +223,13 @@ def test_asks_for_email(said):
         "Ich schicke Ihnen eine E-Mail. Wann passt es Ihnen?",
         "Haben Sie meine E-Mail bekommen?",
         "Wie ist Ihre Adresse?",
+        "Thanks, I have your email address. Could you spell your last name?",
+        "I have your email address. Please spell your last name.",
+        "I have your email address. And what was your name? Could you spell it?",
+        "Danke, Ihre E-Mail-Adresse habe ich. Können Sie Ihren Nachnamen buchstabieren?",
+        "Дякую, вашу електронну адресу я маю. Продиктуйте, будь ласка, ваше прізвище.",
+        "I need to check my email first.",
+        "Вам зручно отримати це Новою поштою?",
         "Яка ваша адреса?",
         "Яка ваша поштова адреса?",
         "Я надішлю вам імейл. О котрій вам зручно?",
@@ -255,10 +286,26 @@ def test_a_longer_trusted_address_does_not_vouch_for_its_tail():
         ("müller@x.de", "", ["müller@x.de"]),  # not "mü": the whole address goes
         ("die anna@x.de-Adresse", "die -Adresse", ["anna@x.de"]),
         ("...anna@x.de", "", ["anna@x.de"]),
+        ("'anna@x.de'", "", ["anna@x.de"]),
+        ("'joanna@x.de'", "'joanna@x.de'", []),
+        ("joanna@x.de/anna@x.de", "joanna@x.de/", ["anna@x.de"]),
+        ("joanna@x.de_anna@x.de", "joanna@x.de", ["_anna@x.de"]),
     ],
 )
 def test_strip_unconfirmed_takes_whole_addresses(value, kept, removed):
     assert call_emails.strip_unconfirmed(value, frozenset({"joanna@x.de"})) == (kept, removed)
+
+
+@pytest.mark.parametrize("text", ["'ann@x.de'", "`ann@x.de`", "**ann@x.de**", '"ann@x.de"', "(ann@x.de)"])
+def test_quotes_and_markdown_are_not_part_of_an_address(text):
+    assert call_emails.mark_unconfirmed(text, frozenset({"ann@x.de"}), "(?)") == text
+    assert "(?)" in call_emails.mark_unconfirmed(text, frozenset(), "(?)")
+
+
+def test_a_lookalike_of_a_confirmed_address_is_not_confirmed():
+    kelvin, trusted = "\u212aelvin@x.de", frozenset({"kelvin@x.de"})
+    assert call_emails.strip_unconfirmed({"to": kelvin}, trusted) == ({"to": ""}, ["kelvin@x.de"])
+    assert call_emails.mark_unconfirmed(kelvin, trusted, "(?)") == f"{kelvin} (?)"
 
 
 def test_drafts_lose_unconfirmed_addresses():

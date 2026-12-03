@@ -48,9 +48,23 @@ _EMAIL_NOUN_RE = re.compile(
     r"|\b(?:імейл|емейл)|\bваш\w* e-?mail\b",
     re.IGNORECASE,
 )
+# Any mention of email, for a sentence that asks for something …
+_EMAIL_WORD_RE = re.compile(r"\be-?mails?\b|\bmail\b|\bпошт", re.IGNORECASE)
+# … unless it is about a message, or about the post.
+_MESSAGE_RE = re.compile(
+    r"\b(?:my|our|meine|unsere|got|get|received?|read|seen|bekommen|erhalten|angekommen|gelesen|"
+    r"мо[юяєї]\w*|наш\w*|отрима\w*|нов\w+ пошт\w*|поштов\w*)\b",
+    re.IGNORECASE,
+)
 _SPELL_RE = re.compile(r"\b(?:spell|dictate|buchstabier|diktier|продикту|по літерах|по буквах)", re.IGNORECASE)
 _REQUEST_RE = re.compile(
-    r"\b(?:need|give me|tell me|brauche|benötige|nennen|geben sie|gib mir|sagen sie|sag mir|потріб|назв|скаж)",
+    r"\b(?:need(?! to)|give me|tell me|brauche|benötige|nennen|geben sie|gib mir|sagen sie|sag mir|потріб|назв|скаж)",
+    re.IGNORECASE,
+)
+# Something else to spell. "Could you spell it?" has none and means what came before.
+_OTHER_NOUN_RE = re.compile(
+    r"\b(?:your|the|ihren?|deinen?|den|ваш\w*) (?!address|adresse|адрес)\w+"
+    r"|name|\b(?:street|straße|company|firma|ім['’]я|прізвищ|вулиц)",
     re.IGNORECASE,
 )
 _SENTENCE_RE = re.compile(r"[^.!?]+[.!?]*")
@@ -113,10 +127,12 @@ def strip_unconfirmed(value: Any, trusted: frozenset[str]) -> tuple[Any, list[st
         item = spoken_email.replace_addresses(item, _drop)
         if len(removed) == before:
             return item
+        if not re.search(r"\w", item):  # only the quotes around it are left
+            return ""
         return re.sub(r"\s*,(?:\s*,)+\s*", ", ", re.sub(r"\s*<>", "", item)).strip(" ,;")
 
     def _drop(address: str, written: str) -> str:
-        if address in trusted:
+        if _is_trusted(address, written, trusted):
             return written
         removed.append(address)
         return ""
@@ -124,9 +140,16 @@ def strip_unconfirmed(value: Any, trusted: frozenset[str]) -> tuple[Any, list[st
     return _clean(value), list(dict.fromkeys(removed))
 
 
+def _is_trusted(address: str, written: str, trusted: frozenset[str]) -> bool:
+    """Lower-casing turns the Kelvin sign into a plain "k", so the original has to be ASCII too."""
+    return address in trusted and written.isascii()
+
+
 def mark_unconfirmed(text: str, trusted: frozenset[str], mark: str) -> str:
     """``text`` with ``mark`` after every address nobody confirmed."""
-    return spoken_email.replace_addresses(text, lambda a, written: written if a in trusted else f"{written} {mark}")
+    return spoken_email.replace_addresses(
+        text, lambda address, written: written if _is_trusted(address, written, trusted) else f"{written} {mark}"
+    )
 
 
 def guard_outcome(outcome: CallOutcome, state: CallState, language: str) -> None:
@@ -325,18 +348,35 @@ class EmailDialog:
         return Step("uncertain", found.address, found.options)
 
 
+def _about_address(sentence: str) -> bool:
+    return bool(
+        _EMAIL_NOUN_RE.search(sentence) or (_EMAIL_WORD_RE.search(sentence) and not _MESSAGE_RE.search(sentence))
+    )
+
+
 def asks_for_email(agent_text: str) -> bool:
     """Whether the agent's last reply asks for an email address. One that only
     mentions email, or goes on to ask something else, does not."""
-    if not _EMAIL_NOUN_RE.search(agent_text):
+    sentences = [s.strip() for s in _SENTENCE_RE.findall(agent_text)]
+    asking = [
+        i
+        for i, s in enumerate(sentences)
+        if s.endswith("?") or _SPELL_RE.search(s) or (_REQUEST_RE.search(s) and _about_address(s))
+    ]
+    if not asking:
         return False
-    sentences = _SENTENCE_RE.findall(agent_text)
-    questions = [s for s in sentences if s.rstrip().endswith("?")]
-    if questions:
-        return bool(_EMAIL_NOUN_RE.search(questions[-1]) or _SPELL_RE.search(questions[-1]))
-    return bool(_SPELL_RE.search(agent_text)) or any(
-        _EMAIL_NOUN_RE.search(s) and _REQUEST_RE.search(s) for s in sentences
-    )
+    last = asking[-1]
+    if _about_address(sentences[last]):
+        return True
+    if not _SPELL_RE.search(sentences[last]):
+        return False
+    # "Could you spell it?": the last thing named is meant.
+    for sentence in reversed(sentences[: last + 1]):
+        if _about_address(sentence):
+            return True
+        if _OTHER_NOUN_RE.search(sentence):
+            return False
+    return False
 
 
 def umlaut_question(template: str, options: tuple[str, ...]) -> str:

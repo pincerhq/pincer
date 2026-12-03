@@ -192,13 +192,25 @@ _ADDRESS_RE = re.compile(
     r"[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}", re.ASCII | re.IGNORECASE
 )
 # Anything written like an address, other letters included: matching only the
-# ASCII end of "müller@web.de" would find a different address.
-_WRITTEN_RE = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[^\W\d_]{2,}")
+# ASCII end of "müller@web.de" would find a different address. It starts with a
+# letter, digit or "_", so quotes and Markdown around an address are not part of it.
+# The length limit (an address allows 64) keeps long text without an "@" fast.
+_WRITTEN_RE = re.compile(r"\w[\w.!#$%&'*+/=?^`{|}~-]{0,63}@[\w.-]+\.[^\W\d_]{2,}")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:['’][^\W\d_]+)?|[@._+,;:!?-]")
 
 # Replies to a read-back or a question.
 _NO_WORDS = "nein|nee|no|kein|keine|ні"
-_DECLINE_RE = re.compile(rf"\b(?:{_NO_WORDS}|nicht nötig|not needed|не треба)\b", re.IGNORECASE)
+# A no only as the first word: "Richtig, ne?" is a yes.
+_OPENING_NO = r"^\W*(?:ne|нет|неправда)\b"
+_DECLINE_RE = re.compile(rf"{_OPENING_NO}|\b(?:{_NO_WORDS}|nicht nötig|not needed|не треба)\b", re.IGNORECASE)
+_OPENING_NO_RE = re.compile(_OPENING_NO, re.IGNORECASE)
+# "Kein Problem, M A X …", "Nee, warte, …": no refusal, and no part of an address
+# (unless "at" or "dot" follows).
+_NO_PROBLEM_RE = re.compile(
+    r"^\W*(?:(?:no|kein) problem|no worries|(?:nein|nee|ne|no|ні)\W+(?:warte|warten sie|moment|wait|зачекайте))\b"
+    r"[\s,.;:!-]*+(?!@|(?:at|ät|dot|punkt)\b)",
+    re.IGNORECASE,
+)
 _UK_YES_RE = re.compile(r"\b(?:так|правильно|вірно|саме так)\b", re.IGNORECASE)
 _UK_NO_RE = re.compile(r"\b(?:ні|не|неправильно|невірно)\b", re.IGNORECASE)
 _BUT_RE = re.compile(
@@ -259,7 +271,7 @@ def replace_addresses(text: str, replace: Callable[[str, str], str]) -> str:
 
 
 def _written(match: re.Match[str]) -> str:
-    return match.group(0).strip(".").lower()
+    return match.group(0).lower()
 
 
 # ── Tokens ───────────────────────────────────────────────────────────
@@ -332,7 +344,7 @@ def _letter(token: str) -> str:
 
 
 def _atoms(text: str) -> list[_Atom]:
-    tokens = _merge_pairs(_tokens(text))
+    tokens = _merge_pairs(_tokens(_NO_PROBLEM_RE.sub("", text)))
     atoms: list[_Atom] = []
     i = 0
     while i < len(tokens):
@@ -708,6 +720,7 @@ def is_unclear(text: str) -> bool:
     return (
         parse_confirmation(text) == ConfirmationStatus.UNCLEAR
         and not _UK_NO_RE.search(text)
+        and not _OPENING_NO_RE.search(text)
         and not _BUT_RE.search(text)
         and parse(text) is None
     )
@@ -716,7 +729,7 @@ def is_unclear(text: str) -> bool:
 def declines(text: str) -> bool:
     """Whether there is a no in the answer to "would you like to give an address?".
     It may still hold an address ("no, it is x@y.de")."""
-    return _DECLINE_RE.search(text) is not None
+    return _DECLINE_RE.search(_NO_PROBLEM_RE.sub("", text)) is not None
 
 
 def resolve_umlauts(raw: str, text: str) -> str:

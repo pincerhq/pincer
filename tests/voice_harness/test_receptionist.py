@@ -894,6 +894,15 @@ async def test_booking_email_never_confirmed_books_without_it():
     assert await _booked_attendee(h) is None
 
 
+async def test_booking_email_after_kein_problem():
+    h = await _at_email_question()
+    await h.say("Kein Problem, M A X")
+    assert h.last() == "Ja, weiter bitte."
+    await h.say("at web punkt de")
+    await h.say("Ja.")
+    assert await _booked_attendee(h) == "max@web.de"
+
+
 async def test_booking_email_spelled_again_after_a_no_is_no_refusal():
     h = await _at_email_question()
     await h.say("s punkt schmitt at web punkt de")
