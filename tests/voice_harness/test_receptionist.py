@@ -894,9 +894,10 @@ async def test_booking_email_never_confirmed_books_without_it():
     assert await _booked_attendee(h) is None
 
 
-async def test_booking_email_after_kein_problem():
+@pytest.mark.parametrize("words", ["Kein Problem, M A X", "Ja, kein Problem, M A X", "Klar, kein Problem. M A X"])
+async def test_booking_email_after_kein_problem(words):
     h = await _at_email_question()
-    await h.say("Kein Problem, M A X")
+    await h.say(words)
     assert h.last() == "Ja, weiter bitte."
     await h.say("at web punkt de")
     await h.say("Ja.")

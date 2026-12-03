@@ -166,7 +166,7 @@ _FILLERS = frozenset(
         "ja", "yes", "yeah", "also", "äh", "ähm", "öh", "hm", "hmm", "um", "uh", "er", "so", "okay", "ok", "well",
         "und", "and", "dann", "then", "das", "that", "that's", "the", "die", "der", "my", "meine", "mein", "bitte",
         "please", "nein", "no", "nicht", "not", "nee", "genau", "gerne", "sure", "now", "jetzt", "nochmal", "again",
-        "es", "it", "с", "так", "це", "моя",
+        "es", "it", "с", "так", "це", "моя", "klar", "gern", "natürlich", "selbstverständlich", "добре", "звісно",
     }
 )  # fmt: skip
 
@@ -204,10 +204,11 @@ _NO_WORDS = "nein|nee|no|kein|keine|ні"
 _OPENING_NO = r"^\W*(?:ne|нет|неправда)\b"
 _DECLINE_RE = re.compile(rf"{_OPENING_NO}|\b(?:{_NO_WORDS}|nicht nötig|not needed|не треба)\b", re.IGNORECASE)
 _OPENING_NO_RE = re.compile(_OPENING_NO, re.IGNORECASE)
-# "Kein Problem, M A X …", "Nee, warte, …": no refusal, and no part of an address
-# (unless "at" or "dot" follows).
+# "Ja, kein Problem, M A X …", "Nee, warte, …": no refusal, and no part of an
+# address (unless "at" or "dot" follows).
 _NO_PROBLEM_RE = re.compile(
-    r"^\W*(?:(?:no|kein) problem|no worries|(?:nein|nee|ne|no|ні)\W+(?:warte|warten sie|moment|wait|зачекайте))\b"
+    r"\b(?:(?:(?:das ist|that's|alles klar|of course)\W+)?(?:(?:no|kein) problem|no worries|keine ursache|без проблем)|"
+    r"(?:nein|nee|ne|no|ні)\W+(?:warte|warten sie|moment|wait|зачекайте))\b"
     r"[\s,.;:!-]*+(?!@|(?:at|ät|dot|punkt)\b)",
     re.IGNORECASE,
 )
@@ -344,7 +345,7 @@ def _letter(token: str) -> str:
 
 
 def _atoms(text: str) -> list[_Atom]:
-    tokens = _merge_pairs(_tokens(_NO_PROBLEM_RE.sub("", text)))
+    tokens = _merge_pairs(_tokens(_NO_PROBLEM_RE.sub(" , ", text)))
     atoms: list[_Atom] = []
     i = 0
     while i < len(tokens):
@@ -729,7 +730,7 @@ def is_unclear(text: str) -> bool:
 def declines(text: str) -> bool:
     """Whether there is a no in the answer to "would you like to give an address?".
     It may still hold an address ("no, it is x@y.de")."""
-    return _DECLINE_RE.search(_NO_PROBLEM_RE.sub("", text)) is not None
+    return _DECLINE_RE.search(_NO_PROBLEM_RE.sub(" , ", text)) is not None
 
 
 def resolve_umlauts(raw: str, text: str) -> str:

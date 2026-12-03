@@ -118,14 +118,40 @@ def test_the_parser_understands_every_symbol_a_read_back_says(language):
     assert found is not None and (found.address, found.certain) == (address, True)
 
 
-@pytest.mark.parametrize("text", ["Kein Problem, M A X", "No problem, M A X", "Nee, warte, M A X", "No wait: M A X"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Kein Problem, M A X",
+        "No problem, M A X",
+        "Nee, warte, M A X",
+        "No wait: M A X",
+        "Ja, kein Problem, M A X",
+        "Sure, no problem, M A X",
+        "Klar, kein Problem. M A X",
+        "Gern, kein Problem, M A X",
+        "Yes no problem M A X",
+        "M A X, kein Problem",
+        "Das ist kein Problem, M A X",
+        "Of course, no problem, M A X",
+    ],
+)
 def test_a_polite_opening_is_no_refusal(text):
     assert not spoken_email.declines(text)
     found = spoken_email.parse(text)
     assert found is not None and found.so_far == "max"
 
 
-@pytest.mark.parametrize("text", ["Nein danke", "Ne, danke", "No problem, but no thanks", "Нет, спасибо", "Не треба"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Nein danke",
+        "Ne, danke",
+        "No problem, but no thanks",
+        "Ja, kein Problem, aber nein danke",
+        "Нет, спасибо",
+        "Не треба",
+    ],
+)
 def test_declines(text):
     assert spoken_email.declines(text)
 
@@ -201,6 +227,20 @@ def test_dialog_a_time_is_no_address(text):
         "Продиктуйте, будь ласка, вашу електронну пошту.",
         "Який у вас імейл?",
         "What email should I send the invite to?",
+        "Do you have an email I can send my invitation to?",
+        "Could I get an email for the invite?",
+        "Could I get your email?",
+        "Where should I send the email?",
+        "Wohin soll ich die E-Mail schicken?",
+        "Unter welcher E-Mail erreiche ich Sie?",
+        "Підкажіть вашу електронну адресу.",
+        "Could you read out your mail?",
+        "An welche Mail soll ich unsere Einladung schicken?",
+        "Haben Sie eine E-Mail, an die ich das schicken kann?",
+        "Would you like the confirmation by email? Then please spell the address.",
+        "Möchten Sie eine Bestätigung per E-Mail? Dann buchstabieren Sie bitte die Adresse.",
+        "Бажаєте підтвердження електронною поштою? Тоді продиктуйте адресу по буквах.",
+        "У вас є електронна пошта?",
         "Do you have an email I can send the invitation to?",
         "Wie lautet Ihre Mail?",
         "An welche E-Mail möchten Sie die Einladung bekommen?",
@@ -229,6 +269,22 @@ def test_asks_for_email(said):
         "Danke, Ihre E-Mail-Adresse habe ich. Können Sie Ihren Nachnamen buchstabieren?",
         "Дякую, вашу електронну адресу я маю. Продиктуйте, будь ласка, ваше прізвище.",
         "I need to check my email first.",
+        "Would you like a confirmation by email?",
+        "Shall I email you?",
+        "Is email okay?",
+        "Чи зручно вам електронною поштою?",
+        "Shall I send you an email?",
+        "Which mail provider do you use?",
+        "What's the email about?",
+        "Do you want to send it by mail?",
+        "Will you check your email later?",
+        "Haben Sie Ihre E-Mail schon gelesen?",
+        "Haben Sie eine E-Mail von uns bekommen?",
+        "Soll ich Ihnen eine E-Mail schicken?",
+        "Ви перевіряли пошту?",
+        "Ви вже перевіряли вашу пошту?",
+        "Яке відділення Нової пошти вам зручне?",
+        "I'll send you an email. Could you spell your last name?",
         "Вам зручно отримати це Новою поштою?",
         "Яка ваша адреса?",
         "Яка ваша поштова адреса?",
