@@ -48,7 +48,8 @@ from typing import TYPE_CHECKING, Any
 from pincer.integrations.google.calendar_conflicts import UNCHECKED_MARKER
 from pincer.integrations.google.calendar_tz import is_date_only, localize, needs_zone
 from pincer.tools.approval import asks_for_consent
-from pincer.voice import approvals, tool_policy
+from pincer.utils.csv_list import split_csv
+from pincer.voice import approvals, call_emails, spoken_email, tool_policy
 from pincer.voice.engine import CallDirection
 from pincer.voice.localtime import get_voice_timezone
 from pincer.voice.prompts import get_prompt
@@ -152,6 +153,8 @@ IDEMPOTENT_CREATE_TOOLS = frozenset({"google__create_event"})
 # A deferred write is replayed later, off the call, where offset-less times would be read in the
 # calendar's zone: its draft pins the call's zone into these (see draft_in_call_zone).
 CALL_LOCAL_TIME_ARGS = ("start", "end", "time_min", "time_max")
+# The arguments that make a tool send email to someone (issue #295).
+EMAIL_ARGS: dict[str, str] = {"google__create_event": "attendees"}
 # Creates whose event is stored in the call's zone when made on the call (tools_calendar._write_zone).
 CALL_ZONED_CREATE_TOOLS = frozenset({"google__create_event"})
 
@@ -298,6 +301,28 @@ class PendingWrite:
     asked_turn: int
     reasks: int = 0
     confirm_action: CallAction | None = field(default=None, repr=False)
+    # An address read back in the same question: the yes has to cover it too.
+    email: str = ""
+
+
+@dataclass(frozen=True)
+class ParkedCall:
+    """A tool call waiting only for the spelling of an address in it. The
+    caller's yes confirms the address, never the write itself."""
+
+    tool_name: str
+    arguments: dict[str, Any]
+    address: str
+
+    def with_address(self, address: str) -> dict[str, Any]:
+        """The arguments with the address the caller ended up confirming."""
+        key = EMAIL_ARGS[self.tool_name]
+        entries = [address if entry.lower() == self.address else entry for entry in _recipients(self.arguments[key])]
+        return {**self.arguments, key: ",".join(dict.fromkeys(entries))}
+
+
+def _recipients(value: Any) -> list[str]:
+    return split_csv(",".join(map(str, value)) if isinstance(value, (list, tuple)) else str(value or ""))
 
 
 @dataclass
@@ -346,6 +371,11 @@ class InCallToolGate:
         self._filler_spoken_turn = -1
         self._approval_request: approvals.VoiceApprovalRequest | None = None
         self.executed_count = 0
+        self._emails = call_emails.EmailDialog()
+        self._email_words = ""  # what the caller said along with the address being confirmed
+        self._offered = ""  # an address the model was told how to read back
+        self._parked: ParkedCall | None = None
+        self._given_up: set[str] = set()  # addresses the caller did not confirm after several tries
 
     # ── Turn plumbing ────────────────────────────────────
 
@@ -499,8 +529,16 @@ class InCallToolGate:
         )
         if decision.action == "deny":
             return await self._deny(tool_name, args, decision, decision.reason)
-        if decision.action == "need_verbal":
-            return await self._start_verify(tool_name, args, decision)
+        unconfirmed, malformed = self._unconfirmed_emails(tool_name, args)
+        # The receptionist confirms the address itself, before it books. Here its model
+        # called the tool: nobody would hear the answer to a read-back.
+        unasked = bool(unconfirmed) and bool(self.state.metadata.get("receptionist"))
+        if malformed or unasked or any(a in self._given_up for a in unconfirmed):
+            return await self._refuse_email(tool_name, args, decision, malformed)
+        if decision.action == "need_verbal" and len(unconfirmed) <= 1:
+            return await self._start_verify(tool_name, args, decision, "".join(unconfirmed))
+        if unconfirmed:
+            return await self._verify_email(tool_name, args, unconfirmed[0])
         if decision.action == "need_user_approval":
             return await self._user_approval(tool_name, args, execute, decision)
         approval_mode = "auto" if decision.tier == tool_policy.TIER_R else decision.mode
@@ -720,6 +758,7 @@ class InCallToolGate:
         tool_name: str,
         args: dict[str, Any],
         decision: tool_policy.ToolDecision,
+        email: str = "",
     ) -> GateResult:
         lang, _ = self.language()
         description = describe_action(tool_name, args, lang, self.call_zone)
@@ -738,11 +777,17 @@ class InCallToolGate:
                 description=description,
                 fingerprint=fingerprint,
                 asked_turn=self.turn_no,
+                email=email,
             )
+            self._parked = None
+            if email:
+                call_emails.record_heard(self.state, email)
+                self._emails.read_back(email)
+            else:
+                self._emails.reset()
             self.state.metadata[tool_policy.META_PENDING_ARGS] = dict(args)
             self._enter_verify(tool_name, args, description)
-            question = self.prompt("VERIFY_ACTION").format(action=description)
-            await self.speak(question)
+            await self.speak(self._verify_question(self.pending))
             self._verify_spoken_turn = self.turn_no
             self.pending.confirm_action = self._log_action(
                 "confirm",
@@ -758,6 +803,12 @@ class InCallToolGate:
             decision=decision,
             suppress_llm_speech=True,
         )
+
+    def _verify_question(self, pending: PendingWrite) -> str:
+        if pending.email:
+            spelled = spoken_email.spell_email(pending.email, self.language()[0])
+            return self.prompt("VERIFY_ACTION_EMAIL").format(action=pending.description, email=spelled)
+        return self.prompt("VERIFY_ACTION").format(action=pending.description)
 
     def _enter_verify(self, tool_name: str, args: dict[str, Any], description: str) -> None:
         """Move the state machine to VERIFY along valid transitions only (a
@@ -795,33 +846,47 @@ class InCallToolGate:
         """Called by the channel BEFORE the LLM turn. Parses yes/no/unclear
         while a verbal confirmation is pending."""
         pending = self.pending
-        if pending is None:
-            return CallerVerdict()
+        if pending is None or pending.email:
+            # The receptionist asks for the address itself (receptionist/session.py).
+            return CallerVerdict() if self.state.metadata.get("receptionist") else await self._hear_email(text)
         status = parse_confirmation(text)
-        lang, _ = self.language()
 
         if status == ConfirmationStatus.CONFIRMED:
-            tool_policy.set_verbal_confirmation(self.state, pending.tool_name, pending.arguments)
-            if pending.confirm_action is not None:
-                pending.confirm_action.user_confirmed = True
-            self.sm.confirm_action()
-            if self.sm.phase == CallPhase.VERIFY:
-                self.sm.transition(CallPhase.EXECUTE, "verbal_confirmed")
-            note = (
-                "[CONFIRMED] The call partner just said YES to: "
-                f"{pending.description}. Call the tool {pending.tool_name} NOW with exactly these arguments: "
-                f"{json.dumps(pending.arguments, ensure_ascii=False)}. Do not ask again, do not change them."
-            )
-            logger.info("Verbal confirmation captured [%s]: %s", self.call_sid, pending.tool_name)
-            return CallerVerdict(status="confirmed", system_note=note)
+            return self._write_confirmed(pending)
 
         if status == ConfirmationStatus.UNCLEAR and pending.reasks < 1:
             pending.reasks += 1
-            question = self.prompt("VERIFY_ACTION").format(action=pending.description)
-            await self.speak(self.prompt("VERIFY_REASK").format(question=question))
+            await self.speak(self.prompt("VERIFY_REASK").format(question=self._verify_question(pending)))
             return CallerVerdict(status="unclear", handled=True)
 
         # REJECTED, or a second UNCLEAR (= NO)
+        self._drop_pending(pending)
+        why = "declined" if status == ConfirmationStatus.REJECTED else "gave no clear confirmation"
+        note = (
+            f"[DECLINED] The call partner {why} for: {pending.description}. Do NOT perform it and do not "
+            "ask again now. Acknowledge briefly that nothing has been changed and continue with the call."
+        )
+        logger.info("Verbal confirmation %s [%s]: %s", why, self.call_sid, pending.tool_name)
+        return CallerVerdict(status="rejected", system_note=note)
+
+    def _write_confirmed(self, pending: PendingWrite) -> CallerVerdict:
+        """The call partner said yes to exactly this write."""
+        tool_policy.set_verbal_confirmation(self.state, pending.tool_name, pending.arguments)
+        if pending.confirm_action is not None:
+            pending.confirm_action.user_confirmed = True
+        self.sm.confirm_action()
+        if self.sm.phase == CallPhase.VERIFY:
+            self.sm.transition(CallPhase.EXECUTE, "verbal_confirmed")
+        note = (
+            "[CONFIRMED] The call partner just said YES to: "
+            f"{pending.description}. Call the tool {pending.tool_name} NOW with exactly these arguments: "
+            f"{json.dumps(pending.arguments, ensure_ascii=False)}. Do not ask again, do not change them."
+        )
+        logger.info("Verbal confirmation captured [%s]: %s", self.call_sid, pending.tool_name)
+        return CallerVerdict(status="confirmed", system_note=note)
+
+    def _drop_pending(self, pending: PendingWrite) -> None:
+        """No yes to this write: forget it and go back to the conversation."""
         tool_policy.clear_verbal_confirmation(self.state)
         if pending.confirm_action is not None:
             pending.confirm_action.user_confirmed = False
@@ -832,13 +897,179 @@ class InCallToolGate:
             outbound = self.state.direction == CallDirection.OUTBOUND
             self.sm.transition(CallPhase.FREEFORM if outbound else CallPhase.INTENT_CAPTURE, "verbal_rejected")
         self.pending = None
-        why = "declined" if status == ConfirmationStatus.REJECTED else "gave no clear confirmation"
-        note = (
-            f"[DECLINED] The call partner {why} for: {pending.description}. Do NOT perform it and do not "
-            "ask again now. Acknowledge briefly that nothing has been changed and continue with the call."
+
+    # ── Email addresses (issue #295) ─────────────────────
+
+    def _unconfirmed_emails(self, tool_name: str, args: dict[str, Any]) -> tuple[list[str], bool]:
+        """The addresses this call would write to that nobody confirmed, and
+        whether one of its recipients is no address at all."""
+        value = args.get(EMAIL_ARGS[tool_name]) if tool_name in EMAIL_ARGS else None
+        if not value:
+            return [], False
+        trusted = call_emails.trusted_addresses(self.state)
+        unconfirmed: list[str] = []
+        for entry in _recipients(value):
+            address = entry.lower()
+            if address in trusted and entry.isascii():
+                continue
+            if not spoken_email.is_valid_address(entry):
+                return [], True
+            unconfirmed.append(address)
+        return list(dict.fromkeys(unconfirmed)), False
+
+    async def _refuse_email(
+        self, tool_name: str, args: dict[str, Any], decision: tool_policy.ToolDecision, malformed: bool
+    ) -> GateResult:
+        refused = await self._deny(tool_name, args, decision, tool_policy.REASON_EMAIL_UNCONFIRMED)
+        advice = (
+            f"'{EMAIL_ARGS[tool_name]}' must hold complete email addresses. Ask the caller for the address, or call "
+            "the tool without it."
+            if malformed
+            else "The caller did not confirm this email address. Call the tool again without it, and say that no "
+            "invitation goes out by email."
         )
-        logger.info("Verbal confirmation %s [%s]: %s", why, self.call_sid, pending.tool_name)
+        return replace(refused, content=f"[TOOL DENIED: {refused.deny_reason}] {advice}")
+
+    async def _verify_email(self, tool_name: str, args: dict[str, Any], address: str) -> GateResult:
+        """Read ``address`` back and park the call until the caller confirmed it."""
+        if not (self._parked and self._emails.address == address and self._verify_spoken_turn == self.turn_no):
+            self._parked = ParkedCall(tool_name, dict(args), address)
+            self._emails.read_back(address)  # keeps the failures: re-emitting an address is no new start
+            await self._speak_read_back(address)
+        self.suppress_llm_speech = True
+        return GateResult(
+            content=(
+                f"[TOOL RESULT: Nothing has been done yet. The caller is being asked whether the address {address} is "
+                "right. Wait for the answer.]"
+            ),
+            suppress_llm_speech=True,
+        )
+
+    async def _speak_read_back(self, address: str) -> None:
+        call_emails.record_heard(self.state, address)
+        self._verify_spoken_turn = self.turn_no
+        await self.speak(self.prompt("EMAIL_READBACK").format(email=self._read_back_text(address)))
+
+    def _read_back_text(self, address: str) -> str:
+        return spoken_email.spell_email(address, self.language()[0])
+
+    def confirm_email(self, address: str) -> None:
+        """The caller said yes to exactly this address."""
+        call_emails.record_confirmed(self.state, address)
+        self._given_up.discard(address.lower())
+        self._log_action("confirm", "email_address", input_summary=address, output_summary=address, user_confirmed=True)
+
+    def _last_agent_reply(self) -> tuple[str, bool]:
+        """What the agent said last, and whether the caller could hear all of it."""
+        if self.transcript is None:
+            return "", True
+        reply = self.transcript.current_reply(skip_trailing_caller=True)
+        return " ".join(e.text for e in reply), self.transcript.last_reply_heard()
+
+    async def _hear_email(self, text: str) -> CallerVerdict:
+        """An address in the caller's words, or their answer to a read-back."""
+        said, heard = self._last_agent_reply()
+        offered, self._offered = self._offered, ""
+        if offered and self._read_back_text(offered).lower() in said.lower():
+            self._emails.read_back(offered)  # the model read it back as it was told to
+        expecting = call_emails.asks_for_email(said)
+        solicited = expecting or self._emails.active
+        asked = self._emails.address
+        step = self._emails.hear(text, expecting=expecting, heard_question=heard)
+        if step.kind == "none":
+            if not self._emails.collecting:
+                self._parked = None  # the caller moved on
+            return CallerVerdict()
+        if not solicited:
+            return self._email_mentioned(step)
+        pending = self.pending
+        if step.kind == "confirmed":
+            return self._email_confirmed(step.address, pending)
+        if pending is not None:
+            if step.kind == "readback" and step.address == pending.email:
+                question = self._verify_question(pending)
+                await self.speak(self.prompt("VERIFY_REASK").format(question=question) if step.reask else question)
+                return CallerVerdict(status="unclear", handled=True)
+            self._drop_pending(pending)
+            self._parked = ParkedCall(pending.tool_name, pending.arguments, pending.email)
+        if not asked and not self._parked and step.kind != "partial":
+            self._email_words = text
+        if step.kind == "readback":
+            if step.address in call_emails.trusted_addresses(self.state):
+                return self._email_confirmed(step.address, None, log=False)
+            await self._speak_read_back(step.address)
+            return CallerVerdict(status="unclear", handled=True)
+        if step.kind == "umlaut":
+            call_emails.record_heard(self.state, step.address)
+            await self.speak(call_emails.umlaut_question(self.prompt("EMAIL_UMLAUT"), step.options))
+            return CallerVerdict(status="unclear", handled=True)
+        if step.kind == "partial":
+            await self.speak(self.prompt("EMAIL_GO_ON"))
+            return CallerVerdict(status="unclear", handled=True)
+        if step.kind == "uncertain":
+            note = (
+                f"[EMAIL UNCLEAR] The caller gave an email address that can be read as: {', '.join(step.options)}. Use "
+                "the conversation to see what is in doubt and ask ONE short question about exactly that. Do not use "
+                "any of them yet."
+            )
+            return CallerVerdict(status="unclear", system_note=note)
+        self._parked = None
+        if step.kind == "failed":
+            if asked:
+                self._given_up.add(asked)
+            note = (
+                "[EMAIL NOT CONFIRMED] The caller did not confirm an email address after several tries. Stop asking "
+                "for it and carry on without it. Say honestly that nothing will be sent by email."
+            )
+        else:
+            note = (
+                f"[EMAIL NOT CONFIRMED] The caller did not confirm the address {asked or 'they gave'}. If they said "
+                "what is wrong, or want to go on, ask them to spell the email address letter by letter. If they do "
+                "not want to give one, carry on without it. Do not use the address."
+            )
+        logger.info("Email address not confirmed [%s]: %s", self.call_sid, step.kind)
         return CallerVerdict(status="rejected", system_note=note)
+
+    def _email_mentioned(self, step: call_emails.Step) -> CallerVerdict:
+        """An address nobody asked for, inside some request. Reading it back
+        now would sound like a yes to the request, so the model decides."""
+        self._emails.reset()
+        if not step.address or step.address in call_emails.trusted_addresses(self.state):
+            return CallerVerdict()
+        call_emails.record_heard(self.state, step.address)
+        note = f"[EMAIL HEARD] The caller mentioned an email address, heard as {step.address}. It is NOT confirmed. "
+        if step.kind == "readback":
+            self._offered = step.address
+            question = self.prompt("EMAIL_READBACK").format(email=self._read_back_text(step.address))
+            note += (
+                "Only if you will do what they ask and the address is needed for it, have it confirmed by saying "
+                f"exactly: {json.dumps(question, ensure_ascii=False)}"
+            )
+        else:
+            note += (
+                f"It can also be read as: {', '.join(step.options)}. Only if you will do what they ask and the address "
+                "is needed for it, ask them to spell the email address."
+            )
+        return CallerVerdict(system_note=note)
+
+    def _email_confirmed(self, address: str, pending: PendingWrite | None, *, log: bool = True) -> CallerVerdict:
+        if log:
+            self.confirm_email(address)
+        self._emails.reset()
+        parked, self._parked = self._parked, None
+        words, self._email_words = self._email_words, ""
+        logger.info("Email address confirmed [%s]", self.call_sid)
+        if pending is not None:
+            return self._write_confirmed(pending)
+        note = f"[EMAIL CONFIRMED] The caller confirmed the address {address}. Use exactly this; do not ask again."
+        if parked is not None:
+            note += (
+                f" Call the tool {parked.tool_name} NOW with exactly these arguments: "
+                f"{json.dumps(parked.with_address(address), ensure_ascii=False)}."
+            )
+        elif words:
+            note += f" They gave it when they said: {json.dumps(words, ensure_ascii=False)}. Continue from there."
+        return CallerVerdict(status="confirmed", system_note=note)
 
     # ── User mode (§6.3 / §6.5) ──────────────────────────
 

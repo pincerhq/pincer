@@ -839,6 +839,105 @@ async def test_booking_email_declined():
     assert h2.calendar.created[0]["attendees"] == "s.schmidt@web.de"
 
 
+async def _at_email_question():
+    h = await _start(profile_changes={"booking.ask_email": True})
+    for words in ("Termin bitte.", "Nächste Woche.", "Den ersten.", "Schmidt", "Ja."):
+        await h.say(words)
+    return h
+
+
+async def _booked_attendee(h):
+    """Say yes to the booking question; the address invited, or None."""
+    assert h.last().startswith("Zur Bestätigung:")
+    await h.say("Ja.")
+    assert h.calendar.created
+    return h.calendar.created[0].get("attendees")
+
+
+async def test_booking_email_with_no_in_it_is_not_a_refusal():
+    h = await _at_email_question()
+    await h.say("nowak ät web punkt de")
+    assert h.last() == "Ich habe N O W A K at W E B Punkt D E — richtig?"
+    await h.say("Ja.")
+    assert await _booked_attendee(h) == "nowak@web.de"
+
+
+async def test_booking_email_umlaut_is_asked_and_a_yes_but_is_no_yes():
+    h = await _at_email_question()
+    await h.say("müller at web punkt de")
+    assert h.last() == "Schreibt sich das mit U E oder nur mit U?"
+    await h.say("Nur mit u.")
+    assert h.last() == "Ich habe M U L L E R at W E B Punkt D E — richtig?"
+    await h.say("Ja, aber mit ue.")
+    assert h.last() == "Ich habe M U E L L E R at W E B Punkt D E — richtig?"
+    await h.say("Ja, genau.")
+    assert await _booked_attendee(h) == "mueller@web.de"
+
+
+async def test_booking_email_spelled_over_several_turns():
+    h = await _at_email_question()
+    for words in ("S C H", "M I D T", "at web"):
+        await h.say(words)
+        assert h.last() == "Ja, weiter bitte."
+    await h.say("punkt de")
+    assert h.last() == "Ich habe S C H M I D T at W E B Punkt D E — richtig?"
+    await h.say("Ja.")
+    assert await _booked_attendee(h) == "schmidt@web.de"
+
+
+async def test_booking_email_never_confirmed_books_without_it():
+    h = await _at_email_question()
+    await h.say("s punkt schmidt at web punkt de")
+    await h.say("Nein.")
+    await h.say("s punkt schmitt at web punkt de")
+    await h.say("Nein.")
+    assert await _booked_attendee(h) is None
+
+
+@pytest.mark.parametrize("words", ["Kein Problem, M A X", "Ja, kein Problem, M A X", "Klar, kein Problem. M A X"])
+async def test_booking_email_after_kein_problem(words):
+    h = await _at_email_question()
+    await h.say(words)
+    assert h.last() == "Ja, weiter bitte."
+    await h.say("at web punkt de")
+    await h.say("Ja.")
+    assert await _booked_attendee(h) == "max@web.de"
+
+
+async def test_booking_email_spelled_again_after_a_no_is_no_refusal():
+    h = await _at_email_question()
+    await h.say("s punkt schmitt at web punkt de")
+    await h.say("Nein.")
+    await h.say("Nein, S C H M")
+    assert h.last() == "Ja, weiter bitte."
+    await h.say("I D T at web punkt de")
+    await h.say("Ja.")
+    assert await _booked_attendee(h) == "schmidt@web.de"
+
+
+async def test_model_cannot_invite_an_address_the_receptionist_did_not_confirm():
+    """Its read-back would be answered to the receptionist, and never confirm anything."""
+    h = await _start()
+    gate = h.channel.get_tool_gate(CALL)
+    spoken = list(h.spoken)
+    ran: list[bool] = []
+
+    async def execute():
+        ran.append(True)
+        return "ok", False
+
+    args = {
+        "summary": "Termin",
+        "start": "2026-08-18T10:00:00+02:00",
+        "end": "2026-08-18T10:30:00+02:00",
+        "attendees": "max@web.de",
+    }
+    result = await gate.run("google__create_event", args, execute, trusted_key=False)
+    assert result.deny_reason == tool_policy.REASON_EMAIL_UNCONFIRMED
+    assert ran == [] and h.spoken == spoken
+    assert gate.pending is None
+
+
 async def test_booking_disabled_degrades_to_message():
     h = await _start(profile_changes={"booking.enabled": False})
     await h.say("Ich brauche einen Termin.")

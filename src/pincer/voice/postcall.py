@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from pincer.llm.cost_tracker import MeteredLLM
 from pincer.services.voice import CallsService
 from pincer.voice import analytics as an
-from pincer.voice import scheduling, status_notify, threads
+from pincer.voice import call_emails, scheduling, status_notify, threads
 from pincer.voice.briefing import briefing_from_state, report_adherence
 from pincer.voice.engine import END_CODE_KEY, PROVIDER_STATUS_KEY, CallDirection
 from pincer.voice.in_call_tools import draft_in_call_zone
@@ -150,6 +150,8 @@ class PostCallProcessor:
                 talk_time=_talk_time_context(call_analytics),
             )
 
+        if outcome is not None:
+            call_emails.guard_outcome(outcome, state, language)
         if outcome is not None and transcript is not None:
             # Audit trail: the structured outcome joins the call's action log
             transcript.log_action("outcome", output_summary=outcome.to_json())
@@ -172,6 +174,7 @@ class PostCallProcessor:
             link_tags.append(f"session:{info.session_key}")
         if outcome is not None:
             await self._write_memory_notes(call_sid, note_user, target_label, outcome, link_tags)
+        await self._write_email_notes(call_sid, state, note_user, target_label, link_tags)
 
         # Did the agent actually open the call with the task it was given?
         # A smoke detector, never a gate: it only logs and counts.
@@ -201,6 +204,10 @@ class PostCallProcessor:
         note = await self._appointment_note(call_sid, language)
         if note:
             report = f"{report}\n{note}"
+
+        email_line = call_emails.render_report_line(state, language)
+        if email_line:
+            report = f"{report}\n{email_line}"
 
         if opt_out_note:
             report = f"{report}\n{opt_out_note}"
@@ -522,6 +529,8 @@ class PostCallProcessor:
                     purpose="inbound",
                     talk_time=_talk_time_context(call_analytics),
                 )
+                if outcome is not None:
+                    call_emails.guard_outcome(outcome, state, owner_language)
                 abusive = bool(outcome.abusive) if outcome is not None else False
             except Exception:
                 logger.debug("receptionist outcome extraction failed [%s]", call_sid, exc_info=True)
@@ -546,6 +555,9 @@ class PostCallProcessor:
                 abusive=abusive,
                 caller_number=state.caller_number,
             )
+            email_line = call_emails.render_report_line(state, owner_language)
+            if email_line:
+                report = f"{report}\n{email_line}"
             if opt_out_note:
                 report = f"{report}\n{opt_out_note}"
             if not persisted:
@@ -704,6 +716,34 @@ class PostCallProcessor:
         )
 
     # ── Memory notes (T3.3) ───────────────────────────────
+
+    async def _write_email_notes(
+        self,
+        call_sid: str,
+        state: CallState,
+        note_user: NoteUser,
+        target_label: str,
+        link_tags: list[str],
+    ) -> None:
+        """The addresses the caller confirmed, as confirmed. Not left to the
+        extractor: it may fail, and its grounding check compares words with a
+        transcript in which the address is spelled out."""
+        confirmed = [address for address, ok in call_emails.call_emails(state).items() if ok]
+        if self._memory is None or not confirmed:
+            return
+        try:
+            for address in confirmed:
+                await self._memory.store_memory(
+                    user_id=note_user.user_id,
+                    content=(
+                        f"[Call with {target_label}{note_user.label_suffix}] "
+                        f"Email address given and confirmed on the call (it may be someone else's): {address}"
+                    ),
+                    category=MEMORY_CATEGORY,
+                    extra_tags=["source:voice_call", f"call:{call_sid}", *note_user.tags, *link_tags],
+                )
+        except Exception:
+            logger.exception("Failed to write email notes for call %s", call_sid)
 
     async def _write_memory_notes(
         self,

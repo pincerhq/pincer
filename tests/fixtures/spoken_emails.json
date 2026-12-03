@@ -1,0 +1,719 @@
+[
+ {
+  "category": "natural",
+  "language": "en",
+  "text": "my email is john at gmail dot com",
+  "expected": "john@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "en",
+  "text": "It's john.smith@gmail.com.",
+  "expected": "john.smith@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "en",
+  "text": "Sure, you can reach me at peter at outlook dot com, thanks",
+  "expected": "peter@outlook.com",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "en",
+  "text": "Please send it to anna dot jones at company dot co dot uk",
+  "expected": "anna.jones@company.co.uk",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "en",
+  "text": "john smith at gmail dot com",
+  "expected": "johnsmith@gmail.com",
+  "certain": false
+ },
+ {
+  "category": "natural",
+  "language": "en",
+  "text": "That's sarah dot lee at acme dash corp dot com. Thank you.",
+  "expected": "sarah.lee@acme-corp.com",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "en",
+  "text": "info at north star dot com",
+  "expected": "info@northstar.com",
+  "certain": false
+ },
+ {
+  "category": "natural",
+  "language": "de",
+  "text": "Meine Adresse ist m punkt schmidt ät praxis punkt de",
+  "expected": "m.schmidt@praxis.de",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "de",
+  "text": "m punkt mueller at praxis punkt de",
+  "expected": "m.mueller@praxis.de",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "de",
+  "text": "Ja, also die E-Mail-Adresse lautet anna punkt weber at gmx punkt de, danke",
+  "expected": "anna.weber@gmx.de",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "de",
+  "text": "Schreiben Sie einfach an nowak ät web punkt de",
+  "expected": "nowak@web.de",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "de",
+  "text": "info Klammeraffe kanzlei Bindestrich berger Punkt com",
+  "expected": "info@kanzlei-berger.com",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "de",
+  "text": "hans peter at web punkt de",
+  "expected": "hanspeter@web.de",
+  "certain": false
+ },
+ {
+  "category": "natural",
+  "language": "de",
+  "text": "Das ist buero at tischlerei punkt at",
+  "expected": "buero@tischlerei.at",
+  "certain": true
+ },
+ {
+  "category": "natural",
+  "language": "de",
+  "text": "die mail ist kontakt at schreinerei punkt berlin",
+  "expected": "kontakt@schreinerei.berlin",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "en",
+  "text": "j o h n at gmail dot com",
+  "expected": "john@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "en",
+  "text": "J-O-H-N at gmail.com",
+  "expected": "john@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "en",
+  "text": "M. A. X. at web dot de",
+  "expected": "max@web.de",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "en",
+  "text": "x y z at g m x dot d e",
+  "expected": "xyz@gmx.de",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "en",
+  "text": "j smith at yahoo dot com",
+  "expected": "jsmith@yahoo.com",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "de",
+  "text": "S C H M I D T at web punkt D E",
+  "expected": "schmidt@web.de",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "de",
+  "text": "Schmidt, S C H M I D T, at web punkt de",
+  "expected": "schmidt@web.de",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "de",
+  "text": "Schmitt, S C H M I D T, at web punkt de",
+  "expected": "schmidt@web.de",
+  "certain": false
+ },
+ {
+  "category": "spelling",
+  "language": "de",
+  "text": "M a i e r, at t online punkt de",
+  "expected": "maier@t-online.de",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "de",
+  "text": "m e doppel l e r at gmx punkt de",
+  "expected": "meller@gmx.de",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "en",
+  "text": "b e double l at gmail dot com",
+  "expected": "bell@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "en",
+  "text": "double u i l at gmail dot com",
+  "expected": "wil@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "de",
+  "text": "jott ypsilon ät web punkt de",
+  "expected": "jy@web.de",
+  "certain": true
+ },
+ {
+  "category": "spelling",
+  "language": "de",
+  "text": "k großes M u at g mail punkt com",
+  "expected": "kmu@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "de",
+  "text": "M wie Martha, A wie Anton, X wie Xanthippe at web punkt de",
+  "expected": "max@web.de",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "de",
+  "text": "Martha Anton Xanthippe at web punkt de",
+  "expected": "max@web.de",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "de",
+  "text": "Berta Emil Cäsar Kaufmann at gmx punkt net",
+  "expected": "beck@gmx.net",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "de",
+  "text": "Leipzig Essen Offenbach at web punkt de",
+  "expected": "leo@web.de",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "en",
+  "text": "m as in mike, a as in alpha at gmail dot com",
+  "expected": "ma@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "en",
+  "text": "B for Bravo, O for Oscar, B for Bravo at outlook dot com",
+  "expected": "bob@outlook.com",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "en",
+  "text": "tango oscar mike at gmail dot com",
+  "expected": "tom@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "en",
+  "text": "tango oscar mike dot lee at gmail dot com",
+  "expected": "tom.lee@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "en",
+  "text": "mike at gmail dot com",
+  "expected": "mike@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "de",
+  "text": "anton at web punkt de",
+  "expected": "anton@web.de",
+  "certain": true
+ },
+ {
+  "category": "alphabet",
+  "language": "en",
+  "text": "juliet mike at gmail dot com",
+  "expected": "jm@gmail.com",
+  "certain": false
+ },
+ {
+  "category": "alphabet",
+  "language": "en",
+  "text": "lima echo oscar at golf mike xray dot delta echo",
+  "expected": "leo@gmx.de",
+  "certain": true
+ },
+ {
+  "category": "confusable",
+  "language": "de",
+  "text": "B wie Paula, A wie Anton at web punkt de",
+  "expected": "ba@web.de",
+  "certain": false
+ },
+ {
+  "category": "confusable",
+  "language": "en",
+  "text": "n as in mike, i, k at gmail dot com",
+  "expected": "nik@gmail.com",
+  "certain": false
+ },
+ {
+  "category": "confusable",
+  "language": "en",
+  "text": "b as in boy, e, n at gmail dot com",
+  "expected": "ben@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "confusable",
+  "language": "de",
+  "text": "P wie Paula, I wie Ida, T wie Theodor at web punkt de",
+  "expected": "pit@web.de",
+  "certain": true
+ },
+ {
+  "category": "confusable",
+  "language": "en",
+  "text": "s as in sam, f as in frank, o at aol dot com",
+  "expected": "sfo@aol.com",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "en",
+  "text": "john two three at gmail dot com",
+  "expected": "john23@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "en",
+  "text": "john23 at gmail dot com",
+  "expected": "john23@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "en",
+  "text": "anna nineteen eighty five at yahoo dot com",
+  "expected": "anna1985@yahoo.com",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "en",
+  "text": "mark twenty five at gmail dot com",
+  "expected": "mark25@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "de",
+  "text": "peter sieben acht at web punkt de",
+  "expected": "peter78@web.de",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "de",
+  "text": "jan fünfundzwanzig at gmx punkt de",
+  "expected": "jan25@gmx.de",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "de",
+  "text": "klaus unterstrich 1975 at web punkt de",
+  "expected": "klaus_1975@web.de",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "de",
+  "text": "max doppel null at web punkt de",
+  "expected": "max00@web.de",
+  "certain": true
+ },
+ {
+  "category": "digits",
+  "language": "en",
+  "text": "r 2 d 2 at gmail dot com",
+  "expected": "r2d2@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "symbols",
+  "language": "en",
+  "text": "anna plus news at gmail dot com",
+  "expected": "anna+news@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "symbols",
+  "language": "en",
+  "text": "first underscore last at company dot io",
+  "expected": "first_last@company.io",
+  "certain": true
+ },
+ {
+  "category": "symbols",
+  "language": "en",
+  "text": "mary dash jane at gmail dot com",
+  "expected": "mary-jane@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "symbols",
+  "language": "en",
+  "text": "a dot b dot c at mail dot example dot org",
+  "expected": "a.b.c@mail.example.org",
+  "certain": true
+ },
+ {
+  "category": "symbols",
+  "language": "de",
+  "text": "t minus online at t bindestrich online punkt de",
+  "expected": "t-online@t-online.de",
+  "certain": true
+ },
+ {
+  "category": "symbols",
+  "language": "de",
+  "text": "max unter strich mustermann klammer affe web punkt de",
+  "expected": "max_mustermann@web.de",
+  "certain": true
+ },
+ {
+  "category": "umlauts",
+  "language": "de",
+  "text": "Meine Adresse ist m punkt müller ät praxis punkt de",
+  "expected": "m.mueller@praxis.de",
+  "certain": false
+ },
+ {
+  "category": "umlauts",
+  "language": "de",
+  "text": "jörg at web punkt de",
+  "expected": "joerg@web.de",
+  "certain": false
+ },
+ {
+  "category": "umlauts",
+  "language": "de",
+  "text": "info at bäckerei punkt de",
+  "expected": "info@baeckerei.de",
+  "certain": false
+ },
+ {
+  "category": "umlauts",
+  "language": "de",
+  "text": "strauß at web punkt de",
+  "expected": "strauss@web.de",
+  "certain": true
+ },
+ {
+  "category": "mixed",
+  "language": "de",
+  "text": "john dot doe ät gmail punkt com",
+  "expected": "john.doe@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "mixed",
+  "language": "de",
+  "text": "meine email is max underscore m at gmail dot com",
+  "expected": "max_m@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "mixed",
+  "language": "en",
+  "text": "it's k punkt weber at web punkt de",
+  "expected": "k.weber@web.de",
+  "certain": true
+ },
+ {
+  "category": "mixed",
+  "language": "en",
+  "text": "Charlie wie Cäsar, sorry: c h r i s at gmx punkt ch",
+  "expected": "chris@gmx.ch"
+ },
+ {
+  "category": "mixed",
+  "language": "uk",
+  "text": "ivan собака gmail крапка com",
+  "expected": "ivan@gmail.com",
+  "certain": true
+ },
+ {
+  "category": "none",
+  "language": "en",
+  "text": "Let's meet at three on Tuesday",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "en",
+  "text": "I'll be at the office at noon.",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "de",
+  "text": "Nein danke",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "de",
+  "text": "Ich bin um acht at home",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "de",
+  "text": "Auf den Punkt gebracht: Dienstag passt.",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "en",
+  "text": "We met at Dot's place",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "en",
+  "text": "Yes, that works for me",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "de",
+  "text": "Das macht 3.50 Euro",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "en",
+  "text": "Can you look at it again?",
+  "expected": null
+ },
+ {
+  "category": "none",
+  "language": "uk",
+  "text": "Так, добре",
+  "expected": null
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "Yeah so it's, um, lisa dot brown at outlook dot com",
+  "expected": "lisa.brown@outlook.com"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "You can email me at t dot jones at bigco dot com",
+  "expected": "t.jones@bigco.com"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "my address is all lowercase peterpan at gmail dot com",
+  "expected": "peterpan@gmail.com"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "Das wäre dann info at mueller minus bau punkt de",
+  "expected": "info@mueller-bau.de"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "Meine E-Mail ist Katrin Punkt Vogel, at, web, Punkt, de.",
+  "expected": "katrin.vogel@web.de"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "Also ich buchstabiere: K A T R I N at web punkt de",
+  "expected": "katrin@web.de"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "I'll spell it: k, a, t, e, at gmail dot com",
+  "expected": "kate@gmail.com"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "kate with a k at gmail dot com",
+  "expected": "kate@gmail.com"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "rock und roll at web punkt de",
+  "expected": "rockundroll@web.de"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "die Adresse ist verein für sport at web punkt de",
+  "expected": "vereinfuersport@web.de"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "it's sales at the dash shop dot com",
+  "expected": "sales@the-shop.com"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "Es ist h punkt meier at uni minus koeln punkt de",
+  "expected": "h.meier@uni-koeln.de"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "contact at my company dot com",
+  "expected": "contact@mycompany.com"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "anna at web punkt de, also A N N A",
+  "expected": "anna@web.de"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "ich bin at work dot",
+  "expected": null
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "We are at the point where it is dot com era",
+  "expected": null
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "Schicken Sie es an meine Frau, sabine at gmx punkt at",
+  "expected": "sabine@gmx.at"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "tom underscore o'neil at yahoo dot com",
+  "expected": "tom_oneil@yahoo.com"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "office at law firm smith dot com",
+  "expected": "office@lawfirmsmith.com"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "mein name ist weber und die mail ist weber eins at web punkt de",
+  "expected": "weber1@web.de"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "The first one is bob at web dot de and the other is tim at web dot de",
+  "expected": "bob@web.de"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "max mustermann at t-online.de",
+  "expected": "maxmustermann@t-online.de"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "eva at posteo punkt de",
+  "expected": "eva@posteo.de"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "jan at mailbox punkt org",
+  "expected": "jan@mailbox.org"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "x at y z dot com",
+  "expected": "x@yz.com"
+ },
+ {
+  "category": "unseen",
+  "language": "de",
+  "text": "lea zwei tausend at web punkt de",
+  "expected": "lea2000@web.de"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "double s team at gmail dot com",
+  "expected": "ssteam@gmail.com"
+ },
+ {
+  "category": "unseen",
+  "language": "en",
+  "text": "a as in apple n n a at gmail dot com",
+  "expected": "anna@gmail.com"
+ }
+]

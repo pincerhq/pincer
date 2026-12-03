@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Voice: email addresses said on a call are parsed and confirmed (#295)
+
+- German and English addresses are recognised from natural speech, letter by
+  letter, with spelling alphabets, and across several turns. Doubts (umlauts,
+  words run together) are asked about instead of guessed.
+- Behaviour change: `google__create_event` on a call no longer invites an address
+  until the caller confirmed its read-back, also when calendar writes run
+  unattended. Addresses in the task you placed the call with are exempt. A refused one is
+  denied as `email_unconfirmed`.
+- The receptionist no longer takes "nowak@…" as a refusal, or "yes, but with ue"
+  as a yes.
+- The post-call report lists the address and whether it was confirmed, confirmed
+  ones are stored in memory, and unconfirmed ones are removed from follow-up drafts.
+
 #### Storage encryption with a customer-provided key (#421)
 
 - `PINCER_STORAGE_ENCRYPTION_KEY` (32 random bytes, base64) encrypts everything

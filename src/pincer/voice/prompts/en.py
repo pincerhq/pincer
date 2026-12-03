@@ -287,6 +287,18 @@ VERIFY_ACTION = "Just to confirm: I would now {action}. Is that right?"
 
 VERIFY_REASK = "Sorry, I didn't catch that. {question}"
 
+# Email addresses said on the call (issue #295): read back before anything uses them.
+VERIFY_ACTION_EMAIL = "Just to confirm: I would now {action} and send the invitation to {email}. Is that right?"
+EMAIL_READBACK = "I have {email} — is that right?"
+EMAIL_UMLAUT = "Is that written with {with_e}, or just with {plain}?"
+EMAIL_GO_ON = "Okay, go on."
+# The post-call report, and the mark on an address nobody confirmed.
+EMAIL_REPORT = {
+    "confirmed": "📧 Email address (confirmed on the call): {emails}",
+    "heard": "📧 Email address heard, NOT confirmed — please check: {emails}",
+    "mark": "(not confirmed)",
+}
+
 # Appended to the live-call system prompt on every turn when in-call tools are
 # active. Scope binding (§6.4) is a prompt rule AND a code rule.
 # Outbound briefing: what the user asked for, rendered into the call prompt.
@@ -341,7 +353,9 @@ look that up during the call.") and offer to note it or pass it on to your user,
 that. NEVER call an unrelated tool as a substitute, never pretend to do it, and never ask to confirm an \
 action you cannot perform.
 - Never call a tool again with the same arguments. If the result does not answer the question, say so once.
-- If a lookup is missing an essential detail, ask for it first (e.g. for fuel prices: E5, E10 or diesel?).\
+- If a lookup is missing an essential detail, ask for it first (e.g. for fuel prices: E5, E10 or diesel?).
+- Email addresses: the system reads an address back and has it confirmed. Do that yourself only when it tells you \
+to. Use only an address the system gives you as confirmed, character for character, and never guess or complete one.\
 """
 
 # How a proposed write is described in VERIFY_ACTION ({action}); keyed by
