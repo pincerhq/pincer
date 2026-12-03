@@ -737,7 +737,7 @@ class PostCallProcessor:
                     user_id=note_user.user_id,
                     content=(
                         f"[Call with {target_label}{note_user.label_suffix}] "
-                        f"Email address, confirmed on the call: {address}"
+                        f"Email address given and confirmed on the call (it may be someone else's): {address}"
                     ),
                     category=MEMORY_CATEGORY,
                     extra_tags=["source:voice_call", f"call:{call_sid}", *note_user.tags, *link_tags],

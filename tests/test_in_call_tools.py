@@ -1766,7 +1766,7 @@ async def test_guest_yes_covers_the_write_and_the_address_in_one_question():
     await channel.stop()
 
 
-@pytest.mark.parametrize("answer", ["Nein.", "Ja, aber mit zwei r.", "Wie bitte?"])
+@pytest.mark.parametrize("answer", ["Nein.", "Ja, aber mit zwei r."])
 async def test_guest_anything_but_a_clean_yes_writes_nothing(answer):
     agent = ToolAgent([_create(), [Text("Wie schreibt sich die E-Mail?")]])
     channel, engine, state = await _start(agent, appointment=True, owner=False, confirmed_emails=())
@@ -1777,6 +1777,50 @@ async def test_guest_anything_but_a_clean_yes_writes_nothing(answer):
     assert "[EMAIL NOT CONFIRMED]" in agent.calls[-1]["extra_system"]
     assert channel.get_tool_gate(CALL).pending is None
     await channel.stop()
+
+
+async def test_guest_unclear_reply_is_asked_once_more():
+    agent = ToolAgent([_create(), _create()])
+    channel, engine, state = await _start(agent, appointment=True, owner=False, confirmed_emails=())
+    await engine.on_speech_input(CALL, "Bitte eintragen.")
+    question = engine.spoken[CALL][-1]
+    await engine.on_speech_input(CALL, "Wie bitte?")
+    assert engine.spoken[CALL][-1] == de_pack.VERIFY_REASK.format(question=question)
+    assert agent.executed == [] and len(agent.calls) == 1
+    await engine.on_speech_input(CALL, "Ja.")
+    assert agent.executed == [("google__create_event", CREATE_ARGS)]
+    assert call_emails.call_emails(state) == {EMAIL: True}
+    await channel.stop()
+
+
+async def test_a_time_after_a_mention_of_email_reaches_the_model():
+    agent = ToolAgent([[Text("Ich schicke Ihnen eine E-Mail. Wann passt es Ihnen?")], [Text("Gut.")]])
+    channel, engine, _ = await _start(agent, confirmed_emails=())
+    for words in ("Hallo.", "Friday at 2"):
+        await engine.on_speech_input(CALL, words)
+    assert len(agent.calls) == 2 and engine.spoken[CALL][-1] == "Gut."
+    await channel.stop()
+
+
+async def test_lookalike_letters_do_not_pass_as_a_confirmed_address():
+    agent = ToolAgent([_create({**CREATE_ARGS, "attendees": "\u212aarl@web.de"})])  # KELVIN SIGN, lower() is "k"
+    channel, engine, _ = await _start(agent, appointment=True, modes=OFF, confirmed_emails=("karl@web.de",))
+    await engine.on_speech_input(CALL, "Bitte eintragen.")
+    assert agent.executed == []
+    assert agent.gate_results[0].deny_reason == tp.REASON_EMAIL_UNCONFIRMED
+    await channel.stop()
+
+
+def test_every_call_tool_that_takes_attendees_is_checked():
+    from pincer.integrations.google.tools_calendar import register_calendar_tools
+    from pincer.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    register_calendar_tools(registry, MagicMock())
+    schemas = {s["name"]: s["input_schema"]["properties"] for s in registry.get_schemas()}
+    assert "google__update_event" in schemas
+    takes_attendees = {n for n, p in schemas.items() if "attendees" in p and tp.tier_of(n) != tp.TIER_X}
+    assert takes_attendees == set(ict.EMAIL_ARGS)
 
 
 async def test_unattended_write_waits_for_the_address():
@@ -1872,7 +1916,7 @@ async def test_asked_for_address_is_read_back_without_the_model():
     assert engine.spoken[CALL][-3:] == [de_pack.EMAIL_GO_ON, de_pack.EMAIL_GO_ON, READBACK]
     assert len(agent.calls) == 1
     await engine.on_speech_input(CALL, "Ja.")
-    assert f"[EMAIL CONFIRMED] The caller's email address is {EMAIL}." in agent.calls[-1]["extra_system"]
+    assert f"[EMAIL CONFIRMED] The caller confirmed the address {EMAIL}." in agent.calls[-1]["extra_system"]
     assert call_emails.call_emails(state) == {EMAIL: True}
     await channel.stop()
 

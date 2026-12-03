@@ -14,10 +14,11 @@ still has them after the gate is gone.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pincer.voice import spoken_email
+from pincer.voice.prompts import get_prompt
 
 if TYPE_CHECKING:
     from pincer.voice.engine import CallState
@@ -33,7 +34,28 @@ MAX_ROUNDS = 4
 # A short plain answer ("Max") that may turn out to be the start of an address.
 _MAX_PLAIN_WORDS = 3
 
-_ASKED_RE = re.compile(r"\be-?mail|\bmail-?adress|пошт|\bат?дрес", re.IGNORECASE)
+# An email address being talked about. "Did you get my email?" and a postal
+# address ("поштова адреса") are something else.
+_EMAIL_NOUN_RE = re.compile(
+    # en + de: "email address", "E-Mail-Adresse", "Mailadresse"
+    r"\be-?mail[ -]?(?:address|adress)|\bmail-?adress"
+    # en: "your email", "what's the best email"
+    r"|\byour e-?mail\b|\b(?:what(?:'s| is)|which) (?:\w+ ){0,3}e-?mail\b"
+    # de: "Ihre E-Mail", "wie schreibt sich die E-Mail", "an welche E-Mail"
+    r"|\b(?:ihre|deine|welche) e-?mail\b|\bwie (?:\w+ ){0,4}e-?mail\b"
+    # uk: "електронна адреса", "адреса пошти", "яка у вас пошта", "імейл"
+    r"|\bелектронн\w* (?:адрес|пошт)|\bадрес\w* (?:електронної )?пошти|\bяк\w* (?:\w+ ){0,3}пошта\b"
+    r"|\b(?:імейл|емейл)|\bваш\w* e-?mail\b",
+    re.IGNORECASE,
+)
+_SPELL_RE = re.compile(r"\b(?:spell|dictate|buchstabier|diktier|продикту|по літерах|по буквах)", re.IGNORECASE)
+_REQUEST_RE = re.compile(
+    r"\b(?:need|give me|tell me|brauche|benötige|nennen|geben sie|gib mir|sagen sie|sag mir|потріб|назв|скаж)",
+    re.IGNORECASE,
+)
+_SENTENCE_RE = re.compile(r"[^.!?]+[.!?]*")
+# "Friday at 2" is a time, not the start of an address.
+_AT_DIGIT_RE = re.compile(r"@\d")
 
 
 def record_heard(state: CallState, address: str) -> None:
@@ -55,10 +77,14 @@ def call_emails(state: CallState) -> dict[str, bool]:
 
 def trusted_addresses(state: CallState) -> frozenset[str]:
     """Addresses that may be used without reading them back: confirmed on this
-    call, or given in writing by the owner who placed it.
+    call, or part of the task the owner placed it with.
 
-    Memory and thread context are left out on purpose: an address there may
-    have been misheard on an earlier call.
+    In chat the assistant words that task, so the text is the owner's by
+    approval, not by authorship: placing a call is approved with its purpose,
+    instructions and attendees shown. Reading such an address back would not
+    help either: the person called cannot vouch for an address the owner chose.
+    Memory and thread context are left out, because nobody approved what is in
+    them and an address there may have been misheard on an earlier call.
     """
     from pincer.voice import scheduling, tool_policy
 
@@ -68,7 +94,7 @@ def trusted_addresses(state: CallState) -> frozenset[str]:
     task = scheduling.get_appointment(state.call_sid)
     if task is not None:
         trusted.update(spoken_email.extract_addresses(task.attendees))
-    return frozenset(trusted)
+    return frozenset(a for a in trusted if a.isascii())  # no look-alike letters
 
 
 def strip_unconfirmed(value: Any, trusted: frozenset[str]) -> tuple[Any, list[str]]:
@@ -83,26 +109,24 @@ def strip_unconfirmed(value: Any, trusted: frozenset[str]) -> tuple[Any, list[st
             return [c for c, v in zip(cleaned, item, strict=True) if c or not v]
         if not isinstance(item, str):
             return item
-        unconfirmed = [a for a in spoken_email.extract_addresses(item) if a not in trusted]
-        for address in unconfirmed:
-            removed.append(address)
-            item = re.sub(rf"<?{re.escape(address)}>?", "", item, flags=re.IGNORECASE)
-        return re.sub(r"\s*,(?:\s*,)+\s*", ", ", item).strip(" ,;") if unconfirmed else item
+        before = len(removed)
+        item = spoken_email.replace_addresses(item, _drop)
+        if len(removed) == before:
+            return item
+        return re.sub(r"\s*,(?:\s*,)+\s*", ", ", re.sub(r"\s*<>", "", item)).strip(" ,;")
+
+    def _drop(address: str, written: str) -> str:
+        if address in trusted:
+            return written
+        removed.append(address)
+        return ""
 
     return _clean(value), list(dict.fromkeys(removed))
 
 
 def mark_unconfirmed(text: str, trusted: frozenset[str], mark: str) -> str:
     """``text`` with ``mark`` after every address nobody confirmed."""
-    for address in spoken_email.extract_addresses(text):
-        if address not in trusted:
-            text = re.sub(
-                rf"(?<![\w.+-]){re.escape(address)}(?![\w-])",
-                lambda m: f"{m.group(0)} {mark}",
-                text,
-                flags=re.IGNORECASE,
-            )
-    return text
+    return spoken_email.replace_addresses(text, lambda a, written: written if a in trusted else f"{written} {mark}")
 
 
 def guard_outcome(outcome: CallOutcome, state: CallState, language: str) -> None:
@@ -111,7 +135,7 @@ def guard_outcome(outcome: CallOutcome, state: CallState, language: str) -> None
     The extractor writes addresses from the raw transcript, so it may have
     misread one even when the call itself got it right."""
     trusted = trusted_addresses(state)
-    mark = report_texts(language)["mark"]
+    mark = get_prompt("EMAIL_REPORT", language)["mark"]
     outcome.task_result = mark_unconfirmed(outcome.task_result, trusted, mark)
     outcome.key_facts = [mark_unconfirmed(fact, trusted, mark) for fact in outcome.key_facts]
     for commitment in outcome.commitments:
@@ -123,12 +147,6 @@ def guard_outcome(outcome: CallOutcome, state: CallState, language: str) -> None
         suggestion["reason"] = mark_unconfirmed(" ".join([reason, *missing]).strip(), trusted, mark)
 
 
-def report_texts(language: str) -> dict[str, str]:
-    from pincer.voice.prompts import get_prompt
-
-    return dict(get_prompt("EMAIL_REPORT", language))
-
-
 def render_report_line(state: CallState, language: str) -> str:
     """The call's addresses for the owner's report; "" for none."""
     emails = call_emails(state)
@@ -137,7 +155,8 @@ def render_report_line(state: CallState, language: str) -> str:
     listed = confirmed or list(emails)
     if not listed:
         return ""
-    return report_texts(language)["confirmed" if confirmed else "heard"].format(emails=", ".join(listed))
+    texts = get_prompt("EMAIL_REPORT", language)
+    return str(texts["confirmed" if confirmed else "heard"]).format(emails=", ".join(listed))
 
 
 StepKind = Literal["none", "partial", "umlaut", "uncertain", "readback", "confirmed", "rejected", "failed"]
@@ -151,9 +170,7 @@ class Step:
     address: str = ""
     options: tuple[str, ...] = ()
     so_far: str = ""
-
-
-_NONE = Step("none")
+    reask: bool = False  # readback: the reply to the last one was unclear
 
 
 @dataclass
@@ -163,6 +180,7 @@ class EmailDialog:
     address: str = ""  # read back, waiting for a yes
     failures: int = 0
     _rounds: int = 0
+    _reasked: bool = False  # the read-back was repeated after an unclear reply
     _retry: bool = False  # the last address was rejected: the next words are likely a new try
     _umlauts: str = ""  # waiting for "ue or u?"
     _options: tuple[str, ...] = ()  # waiting for an answer to an open question
@@ -194,7 +212,7 @@ class EmailDialog:
 
     def _clear(self) -> None:
         self.address = self._umlauts = self._opening = ""
-        self._retry = False
+        self._retry = self._reasked = False
         self._options = ()
         self._fragments = []
 
@@ -236,7 +254,13 @@ class EmailDialog:
         if found is not None and found.complete:
             return self._take(found)
         corrected = spoken_email.correct_umlaut(address, text)
-        return self.read_back(corrected) if corrected else self._fail()
+        if corrected:
+            return self.read_back(corrected)
+        if not self._reasked and spoken_email.is_unclear(text):
+            step = self.read_back(address)
+            self._reasked = True
+            return replace(step, reask=True)
+        return self._fail()
 
     def _fail(self) -> Step:
         """Nothing usable: ask again, or give up."""
@@ -275,11 +299,13 @@ class EmailDialog:
             self._clear()
             if expecting and 0 < len(text.split()) <= _MAX_PLAIN_WORDS:
                 self._opening = text
-            return _NONE
+            return Step("none")
         if found.complete:
             return self._take(found)
         if not active and not spoken_email.names_provider(text):
-            return _NONE
+            return Step("none")
+        if not self._fragments and _AT_DIGIT_RE.search(found.so_far):
+            return Step("none")
         self._fragments.append(text)
         if len(self._fragments) > MAX_FRAGMENTS:
             return self._fail()
@@ -300,8 +326,17 @@ class EmailDialog:
 
 
 def asks_for_email(agent_text: str) -> bool:
-    """Whether the agent's last reply was about an email address."""
-    return bool(_ASKED_RE.search(agent_text))
+    """Whether the agent's last reply asks for an email address. One that only
+    mentions email, or goes on to ask something else, does not."""
+    if not _EMAIL_NOUN_RE.search(agent_text):
+        return False
+    sentences = _SENTENCE_RE.findall(agent_text)
+    questions = [s for s in sentences if s.rstrip().endswith("?")]
+    if questions:
+        return bool(_EMAIL_NOUN_RE.search(questions[-1]) or _SPELL_RE.search(questions[-1]))
+    return bool(_SPELL_RE.search(agent_text)) or any(
+        _EMAIL_NOUN_RE.search(s) and _REQUEST_RE.search(s) for s in sentences
+    )
 
 
 def umlaut_question(template: str, options: tuple[str, ...]) -> str:

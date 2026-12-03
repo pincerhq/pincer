@@ -525,11 +525,14 @@ several turns. Ukrainian covers the symbol words only.
 - **Nothing is sent to an address nobody confirmed.** Before `google__create_event`
   invites someone, the address is read back letter by letter, and only a plain
   yes counts. "Yes, but with ue" is a correction and leads to a new read-back.
-  So does a yes spoken over a read-back that was cut off. After two failed tries
-  the appointment can only be booked without that invitee.
-- Addresses you wrote yourself are not read back: those in the task or
-  instructions of a call you placed, and the attendees of a scheduled
-  appointment call. Addresses from memory or earlier calls are.
+  So does a yes spoken over a read-back that was cut off. An unclear reply
+  ("mhm") is asked once more. After two failed tries the appointment can only be
+  booked without that invitee.
+- Addresses in the task you placed the call with are not read back: those in its
+  purpose or instructions, and the attendees of a scheduled appointment call. In
+  chat the assistant words that task, so check the addresses in the approval
+  prompt for the call. Addresses the agent finds in memory or earlier calls
+  while it is on the phone are read back.
 - The caller's yes covers the spelling. Whether the write itself may run is still
   decided as described below, by the caller, your policy or your approval card.
 - Doubts are asked about, not guessed: "müller" is `mueller` or `muller`, and

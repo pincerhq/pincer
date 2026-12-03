@@ -15,8 +15,12 @@ import itertools
 import re
 import unicodedata
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from pincer.voice.safety_gates import ConfirmationStatus, parse_confirmation
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 DIGIT_WORDS: dict[str, dict[str, str]] = {
     "de": {
@@ -83,27 +87,26 @@ _DE_COMPOUND_RE = re.compile(
     r"(ein|zwei|drei|vier|fünf|sechs|sieben|acht|neun)und(" + "|".join(_DE_TENS) + r")", re.IGNORECASE
 )
 
-_AT_WORDS = frozenset({"@", "at", "ät", "aet", "klammeraffe", "affenschwanz", "собака"})
-_SYMBOL_WORDS = {
-    ".": ".",
-    "punkt": ".",
-    "dot": ".",
-    "крапка": ".",
-    "-": "-",
-    "minus": "-",
-    "bindestrich": "-",
-    "dash": "-",
-    "hyphen": "-",
-    "мінус": "-",
-    "дефіс": "-",
-    "_": "_",
-    "unterstrich": "_",
-    "underscore": "_",
-    "підкреслення": "_",
-    "+": "+",
-    "plus": "+",
-    "pluszeichen": "+",
-    "плюс": "+",
+# What the symbols are called. The first name is the one a read-back uses.
+_SYMBOL_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
+    "de": {
+        "@": ("at", "ät", "aet", "Klammeraffe", "Affenschwanz"),
+        ".": ("Punkt",),
+        "-": ("Minus", "Bindestrich"),
+        "_": ("Unterstrich",),
+        "+": ("Plus", "Pluszeichen"),
+    },
+    "en": {"@": ("at",), ".": ("dot",), "-": ("dash", "hyphen"), "_": ("underscore",), "+": ("plus",)},
+    "uk": {
+        "@": ("собака",),
+        ".": ("крапка",),
+        "-": ("мінус", "дефіс"),
+        "_": ("підкреслення",),
+        "+": ("плюс",),
+    },
+}
+_SYMBOL_WORDS = {symbol: symbol for symbol in "@.-_+"} | {
+    name.lower(): symbol for table in _SYMBOL_NAMES.values() for symbol, names in table.items() for name in names
 }
 # Two spoken words that are one symbol or letter.
 _PAIRS = {
@@ -184,11 +187,37 @@ _UMLAUTS = {"ä": ("ae", "a"), "ö": ("oe", "o"), "ü": ("ue", "u")}
 _MAX_OPTIONS = 4
 _MAX_JOINED_WORDS = 3
 
+# ASCII: with IGNORECASE alone, [a-z] also matches "ſ" and "ı", which a read-back says as S and I.
 _ADDRESS_RE = re.compile(
-    r"[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}", re.IGNORECASE
+    r"[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}", re.ASCII | re.IGNORECASE
 )
-_WRITTEN_RE = re.compile(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}", re.IGNORECASE)
+# Anything written like an address, other letters included: matching only the
+# ASCII end of "müller@web.de" would find a different address.
+_WRITTEN_RE = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[^\W\d_]{2,}")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:['’][^\W\d_]+)?|[@._+,;:!?-]")
+
+# Replies to a read-back or a question.
+_NO_WORDS = "nein|nee|no|kein|keine|ні"
+_DECLINE_RE = re.compile(rf"\b(?:{_NO_WORDS}|nicht nötig|not needed|не треба)\b", re.IGNORECASE)
+_UK_YES_RE = re.compile(r"\b(?:так|правильно|вірно|саме так)\b", re.IGNORECASE)
+_UK_NO_RE = re.compile(r"\b(?:ні|не|неправильно|невірно)\b", re.IGNORECASE)
+_BUT_RE = re.compile(
+    rf"\b(?:{_NO_WORDS}|aber|but|mit|with|without|ohne|nur|only|just|except|außer|instead|statt|sondern|not|nicht|"
+    r"almost|fast|nearly|wie|change|ändern|fehlt|missing|але|тільки|без|замість)\b",
+    re.IGNORECASE,
+)
+# Written with a dot or a hyphen, these would look like dictated letters.
+_OKAY_RE = re.compile(r"\bo\.\s?k\b\.?", re.IGNORECASE)
+_MURMUR_RE = re.compile(r"\b(?:u[hm]-hu[hm]|a-ha|m+-?hm+|wie bitte)\b", re.IGNORECASE)
+_WITH_E_RE = {
+    v: re.compile(rf"\b{v}\s?e\b|\b(?:mit|with)(?: an?| einem)? e\b|\b{v} (?:und|and) e\b", re.IGNORECASE)
+    for v in "aou"
+}
+_WITHOUT_E_RE = re.compile(
+    r"\b(?:ohne|without)(?: an?)? e\b|\b(?:nur|just|only|einfach|einfaches|normales|plain|simple)"
+    r"(?: mit| with)?(?: an?| einem)? [aou]\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -220,8 +249,17 @@ def is_valid_address(address: str) -> bool:
 
 def extract_addresses(text: object) -> list[str]:
     """Every written address in ``text``, lower-cased, in order, once each."""
-    found = (m.group(0).strip(".").lower() for m in _WRITTEN_RE.finditer(str(text or "")))
-    return list(dict.fromkeys(found))
+    return list(dict.fromkeys(_written(m) for m in _WRITTEN_RE.finditer(str(text or ""))))
+
+
+def replace_addresses(text: str, replace: Callable[[str, str], str]) -> str:
+    """``text`` with every written address replaced by ``replace(address, as written)``.
+    Finds exactly what ``extract_addresses`` finds."""
+    return _WRITTEN_RE.sub(lambda m: replace(_written(m), m.group(0)), text)
+
+
+def _written(match: re.Match[str]) -> str:
+    return match.group(0).strip(".").lower()
 
 
 # ── Tokens ───────────────────────────────────────────────────────────
@@ -327,10 +365,9 @@ def _atoms(text: str) -> list[_Atom]:
             atoms.append(_Atom("letters", digits))
             i += used
             continue
-        if tok in _AT_WORDS:
-            atoms.append(_Atom("at", "@"))
-        elif tok in _SYMBOL_WORDS:
-            atoms.append(_Atom("sep", _SYMBOL_WORDS[tok]))
+        if tok in _SYMBOL_WORDS:
+            symbol = _SYMBOL_WORDS[tok]
+            atoms.append(_Atom("at" if symbol == "@" else "sep", symbol))
         elif tok == ",":
             atoms.append(_Atom("pause", ","))
         elif tok.isdigit():
@@ -652,18 +689,11 @@ def is_filler(text: str) -> bool:
 
 # ── Replies to a read-back or a question ─────────────────────────────
 
-_UK_YES_RE = re.compile(r"\b(?:так|правильно|вірно|саме так)\b", re.IGNORECASE)
-_UK_NO_RE = re.compile(r"\b(?:ні|не|неправильно|невірно)\b", re.IGNORECASE)
-_BUT_RE = re.compile(
-    r"\b(?:aber|but|mit|with|without|ohne|nur|only|just|except|außer|instead|statt|sondern|not|nicht|kein|no|"
-    r"almost|fast|nearly|wie|change|ändern|fehlt|missing|але|тільки|без|замість)\b",
-    re.IGNORECASE,
-)
-
 
 def is_clean_yes(text: str) -> bool:
     """A yes with nothing in it that could correct the address. "Ja, aber mit
     ue" is a yes to ``parse_confirmation`` and a correction here."""
+    text = _OKAY_RE.sub("okay", text)
     status = parse_confirmation(text)
     if status != ConfirmationStatus.CONFIRMED and not (_UK_YES_RE.search(text) and not _UK_NO_RE.search(text)):
         return False
@@ -672,15 +702,21 @@ def is_clean_yes(text: str) -> bool:
     return not any(a.kind in ("letters", "sep") for a in _atoms(re.sub(r"\b[ai]\b", " ", text.lower())))
 
 
-_WITH_E_RE = {
-    v: re.compile(rf"\b{v}\s?e\b|\b(?:mit|with)(?: an?| einem)? e\b|\b{v} (?:und|and) e\b", re.IGNORECASE)
-    for v in "aou"
-}
-_WITHOUT_E_RE = re.compile(
-    r"\b(?:ohne|without)(?: an?)? e\b|\b(?:nur|just|only|einfach|einfaches|normales|plain|simple)"
-    r"(?: mit| with)?(?: an?| einem)? [aou]\b",
-    re.IGNORECASE,
-)
+def is_unclear(text: str) -> bool:
+    """Neither a yes, a no, nor a correction ("Mhm", "Wie bitte?"): worth asking once more."""
+    text = _MURMUR_RE.sub(" ", _OKAY_RE.sub("okay", text))
+    return (
+        parse_confirmation(text) == ConfirmationStatus.UNCLEAR
+        and not _UK_NO_RE.search(text)
+        and not _BUT_RE.search(text)
+        and parse(text) is None
+    )
+
+
+def declines(text: str) -> bool:
+    """Whether there is a no in the answer to "would you like to give an address?".
+    It may still hold an address ("no, it is x@y.de")."""
+    return _DECLINE_RE.search(text) is not None
 
 
 def resolve_umlauts(raw: str, text: str) -> str:
@@ -729,17 +765,11 @@ def choose_option(options: tuple[str, ...], text: str) -> str:
 
 # ── Saying an address ────────────────────────────────────────────────
 
-_SPOKEN_SYMBOLS = {
-    "de": {"@": " at ", ".": " Punkt ", "-": " Minus ", "_": " Unterstrich ", "+": " Plus "},
-    "en": {"@": " at ", ".": " dot ", "-": " dash ", "_": " underscore ", "+": " plus "},
-    "uk": {"@": " собака ", ".": " крапка ", "-": " мінус ", "_": " підкреслення ", "+": " плюс "},
-}
-
 
 def spell_email(email: str, language: str = "de") -> str:
     """'a.b@c.de' → 'A Punkt B at C Punkt D E'."""
-    words = _SPOKEN_SYMBOLS.get(str(language or "de")[:2], _SPOKEN_SYMBOLS["en"])
-    return "".join(words.get(ch, ch.upper() + " ") for ch in email).replace("  ", " ").strip()
+    names = _SYMBOL_NAMES.get(str(language or "de")[:2], _SYMBOL_NAMES["en"])
+    return " ".join(names[ch][0] if ch in names else ch.upper() for ch in email)
 
 
 __all__ = [
@@ -747,12 +777,15 @@ __all__ = [
     "SpokenEmail",
     "choose_option",
     "correct_umlaut",
+    "declines",
     "extract_addresses",
     "is_clean_yes",
     "is_filler",
+    "is_unclear",
     "is_valid_address",
     "names_provider",
     "parse",
+    "replace_addresses",
     "resolve_umlauts",
     "spell_email",
 ]

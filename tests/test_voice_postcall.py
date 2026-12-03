@@ -604,7 +604,9 @@ async def test_confirmed_email_is_reported_and_remembered(tmp_path, notify_captu
         CALL_SID, state, _transcript(), completed=True
     )
     assert "bestätigt): mueller@praxis.de" in report
-    assert any(note.endswith("confirmed on the call: mueller@praxis.de") for note in memory.notes)
+    assert any(
+        note.endswith("confirmed on the call (it may be someone else's): mueller@praxis.de") for note in memory.notes
+    )
 
 
 async def test_unconfirmed_email_never_reaches_a_follow_up_draft(tmp_path, notify_capture):

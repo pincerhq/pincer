@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   words run together) are asked about instead of guessed.
 - Behaviour change: `google__create_event` on a call no longer invites an address
   until the caller confirmed its read-back, also when calendar writes run
-  unattended. Addresses you wrote in the call's task are exempt. A refused one is
+  unattended. Addresses in the task you placed the call with are exempt. A refused one is
   denied as `email_unconfirmed`.
 - The receptionist no longer takes "nowak@…" as a refusal, or "yes, but with ue"
   as a yes.

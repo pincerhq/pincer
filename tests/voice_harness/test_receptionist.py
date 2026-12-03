@@ -894,6 +894,40 @@ async def test_booking_email_never_confirmed_books_without_it():
     assert await _booked_attendee(h) is None
 
 
+async def test_booking_email_spelled_again_after_a_no_is_no_refusal():
+    h = await _at_email_question()
+    await h.say("s punkt schmitt at web punkt de")
+    await h.say("Nein.")
+    await h.say("Nein, S C H M")
+    assert h.last() == "Ja, weiter bitte."
+    await h.say("I D T at web punkt de")
+    await h.say("Ja.")
+    assert await _booked_attendee(h) == "schmidt@web.de"
+
+
+async def test_model_cannot_invite_an_address_the_receptionist_did_not_confirm():
+    """Its read-back would be answered to the receptionist, and never confirm anything."""
+    h = await _start()
+    gate = h.channel.get_tool_gate(CALL)
+    spoken = list(h.spoken)
+    ran: list[bool] = []
+
+    async def execute():
+        ran.append(True)
+        return "ok", False
+
+    args = {
+        "summary": "Termin",
+        "start": "2026-08-18T10:00:00+02:00",
+        "end": "2026-08-18T10:30:00+02:00",
+        "attendees": "max@web.de",
+    }
+    result = await gate.run("google__create_event", args, execute, trusted_key=False)
+    assert result.deny_reason == tool_policy.REASON_EMAIL_UNCONFIRMED
+    assert ran == [] and h.spoken == spoken
+    assert gate.pending is None
+
+
 async def test_booking_disabled_degrades_to_message():
     h = await _start(profile_changes={"booking.enabled": False})
     await h.say("Ich brauche einen Termin.")

@@ -156,7 +156,6 @@ _GOODBYE_MARKERS = (
     "це все",
     "ні, дякую",
 )
-_DECLINE_EMAIL_RE = re.compile(r"\b(?:nein|nee|no|kein|keine|nicht nötig|not needed|ні|не треба)\b", re.IGNORECASE)
 _HUMAN_MARKERS = (
     "mensch",
     "mitarbeiter",
@@ -897,9 +896,9 @@ class ReceptionSession:
         """Collect, read back and confirm the address for the invitation
         (issue #295). Without a clean yes the booking goes on without one."""
         dialog = self.booking.email
-        if not dialog.awaiting_yes and _DECLINE_EMAIL_RE.search(text):
+        if not dialog.awaiting_yes and spoken_email.declines(text):
             found = spoken_email.parse(text)
-            if found is None or not (found.complete or dialog.collecting):
+            if found is None or not (found.complete or dialog.active):
                 dialog.reset()
                 return await self._booking_verify()
         step = dialog.hear(text, expecting=True, heard_question=self._last_line_heard())

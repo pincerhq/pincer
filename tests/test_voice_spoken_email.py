@@ -66,7 +66,15 @@ def test_syntax_is_checked_not_repaired(bad):
     assert not spoken_email.is_valid_address(bad)
 
 
-@pytest.mark.parametrize("text", ["Ja.", "Ja, genau, danke", "Yes, that's right", "Так, правильно"])
+def test_lookalike_letters_are_no_address():
+    """Read back, "ſ" sounds like S: the caller would confirm a different address."""
+    assert not spoken_email.is_valid_address("jo\u017fn@gmail.com")
+    assert not spoken_email.is_valid_address("g\u0131na@gmail.com")
+    found = spoken_email.parse("jo\u017fn at gmail dot com")
+    assert found is not None and not found.certain and not found.address
+
+
+@pytest.mark.parametrize("text", ["Ja, o.k.", "O.K.", "Ja.", "Ja, genau, danke", "Yes, that's right", "Так, правильно"])
 def test_clean_yes(text):
     assert spoken_email.is_clean_yes(text)
 
@@ -86,6 +94,24 @@ def test_clean_yes(text):
 )
 def test_not_a_clean_yes(text):
     assert not spoken_email.is_clean_yes(text)
+
+
+@pytest.mark.parametrize("text", ["Mhm", "Exactly", "uh-huh", "mm-hmm", "Wie bitte?", "Was?"])
+def test_unclear_reply(text):
+    assert spoken_email.is_unclear(text) and not spoken_email.is_clean_yes(text)
+
+
+@pytest.mark.parametrize("text", ["Nein", "Ні", "Ja", "Da fehlt was", "mit ue", "max at web punkt de"])
+def test_not_an_unclear_reply(text):
+    assert not spoken_email.is_unclear(text)
+
+
+@pytest.mark.parametrize("language", ["de", "en", "uk"])
+def test_the_parser_understands_every_symbol_a_read_back_says(language):
+    address = "a.b-c_d+1@web.de"
+    names = spoken_email.spell_email(address, language)
+    found = spoken_email.parse(names)
+    assert found is not None and (found.address, found.certain) == (address, True)
 
 
 def test_spell_email():
@@ -127,6 +153,62 @@ def test_dialog_yes_to_a_cut_off_read_back_does_not_count():
     assert dialog.hear("Ja").kind == "confirmed"
 
 
+@pytest.mark.parametrize("reply", ["Mhm", "Exactly", "uh-huh"])
+def test_dialog_asks_once_more_after_an_unclear_reply(reply):
+    dialog = EmailDialog()
+    dialog.read_back("john@gmail.com")
+    step = dialog.hear(reply)
+    assert (step.kind, step.address, step.reask) == ("readback", "john@gmail.com", True)
+    assert dialog.hear("yes").kind == "confirmed"
+    dialog.read_back("john@gmail.com")
+    assert [dialog.hear(reply).kind for _ in range(2)] == ["readback", "rejected"]
+
+
+@pytest.mark.parametrize("text", ["Friday at 2", "at 2", "Friday at 2 pm", "Freitag at two"])
+def test_dialog_a_time_is_no_address(text):
+    dialog = EmailDialog()
+    assert dialog.hear(text, expecting=True).kind == "none"
+    assert not dialog.collecting
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "What's your email address?",
+        "What is the best email to reach you?",
+        "I need your email address. Could you spell it?",
+        "Please spell your email address letter by letter.",
+        "Wie ist Ihre E-Mail-Adresse?",
+        "Wie schreibt sich die E-Mail?",
+        "Dann brauche ich noch Ihre Mailadresse.",
+        "Яка ваша електронна адреса?",
+        "Продиктуйте, будь ласка, вашу електронну пошту.",
+        "Який у вас імейл?",
+    ],
+)
+def test_asks_for_email(said):
+    assert call_emails.asks_for_email(said)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "I'll send you an email. What time works for you?",
+        "Did you get my email?",
+        "I have your email address. When suits you?",
+        "Ich schicke Ihnen eine E-Mail. Wann passt es Ihnen?",
+        "Haben Sie meine E-Mail bekommen?",
+        "Wie ist Ihre Adresse?",
+        "Яка ваша адреса?",
+        "Яка ваша поштова адреса?",
+        "Я надішлю вам імейл. О котрій вам зручно?",
+        "",
+    ],
+)
+def test_does_not_ask_for_email(said):
+    assert not call_emails.asks_for_email(said)
+
+
 def test_dialog_option_chosen_then_read_back():
     dialog = EmailDialog()
     assert _kinds(dialog, "john smith at gmail dot com", "john dot smith") == ["uncertain", "readback"]
@@ -163,6 +245,20 @@ def test_owner_task_is_trusted_only_on_owner_calls():
 def test_a_longer_trusted_address_does_not_vouch_for_its_tail():
     args, removed = call_emails.strip_unconfirmed({"to": "ann@x.de"}, frozenset({"joann@x.de"}))
     assert (args, removed) == ({"to": ""}, ["ann@x.de"])
+
+
+@pytest.mark.parametrize(
+    ("value", "kept", "removed"),
+    [
+        ("joanna@x.de, anna@x.de", "joanna@x.de", ["anna@x.de"]),
+        ("Anna <anna@x.de>, joanna@x.de", "Anna, joanna@x.de", ["anna@x.de"]),
+        ("müller@x.de", "", ["müller@x.de"]),  # not "mü": the whole address goes
+        ("die anna@x.de-Adresse", "die -Adresse", ["anna@x.de"]),
+        ("...anna@x.de", "", ["anna@x.de"]),
+    ],
+)
+def test_strip_unconfirmed_takes_whole_addresses(value, kept, removed):
+    assert call_emails.strip_unconfirmed(value, frozenset({"joanna@x.de"})) == (kept, removed)
 
 
 def test_drafts_lose_unconfirmed_addresses():

@@ -530,7 +530,10 @@ class InCallToolGate:
         if decision.action == "deny":
             return await self._deny(tool_name, args, decision, decision.reason)
         unconfirmed, malformed = self._unconfirmed_emails(tool_name, args)
-        if malformed or any(a in self._given_up for a in unconfirmed):
+        # The receptionist confirms the address itself, before it books. Here its model
+        # called the tool: nobody would hear the answer to a read-back.
+        unasked = bool(unconfirmed) and bool(self.state.metadata.get("receptionist"))
+        if malformed or unasked or any(a in self._given_up for a in unconfirmed):
             return await self._refuse_email(tool_name, args, decision, malformed)
         if decision.action == "need_verbal" and len(unconfirmed) <= 1:
             return await self._start_verify(tool_name, args, decision, "".join(unconfirmed))
@@ -907,9 +910,9 @@ class InCallToolGate:
         unconfirmed: list[str] = []
         for entry in _recipients(value):
             address = entry.lower()
-            if address in trusted:
+            if address in trusted and entry.isascii():
                 continue
-            if not spoken_email.is_valid_address(address):
+            if not spoken_email.is_valid_address(entry):
                 return [], True
             unconfirmed.append(address)
         return list(dict.fromkeys(unconfirmed)), False
@@ -984,7 +987,8 @@ class InCallToolGate:
             return self._email_confirmed(step.address, pending)
         if pending is not None:
             if step.kind == "readback" and step.address == pending.email:
-                await self.speak(self._verify_question(pending))  # it was cut off
+                question = self._verify_question(pending)
+                await self.speak(self.prompt("VERIFY_REASK").format(question=question) if step.reask else question)
                 return CallerVerdict(status="unclear", handled=True)
             self._drop_pending(pending)
             self._parked = ParkedCall(pending.tool_name, pending.arguments, pending.email)
@@ -1057,7 +1061,7 @@ class InCallToolGate:
         logger.info("Email address confirmed [%s]", self.call_sid)
         if pending is not None:
             return self._write_confirmed(pending)
-        note = f"[EMAIL CONFIRMED] The caller's email address is {address}. Use it exactly like this; do not ask again."
+        note = f"[EMAIL CONFIRMED] The caller confirmed the address {address}. Use exactly this; do not ask again."
         if parked is not None:
             note += (
                 f" Call the tool {parked.tool_name} NOW with exactly these arguments: "
