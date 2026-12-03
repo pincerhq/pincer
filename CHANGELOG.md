@@ -1409,10 +1409,13 @@ mounting a directory. Install the new `remote-skills` extra
   Within 24 hours of the onboarding question, each message is read for an
   answer by an extra LLM call before the turn ends. During a provider outage
   that call failed, with its retries, on every turn. Now three failures in a
-  row for a user and channel pause reading for an hour; then one read is tried,
-  and its failure pauses again. Failures still do not count as empty replies,
-  and the question stays open, but an answer sent during a pause is not read.
-  The pause is kept in memory, so a restart ends it.
+  row for a user and channel, each less than two hours after the one before,
+  pause reading for an hour; then one read is tried, and its failure pauses
+  again. Turns already running when the pause starts still finish their calls.
+  A client that disconnects counts as a failure only after waiting 15 seconds
+  for the call. Failures still do not count as empty replies, and the question
+  stays open, but an answer sent during a pause is not read. The pause is kept
+  in memory, so a restart ends it.
 - **Onboarding: an answer sent more than a day after the question is read
   instead of dropped (#272).** Before, the first message after the 24-hour
   answer window closed the gate without being read, so a late "I'm Ana,

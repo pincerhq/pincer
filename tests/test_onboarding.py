@@ -3,6 +3,7 @@
 import asyncio
 import time
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -13,8 +14,8 @@ import pytest_asyncio
 from pincer.core.agent import (
     _ONBOARDING_ANSWER_WINDOW_S,
     _ONBOARDING_EXTRACTION_MAX_TOKENS,
+    _ONBOARDING_FAILED_READS,
     _ONBOARDING_MAX_EMPTY_REPLIES,
-    _ONBOARDING_MAX_FAILED_READS,
     Agent,
     StreamEventType,
     _Onboarding,
@@ -137,6 +138,9 @@ async def _store_history(
 
 
 _PATHS = pytest.mark.parametrize("path", ["blocking", "stream"])
+_NO_ANSWER = '{"answers_question": false}'
+_ANSWER_ANA = '{"answers_question": true, "name": "Ana", "use_case": null, "language": null}'
+_NO_PAUSE = replace(_ONBOARDING_FAILED_READS, pause_s=0)  # as if the pause were over
 
 
 async def test_fresh_session_appends_question(
@@ -521,16 +525,13 @@ class _Extractor:
     def __init__(self) -> None:
         self.calls = 0
         self.answer: str | None = None
+        self.error: BaseException = RuntimeError("extractor down")
 
     async def __call__(self, prompt: str) -> LLMResponse:
         self.calls += 1
         if self.answer is None:
-            raise RuntimeError("extractor down")
+            raise self.error
         return _llm_text(self.answer)
-
-
-_NO_ANSWER = '{"answers_question": false}'
-_ANSWER_ANA = '{"answers_question": true, "name": "Ana", "use_case": null, "language": null}'
 
 
 @pytest.fixture
@@ -546,7 +547,7 @@ def reading_agent(extractor, settings, session_manager, cost_tracker, tool_regis
 
 
 async def _fail_until_paused(agent: Agent, path: str, user_id: str) -> None:
-    for n in range(_ONBOARDING_MAX_FAILED_READS):
+    for n in range(_ONBOARDING_FAILED_READS.max_failures):
         await _reply(agent, path, user_id, "web", f"Task {n}")
 
 
@@ -558,11 +559,11 @@ async def test_a_failing_extractor_within_the_window_pauses_reading(
     number of calls, and the gate stays open with nothing counted."""
     await _asked_now(session_manager, "user-p")
 
-    for n in range(_ONBOARDING_MAX_FAILED_READS * 2):
+    for n in range(_ONBOARDING_FAILED_READS.max_failures * 2):
         key = conversation_key("web", "user-p", f"conversation-{n % 2}")
         assert await _reply(reading_agent, path, "user-p", "web", f"Task {n}", session_key=key) == "Ok."
 
-    assert extractor.calls == _ONBOARDING_MAX_FAILED_READS
+    assert extractor.calls == _ONBOARDING_FAILED_READS.max_failures
     record = await _record(tmp_path, "user-p", "web")
     assert record is not None
     assert (record.attempts, record.completed_at) == (0, None)
@@ -578,16 +579,16 @@ async def test_reading_resumes_after_the_pause(
     await _fail_until_paused(reading_agent, path, "user-r")
 
     with monkeypatch.context() as over:
-        over.setattr("pincer.core.agent._ONBOARDING_READ_PAUSE_S", 0)
+        over.setattr("pincer.core.agent._ONBOARDING_FAILED_READS", _NO_PAUSE)
         await _reply(reading_agent, path, "user-r", "web", "Still down")
-    assert extractor.calls == _ONBOARDING_MAX_FAILED_READS + 1
+    assert extractor.calls == _ONBOARDING_FAILED_READS.max_failures + 1
 
     extractor.answer = _ANSWER_ANA
     await _reply(reading_agent, path, "user-r", "web", "I'm Ana")
-    assert extractor.calls == _ONBOARDING_MAX_FAILED_READS + 1  # paused again
+    assert extractor.calls == _ONBOARDING_FAILED_READS.max_failures + 1  # paused again
 
     with monkeypatch.context() as over:
-        over.setattr("pincer.core.agent._ONBOARDING_READ_PAUSE_S", 0)
+        over.setattr("pincer.core.agent._ONBOARDING_FAILED_READS", _NO_PAUSE)
         await _reply(reading_agent, path, "user-r", "web", "I'm Ana, again")
     record = await _record(tmp_path, "user-r", "web")
     assert record is not None and record.closed_by == "answer"
@@ -598,7 +599,7 @@ async def test_reading_resumes_after_the_pause(
 async def test_a_read_that_goes_through_resets_the_failures(session_manager, extractor, reading_agent):
     """Only failures in a row pause: an empty reply in between starts the count over."""
     await _asked_now(session_manager, "user-s")
-    for _ in range(_ONBOARDING_MAX_FAILED_READS - 1):
+    for _ in range(_ONBOARDING_FAILED_READS.max_failures - 1):
         await reading_agent.handle_message("user-s", "web", "Task")
     extractor.answer = _NO_ANSWER
     await reading_agent.handle_message("user-s", "web", "Task")
@@ -636,39 +637,63 @@ async def test_a_pause_does_not_hold_back_the_late_reads(
     for _ in range(_ONBOARDING_MAX_EMPTY_REPLIES + 1):
         await reading_agent.handle_message("user-w", "web", "Task")
 
-    assert extractor.calls == _ONBOARDING_MAX_FAILED_READS + _ONBOARDING_MAX_EMPTY_REPLIES
+    assert extractor.calls == _ONBOARDING_FAILED_READS.max_failures + _ONBOARDING_MAX_EMPTY_REPLIES
     record = await _record(tmp_path, "user-w", "web")
     assert record is not None and record.closed_by == "expired"
 
 
 @_PATHS
-async def test_a_turn_cancelled_during_extraction_counts_as_a_failure(
-    path, settings, session_manager, cost_tracker, tool_registry
+@pytest.mark.parametrize("slow", [True, False])
+async def test_a_turn_cancelled_during_extraction_counts_only_after_a_long_wait(
+    path, slow, monkeypatch, settings, session_manager, cost_tracker, tool_registry
 ):
-    """A web client that gives up on a slow extraction cancels the turn: the
-    cancellation goes through, and enough of them pause reading."""
+    """A client that gives up on a slow extraction counts as a failure; one that
+    just goes away says nothing about the provider. Either way the turn is cancelled."""
+    if slow:
+        monkeypatch.setattr("pincer.core.agent._ONBOARDING_SLOW_READ_S", 0)
     entered = asyncio.Event()
+    hanging = True
     calls = 0
 
     async def extract(prompt: str) -> LLMResponse:
         nonlocal calls
         calls += 1
         entered.set()
-        await asyncio.Event().wait()
-        raise AssertionError("unreachable")
+        if hanging:
+            await asyncio.Event().wait()
+        return _llm_text(_NO_ANSWER)
 
     agent = Agent(settings, _extracting_llm(extract), session_manager, cost_tracker, tool_registry)
     await _asked_now(session_manager, "user-c")
-    for _ in range(_ONBOARDING_MAX_FAILED_READS):
+    for _ in range(_ONBOARDING_FAILED_READS.max_failures):
         entered.clear()
         turn = asyncio.create_task(_reply(agent, path, "user-c", "web", "Task"))
         await asyncio.wait_for(entered.wait(), 5)
         turn.cancel()
         with pytest.raises(asyncio.CancelledError):
             await turn
+    hanging = False
 
     assert await asyncio.wait_for(_reply(agent, path, "user-c", "web", "Task"), 5) == "Ok."
-    assert calls == _ONBOARDING_MAX_FAILED_READS
+    assert calls == _ONBOARDING_FAILED_READS.max_failures + (0 if slow else 1)
+
+
+async def test_a_disconnect_during_the_retry_after_a_pause_leaves_it_to_the_next_message(
+    monkeypatch, session_manager, extractor, reading_agent
+):
+    await _asked_now(session_manager, "user-d")
+    await _fail_until_paused(reading_agent, "blocking", "user-d")
+    monkeypatch.setattr("pincer.core.agent._ONBOARDING_FAILED_READS", replace(_ONBOARDING_FAILED_READS, pause_s=0.05))
+    await asyncio.sleep(0.06)
+    monkeypatch.setattr(extractor, "error", asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await reading_agent.handle_message("user-d", "web", "Task")
+    calls = extractor.calls
+
+    extractor.answer = _NO_ANSWER
+    await reading_agent.handle_message("user-d", "web", "Task")
+
+    assert extractor.calls == calls + 1
 
 
 async def test_a_failing_extractor_pauses_for_a_user_asked_before_the_table(
@@ -683,10 +708,10 @@ async def test_a_failing_extractor_pauses_for_a_user_asked_before_the_table(
         **{ONBOARDING_PROMPT_SENT_KEY: "true"},
     )
 
-    for n in range(_ONBOARDING_MAX_FAILED_READS * 2):
+    for n in range(_ONBOARDING_FAILED_READS.max_failures * 2):
         await reading_agent.handle_message("user-o", "web", f"Task {n}")
 
-    assert extractor.calls == _ONBOARDING_MAX_FAILED_READS
+    assert extractor.calls == _ONBOARDING_FAILED_READS.max_failures
     assert await _record(tmp_path, "user-o", "web") is None
 
 

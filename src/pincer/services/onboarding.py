@@ -16,15 +16,33 @@ if TYPE_CHECKING:
 # (database url, user id, channel) pairs known to be done with onboarding, so
 # their turns read nothing. Done is final, short of a rename (`forget_user`).
 _COMPLETED_CACHE_SIZE = 4096
+# Pairs whose reads are failing (`_failed_reads`).
+_FAILED_READS_SIZE = 4096
 
 _completed: OrderedDict[tuple[str | None, str, str], None] = OrderedDict()
 
-# Per (database url, user id, channel): how many reads in a row failed, and the
-# monotonic time of the last one. Process-wide and never stored: a restart or
-# another process only costs a few more failing calls.
-_FAILED_READS_SIZE = 4096
 
-_failed_reads: OrderedDict[tuple[str | None, str, str], tuple[int, float]] = OrderedDict()
+@dataclass(frozen=True, slots=True)
+class FailedReadsRule:
+    """When failed reads of a user's messages pause reading, in seconds."""
+
+    max_failures: int  # this many in a row pause it
+    pause_s: float  # for this long after the last one
+    run_s: float  # a failure this old is no longer part of the run; longer than `pause_s`
+
+
+@dataclass(slots=True)
+class _FailedReads:
+    """A run of failed reads; times are monotonic."""
+
+    failures: int = 0
+    failed_at: float = 0.0
+    retried_at: float | None = None  # when the read trying again after a pause began, while it runs
+
+
+# Process-wide and never stored: a restart or another process only costs a few
+# more failing calls.
+_failed_reads: OrderedDict[tuple[str | None, str, str], _FailedReads] = OrderedDict()
 
 
 def _remember_completed(url: str | None, user_id: str, channel: str) -> None:
@@ -70,27 +88,50 @@ class OnboardingService(DatabaseService):
         _completed.move_to_end(key)
         return True
 
-    def note_failed_read(self, user_id: str, channel: str, *, now: float) -> int:
-        """Count a read whose extraction call failed; how many have now failed
-        in a row. Kept in memory only. `now` is monotonic, as in `reads_paused`."""
+    def begin_read(self, user_id: str, channel: str, *, now: float, rule: FailedReadsRule) -> bool:
+        """Whether a message may be read now, at monotonic time `now`; False while reads are paused.
+
+        Once the pause is over, the first caller gets the one read that tries
+        again, and the others stay paused until it ends. Pass the same `now` as
+        `started` to the method that ends the read.
+        """
+        run = _failed_reads.get((self._url, user_id, channel))
+        if run is None or run.failures < rule.max_failures or now - run.failed_at >= rule.run_s:
+            return True
+        if now - (run.failed_at if run.retried_at is None else run.retried_at) < rule.pause_s:
+            return False
+        run.retried_at = now
+        return True
+
+    def fail_read(self, user_id: str, channel: str, *, started: float, now: float, rule: FailedReadsRule) -> bool:
+        """Count a read whose extraction call failed; True when reads are now
+        paused. A read begun `run_s` or more after the last failure starts a new run."""
         key = (self._url, user_id, channel)
-        failures = _failed_reads.get(key, (0, now))[0] + 1
-        _failed_reads[key] = (failures, now)
+        run = _failed_reads.get(key)
+        if run is None or started - run.failed_at >= rule.run_s:
+            run = _failed_reads[key] = _FailedReads()
+        run.failures += 1
+        run.failed_at = now
+        run.retried_at = None
         _failed_reads.move_to_end(key)
         while len(_failed_reads) > _FAILED_READS_SIZE:
             _failed_reads.popitem(last=False)
-        return failures
+        return run.failures >= rule.max_failures
 
-    def reads_paused(self, user_id: str, channel: str, *, now: float, max_failures: int, pause_s: float) -> bool:
-        """True for `pause_s` after the last of `max_failures` or more failed
-        reads in a row. The count outlives the pause, so one more failure
-        pauses again; `clear_failed_reads` ends it."""
-        failures, failed_at = _failed_reads.get((self._url, user_id, channel), (0, now))
-        return failures >= max_failures and now - failed_at < pause_s
+    def pass_read(self, user_id: str, channel: str, *, started: float) -> None:
+        """An extraction call went through: the run of failures is over, unless
+        one of them came after this read began."""
+        key = (self._url, user_id, channel)
+        run = _failed_reads.get(key)
+        if run is not None and run.failed_at <= started:
+            del _failed_reads[key]
 
-    def clear_failed_reads(self, user_id: str, channel: str) -> None:
-        """An extraction call went through: the failures are no longer in a row."""
-        _failed_reads.pop((self._url, user_id, channel), None)
+    def abandon_read(self, user_id: str, channel: str, *, started: float) -> None:
+        """A read ended with nothing learned: if it was the one trying again
+        after a pause, the next message may."""
+        run = _failed_reads.get((self._url, user_id, channel))
+        if run is not None and run.retried_at == started:
+            run.retried_at = None
 
     async def get(self, user_id: str, channel: str) -> OnboardingRecord | None:
         async with session_scope(self._url) as session:
