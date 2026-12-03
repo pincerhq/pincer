@@ -468,6 +468,16 @@ def test_one_of_the_turns_at_once_tries_again_after_a_pause():
     assert service.begin_read("u", "web", now=151.0, rule=_RULE)
 
 
+def test_a_retry_still_running_holds_back_no_read_once_the_run_is_old():
+    service = OnboardingService(None)
+    _fail(service, 0.0, 1.0, 2.0)
+    run_ends = 2.0 + _RULE.run_s
+    assert service.begin_read("u", "web", now=run_ends - 10.0, rule=_RULE)  # the retry, which never ends
+    assert not service.begin_read("u", "web", now=run_ends - 1.0, rule=_RULE)
+
+    assert [service.begin_read("u", "web", now=run_ends + at, rule=_RULE) for at in (0.0, 1.0)] == [True, True]
+
+
 def test_a_read_begun_before_the_failures_does_not_end_their_run():
     service = OnboardingService(None)
     _fail(service, 1.0, 2.0, 3.0)
