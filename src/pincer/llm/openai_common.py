@@ -97,6 +97,8 @@ _SERVER_ERROR_KINDS = {
 _HTTP_STATUS_CODE = re.compile(r"[1-5][0-9]{2}")
 # The first wait after a 429, which the SDK's error carries no retry-after for here; it doubles per retry
 _RATE_LIMIT_WAIT_S = 5.0
+# How much of an error body goes into an error's text (a gateway can answer with a whole HTML page)
+_ERROR_BODY_CHARS = 500
 
 
 def cap_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -216,7 +218,7 @@ def _usage_counts(usage: Any) -> TokenCounts:
     prompt = _token_count(getattr(usage, "prompt_tokens", 0))
     details = getattr(usage, "prompt_tokens_details", None)
     read = _token_count(getattr(details, "cached_tokens", 0))
-    # Not in the SDK's model: read from the response's extra fields
+    # Typed in the 3.x SDK (an int), absent from a response of an endpoint that does not report it
     written = _token_count(getattr(details, "cache_write_tokens", 0))
     return TokenCounts(
         input_tokens=max(0, prompt - read - written),
@@ -237,7 +239,7 @@ def _responses_usage_counts(usage: Any) -> TokenCounts:
     total = _token_count(getattr(usage, "input_tokens", 0))
     details = getattr(usage, "input_tokens_details", None)
     read = _token_count(getattr(details, "cached_tokens", 0))
-    # Not in the SDK's model: read from the response's extra fields
+    # Typed in the 3.x SDK (an int), absent from a response of an endpoint that does not report it
     written = _token_count(getattr(details, "cache_write_tokens", 0))
     return TokenCounts(
         input_tokens=max(0, total - read - written),
@@ -291,11 +293,27 @@ class _StreamFailure(NamedTuple):
     detail: str  # what the error says
 
 
+def _error_text(error: openai.APIStatusError) -> str:
+    """What an HTTP error says. The SDK's own message holds only the server's `error.message` (since 3.38), and
+    a bare `Error code: 422` when the body has none (`{"detail": ...}`, a string `error`, plain text, HTML), so
+    the body is added then, and the body's `code` when the message lacks it: the agent recognises a history
+    that is too long (`context_length_exceeded`) from this text."""
+    text = error.message
+    body = error.body
+    if text.strip() == f"Error code: {error.status_code}" and body not in (None, "", {}, []):
+        shown = body if isinstance(body, str) else json.dumps(body, default=str)
+        text += f" - {shown[:_ERROR_BODY_CHARS]}"
+    code = body.get("code") if isinstance(body, dict) else None
+    if code is not None and str(code) not in text:
+        text += f" (code: {code})"
+    return text
+
+
 def _stream_failure(error: openai.APIError | _StreamFailed) -> _StreamFailure:
     """How to handle a failed stream request: an HTTP error, a Responses failure event, or the SDK's
     error for an error payload inside a stream (Azure's Responses shape, a Chat Completions error chunk)."""
     if isinstance(error, openai.APIStatusError):
-        detail = f"{error.status_code} {error.message}"
+        detail = f"{error.status_code} {_error_text(error)}"
         return _StreamFailure(error.status_code == 429, transient_status(error.status_code), detail)
     kinds = {_error_kind(kind) for kind in (error.code, error.type) if isinstance(kind, str | int)}
     statuses = {int(kind) for kind in kinds if _HTTP_STATUS_CODE.fullmatch(kind)}
@@ -492,7 +510,7 @@ class OpenAICompatibleProvider(SDKClientProvider[AsyncOpenAI]):
             except openai.APIStatusError as e:
                 if attempt == 0 and responses and learn_from_error(self._settings, self._provider_name, e, caps):
                     continue  # the endpoint has no /responses: the same request goes to Chat Completions
-                message = f"{self._provider_name} API error: {e.status_code} {e.message}"
+                message = f"{self._provider_name} API error: {e.status_code} {_error_text(e)}"
                 wire = wire_tag(self._provider_name, kwargs["model"])
                 raise LLMError(message, retryable=transient_status(e.status_code), wire=wire) from e
             except openai.APIConnectionError as e:
@@ -570,7 +588,7 @@ class OpenAICompatibleProvider(SDKClientProvider[AsyncOpenAI]):
         except openai.APIStatusError as e:
             # A 404 here switches the endpoint's compaction off (the Compactor then uses the summary model)
             learn_from_error(self._settings, self._provider_name, e, caps)
-            message = f"{self._provider_name} API error: {e.status_code} {e.message}"
+            message = f"{self._provider_name} API error: {e.status_code} {_error_text(e)}"
             raise LLMError(message, retryable=transient_status(e.status_code)) from e
         except openai.APIConnectionError as e:
             raise LLMError(f"{self._provider_name} connection error: {e}") from e
