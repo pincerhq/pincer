@@ -31,6 +31,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unless they answer `y` to the prompt and parse the `API key: …` /
   `Password: …` line; without a terminal they get exit code 3 instead.
 
+#### `PINCER_PROMPT_CACHE_TTL`: Claude's cache lifetime, `5m` or `1h`
+
+- New setting with the two lifetimes the Anthropic API takes, default `1h`: nothing changes until you set it. It
+  sets the explicit cache breakpoints on the tools and the system prompt; `5m` sends them as the API's default
+  5-minute kind, `1h` as before. The conversation's automatic breakpoint stays at 5 minutes, and OpenAI-wire
+  endpoints are unaffected.
+- A 5-minute cache write costs 1.25x the input price and a 1-hour write 2x (Sonnet 5.5: $2.50 against $4.00 per
+  million tokens), so `5m` writes a prefix for less and keeps it for five minutes of silence instead of an hour.
+  Cost records already store writes by lifetime and price each at its own `[pricing]` rate.
+- Any other value (`30m`, `1H`) stops startup with a message naming `5m` and `1h`. An empty environment variable
+  counts as unset, as for every setting.
+- Not yet verified against the live API: no request with `5m` has been sent. The final measurement of the
+  tool-selection work reports the first-request cost at `5m`.
+
 #### Voice: email addresses said on a call are parsed and confirmed (#295)
 
 - German and English addresses are recognised from natural speech, letter by
