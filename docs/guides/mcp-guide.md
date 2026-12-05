@@ -422,13 +422,35 @@ on and no memory tools: it only selects (default and recent tools first, then
 registry order) when an OpenAI-wire provider is reachable, and sends every tool
 otherwise. Under `pincer run` the web chat shares the full agent.
 
+**Deferred tools (`anthropic` with `claude-sonnet-5-5`).** On the built-in
+`anthropic` provider and that model (no other, and no compatible endpoint), the
+growing list above would re-write Claude's prompt cache on every append, because
+the tools come first in the prompt. So there Pincer declares every registered
+tool once, in registry order: the default tools and the memory server's tools
+normally, all others with `defer_loading` (which the API does not bill). The
+tools the selector picks reach the model in a system-role `tool_addition`
+message placed after the user message of the turn that picked them (beta
+`inline-tools-2026-09-15`), and the declared tools never change, nor does the
+system prompt, which is built from the whole registry in this mode (its tool
+hints cover every tool). Each user message stores the names of the tools it
+surfaced (`tool_additions`, migration 0039), so the additions are sent again in
+place on every request and after a restart. A turn names the tools of its list
+that the conversation has not been given yet: after a compaction or a cut the
+next turn surfaces what went with the removed messages, and a conversation whose
+list was built before this (or on OpenAI) is surfaced whole by its first turn,
+about 350 tokens per tool, once. Scheduled and other headless runs work the same
+way; voice calls do not use it. The session's tool list is unchanged and is what
+OpenAI-wire requests and a failover send. Other Claude models are not measured
+for this beta and keep the list.
+
 The ranking query is the user's message plus the end of the assistant message
 it answers, so a short "ja, bitte" to a proposal still ranks the proposed tool.
 When a skill is loaded mid-turn (`load_skill`, in chat and in scheduled
 actions), the turn's tools are selected again with the skill's text first, so
 the skill can reach tools the message didn't rank; tools already called stay,
 and a scheduled action still picks only from its `allowed_tools`. The system
-prompt is rebuilt with the new set, so its tool hints match. A failed load
+prompt is rebuilt with the new set, so its tool hints match (except in deferred
+mode, where it never changes). A failed load
 (`Error: no skill named …`) changes nothing.
 
 Ranking runs on the memory server: its `tool_index_sync` / `tool_index_search`

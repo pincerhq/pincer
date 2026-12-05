@@ -210,6 +210,33 @@ Always on, without setting anything:
   without Telegram, WhatsApp or Teams, tools that need approval ran without
   asking.
 
+#### Sonnet 5.5 on Anthropic declares every tool once and is given its picks by messages (deferred tools)
+
+- On the built-in `anthropic` provider with `claude-sonnet-5-5` (no other model, and not a compatible endpoint such
+  as Foundry), a conversation above `PINCER_TOOL_SELECTION_MAX` tools no longer sends a growing tool list. Every
+  registered tool is declared once, in registry order: the default tools and the memory MCP server's tools normally,
+  all others with `defer_loading`, which the API does not bill (a probe on a 234-tool registry counted 9,443
+  prompt tokens against 51,810). The tools a turn picks reach the model through a system-role `tool_addition`
+  message placed after that turn's user message (beta `inline-tools-2026-09-15`). The declared tools and the system
+  prompt are then identical for the whole conversation, so a tool addition no longer re-writes the prompt cache and
+  no longer makes the API drop earlier thinking blocks (the probe measured 6.5 times less for an append turn).
+- The system prompt is built from the whole registry in this mode, so its tool hints and MCP server block cover every
+  tool, not the ones picked so far, and a skill loaded mid-turn does not rebuild it. Scheduled and other headless
+  runs use the same mode (their `allowed_tools` subset is the registry). Voice calls are unchanged.
+- Each user message stores the names of the tools surfaced with it (new nullable JSON column `tool_additions` on
+  `pincer_session_messages`, migration 0039, runnable downgrade: it drops the column and the records, no row). The
+  additions are sent again in place on every later request and after a restart. A turn records what its list holds
+  that the conversation has not been given yet, so a message cut from the history (a shrink, a repair, a
+  compaction) takes its record with it and the next turn surfaces what is missing, and a list built before this
+  change, or on the OpenAI wire, is surfaced whole by its first deferred turn (about 350 tokens per tool, once).
+  The record is written on every wire, so a conversation can fail over to another provider and keeps its list.
+- The conversation's list in the session metadata is unchanged and still drives OpenAI-wire requests and a failover
+  to them. Every other model and endpoint keeps the list as before. The documentation also names Opus 4.8, 5 and
+  5.5, Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2 and Haiku 5.5 for this beta; they are not measured here, so not
+  enabled.
+- Not yet verified live: the tests use a scripted Anthropic transport. The final measurement of the tool-selection
+  work checks the first-request cost, the prompt cache and the dropped thinking blocks against the real API.
+
 #### Tool selection runs on every provider, with a cap of 50 and a headroom of 15
 
 - Selection used to apply only with an OpenAI-wire default or failover provider. It now applies whenever the
