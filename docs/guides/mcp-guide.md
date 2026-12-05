@@ -449,9 +449,15 @@ When a skill is loaded mid-turn (`load_skill`, in chat and in scheduled
 actions), the turn's tools are selected again with the skill's text first, so
 the skill can reach tools the message didn't rank; tools already called stay,
 and a scheduled action still picks only from its `allowed_tools`. The system
-prompt is rebuilt with the new set, so its tool hints match (except in deferred
-mode, where it never changes). A failed load
-(`Error: no skill named …`) changes nothing.
+prompt is rebuilt with the new set, so its tool hints match. In deferred mode
+the prompt never changes: the skill's newly ranked tools arrive in a
+`tool_addition` message directly after the tool results of the step that loaded
+the skill, recorded on the last of those results (so it is sent again in place
+on later requests). A failed load (`Error: no skill named …`) changes nothing.
+
+A `tool_addition` message always follows a whole run of consecutive user
+messages or tool results, never one of them in the middle: the API takes a
+system message only as the last entry or before an assistant message.
 
 Ranking runs on the memory server: its `tool_index_sync` / `tool_index_search`
 tools embed tool names and descriptions with

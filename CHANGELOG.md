@@ -223,6 +223,14 @@ Always on, without setting anything:
 - The system prompt is built from the whole registry in this mode, so its tool hints and MCP server block cover every
   tool, not the ones picked so far, and a skill loaded mid-turn does not rebuild it. Scheduled and other headless
   runs use the same mode (their `allowed_tools` subset is the registry). Voice calls are unchanged.
+- A skill loaded mid-turn (`load_skill`) surfaces the tools it ranks in the same turn: an addition message placed
+  directly after the step's tool results, recorded on the last of them (in chat, streaming and scheduled runs). A
+  failed load, or a skill whose tools the conversation already holds, adds nothing. In list mode a skill load appends
+  to the conversation's list as before.
+- An addition is always placed after the whole run of consecutive user messages (and tool results, which the API
+  takes as one user message) that holds the record, never between them: the API takes a system message only as the
+  last entry or before an assistant message. A user message that was saved without a reply no longer makes every
+  later request of the conversation invalid.
 - Each user message stores the names of the tools surfaced with it (new nullable JSON column `tool_additions` on
   `pincer_session_messages`, migration 0039, runnable downgrade: it drops the column and the records, no row). The
   additions are sent again in place on every later request and after a restart. A turn records what its list holds
