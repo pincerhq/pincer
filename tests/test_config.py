@@ -651,3 +651,12 @@ def test_an_empty_prompt_cache_ttl_fails_the_load_but_an_empty_variable_is_unset
         Settings(prompt_cache_ttl="", data_dir=tmp_path, _env_file=None)  # type: ignore[arg-type, call-arg]
     monkeypatch.setenv("PINCER_PROMPT_CACHE_TTL", "")
     assert _settings_from_env(tmp_path).prompt_cache_ttl == "1h"
+
+
+def test_the_compatible_endpoint_sends_a_bearer_key_unless_the_x_api_key_header_is_asked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER", raising=False)
+    assert _settings_from_env(tmp_path).anthropic_compatible_x_api_key_header is False
+    monkeypatch.setenv("PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER", "true")
+    assert _settings_from_env(tmp_path).anthropic_compatible_x_api_key_header is True

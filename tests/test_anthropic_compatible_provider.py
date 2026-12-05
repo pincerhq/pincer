@@ -1271,3 +1271,210 @@ class TestOneBearerCredential:
 
         assert len(seen) == 1
         assert "traceparent" not in seen[0].headers
+
+
+class TestXApiKeyHeader:
+    """`PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER`: the provider's own client construction (the SDK's real
+    client; its transport replaced by a mock that keeps the HTTP client's hooks and redirect following)."""
+
+    _DECOYS = ("decoy-token-from-the-environment", "decoy-key-from-the-environment")
+
+    @staticmethod
+    def _install(monkeypatch, script: list[Any] | None = None) -> list[Any]:
+        """Replace `AsyncAnthropic` in the provider module by the real class on a recording transport.
+        `script` holds one handler per request (`request -> response`); without one every request is answered."""
+        import httpx2
+        from anthropic import AsyncAnthropic
+
+        seen: list[Any] = []
+        queue = list(script or [])
+
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            seen.append(request)
+            if queue:
+                return queue.pop(0)(request)
+            return _answer(request)
+
+        def build(**kwargs: Any) -> AsyncAnthropic:
+            # What the provider hands the SDK as its HTTP client contributes its hooks and its redirect rule,
+            # the transport is the mock's
+            made = kwargs.pop("http_client", None)
+            options: dict[str, Any] = {}
+            if made is not None:
+                options = {
+                    "event_hooks": made.event_hooks,
+                    "auth": made.auth,
+                    "follow_redirects": made.follow_redirects,
+                }
+            client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle), **options)
+            return AsyncAnthropic(**kwargs, http_client=client)
+
+        monkeypatch.setattr(f"{MODULE}.AsyncAnthropic", build)
+        # credentials a developer's shell may hold: an explicit key must win, and be the only one sent
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", TestXApiKeyHeader._DECOYS[0])
+        monkeypatch.setenv("ANTHROPIC_API_KEY", TestXApiKeyHeader._DECOYS[1])
+        return seen
+
+    @staticmethod
+    def _settings(
+        anthropic_settings, *, flag: bool = True, key: str = "proxy-the-key", base_url: str = "https://proxy.example/v1"
+    ):
+        return anthropic_settings.model_copy(
+            update={
+                "anthropic_api_key": SecretStr("sk-ant-the-key"),
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": base_url,
+                "anthropic_compatible_api_key": SecretStr(key),
+                "anthropic_compatible_x_api_key_header": flag,
+            }
+        )
+
+    @staticmethod
+    async def _complete(settings, provider: str = "my-claude") -> None:
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        llm = AnthropicCompatibleProvider(settings, provider)
+        try:
+            await llm.complete(_HI)
+        finally:
+            await llm.close()
+
+    async def test_with_the_setting_on_the_key_goes_out_as_x_api_key_and_no_bearer(
+        self, anthropic_settings, monkeypatch
+    ):
+        seen = self._install(monkeypatch)
+
+        await self._complete(self._settings(anthropic_settings))
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        assert headers.get("x-api-key") == "proxy-the-key"
+        assert "authorization" not in headers
+        assert not any(decoy in str(headers) for decoy in self._DECOYS)
+
+    async def test_the_built_in_anthropic_provider_ignores_the_setting(self, anthropic_settings, monkeypatch):
+        seen = self._install(monkeypatch)
+
+        await self._complete(self._settings(anthropic_settings), provider="anthropic")
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        assert headers.get("authorization") == "Bearer sk-ant-the-key"
+        assert "x-api-key" not in headers
+
+    async def test_with_the_setting_off_the_key_goes_out_as_a_bearer_token(self, anthropic_settings, monkeypatch):
+        seen = self._install(monkeypatch)
+        settings = self._settings(anthropic_settings, flag=False)
+
+        await self._complete(settings)
+
+        assert settings.anthropic_compatible_x_api_key_header is False  # precondition: the setting is off
+        assert len(seen) == 1
+        assert seen[0].headers.get("authorization") == "Bearer proxy-the-key"
+        assert "x-api-key" not in seen[0].headers
+
+    async def test_a_keyless_endpoint_gets_the_placeholder_as_x_api_key(self, anthropic_settings, monkeypatch):
+        seen = self._install(monkeypatch)
+
+        await self._complete(self._settings(anthropic_settings, key=""))
+
+        assert len(seen) == 1
+        assert seen[0].headers.get("x-api-key") == "none"
+        assert "authorization" not in seen[0].headers
+
+    @staticmethod
+    def _redirect(location: str):
+        import httpx2
+
+        return lambda request: httpx2.Response(307, headers={"location": location})
+
+    @staticmethod
+    def _credentials(request: Any) -> tuple[str, str | None, str | None]:
+        return (request.url.host, request.headers.get("x-api-key"), request.headers.get("authorization"))
+
+    async def test_a_redirect_to_another_origin_does_not_carry_the_key_and_it_does_not_come_back(
+        self, anthropic_settings, monkeypatch
+    ):
+        """The HTTP layer strips an Authorization header when a redirect leaves the origin but copies any other,
+        so a key in X-Api-Key would follow the redirect to the other host."""
+        seen = self._install(
+            monkeypatch,
+            [
+                self._redirect("https://other.example/v1/messages"),
+                self._redirect("https://proxy.example/again/v1/messages"),
+            ],
+        )
+
+        await self._complete(self._settings(anthropic_settings))
+
+        assert [self._credentials(r) for r in seen] == [
+            ("proxy.example", "proxy-the-key", None),
+            ("other.example", None, None),
+            ("proxy.example", None, None),
+        ]
+
+    @pytest.mark.parametrize(
+        "base_url", ["https://proxy.example/v1", "https://proxy.example:443/v1", "HTTPS://Proxy.Example/v1"]
+    )
+    async def test_a_redirect_within_the_origin_keeps_the_key(self, anthropic_settings, monkeypatch, base_url):
+        """Whatever way the configured URL spells its origin (default port, letter case)."""
+        seen = self._install(monkeypatch, [self._redirect("https://proxy.example/elsewhere/v1/messages")])
+
+        await self._complete(self._settings(anthropic_settings, base_url=base_url))
+
+        assert [self._credentials(r) for r in seen] == [
+            ("proxy.example", "proxy-the-key", None),
+            ("proxy.example", "proxy-the-key", None),
+        ]
+
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    @pytest.mark.parametrize("retrying", [True, False], ids=["sdk-retries", "no-retry-copy"])
+    async def test_every_attempt_and_the_no_retry_copy_of_the_client_send_the_key_header(
+        self, anthropic_settings, monkeypatch, method, retrying
+    ):
+        """An SDK retry sends a new request, and the router's `rate_limit_retries(False)` sends through
+        `with_options(max_retries=0)`, a copy of the client: both go through the same HTTP client and its hook."""
+        import httpx2
+
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+        from pincer.llm.base import rate_limit_attempts, rate_limit_retries
+
+        overloaded = lambda request: httpx2.Response(  # noqa: E731
+            500, headers={"retry-after-ms": "1"}, json={"type": "error", "error": {"type": "api_error", "message": "x"}}
+        )
+        seen = self._install(monkeypatch, [overloaded] if retrying else [])
+        provider = AnthropicCompatibleProvider(self._settings(anthropic_settings), "my-claude")
+        try:
+            with rate_limit_retries(retrying):
+                assert (rate_limit_attempts() > 1) is retrying  # precondition: the path under test is taken
+                if method == "complete":
+                    await provider.complete(_HI)
+                else:
+                    _ = [e async for e in provider.stream_turn(_HI)]
+        finally:
+            await provider.close()
+
+        assert len(seen) == (2 if retrying else 1)
+        assert [(r.headers.get("x-api-key"), r.headers.get("authorization")) for r in seen] == [
+            ("proxy-the-key", None)
+        ] * len(seen)
+
+    async def test_the_sdk_s_own_tracing_stays_off_with_the_setting_on(self, anthropic_settings, monkeypatch):
+        pytest.importorskip("opentelemetry.sdk.trace")
+        from opentelemetry.sdk.trace import TracerProvider
+
+        seen = self._install(monkeypatch)
+        with TracerProvider().get_tracer("test").start_as_current_span("outer") as span:
+            assert span.get_span_context().is_valid  # precondition: a recording span is current
+            await self._complete(self._settings(anthropic_settings))
+
+        assert len(seen) == 1
+        assert "traceparent" not in seen[0].headers
+
+
+def _answer(request: Any) -> Any:
+    import httpx2
+
+    return httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, content=sse.sse_body([sse.text("ok")], "end_turn")
+    )

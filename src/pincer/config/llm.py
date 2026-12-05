@@ -142,6 +142,12 @@ class LLMSettings(BaseModel):
     anthropic_compatible_model: str = Field(
         default="", description="Model for the Anthropic-wire compatible endpoint (defaults to default_model)"
     )
+    anthropic_compatible_x_api_key_header: bool = Field(
+        default=False,
+        description="Send the compatible endpoint's key as `X-Api-Key` instead of `Authorization: Bearer`, for a "
+        "gateway that reads only the old header. The key is sent only to the endpoint's own origin: a redirect to "
+        "another origin does not carry it. Never applies to the built-in 'anthropic' provider",
+    )
 
     server_compaction_providers: Annotated[list[str] | None, NoDecode] = Field(
         default=None,
