@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 # them and for the fallback that recognises them in a rejection (the two must stay the same names)
 COMPACTION_BETA = "compact-2026-09-04"
 BINDING_BETA = "thinking-binding-controls-2026-08-01"
+TOOL_CHANGES_BETA = "inline-tools-2026-09-15"
 # The two message shapes that prove an Anthropic-wire endpoint lacks a beta (deliberately not the bare
 # words: the prefix-check 400 names `block_binding` and `compaction_*` codes name `compaction`)
 _UNKNOWN_BETA = re.compile(r"Unexpected value\(s\) (.+?) for the `anthropic-beta` header")
@@ -108,6 +109,9 @@ class EndpointCapabilities:
     drop_block: bool
     responses_api: bool = False
     responses_compact: bool = False
+    # Mid-conversation tool changes (`TOOL_CHANGES_BETA`): `anthropic` itself only for now. The compatible
+    # endpoints stay in list mode until a request they reject falls back by itself
+    tool_changes: bool = False
 
 
 def endpoint_capabilities(settings: Settings, provider: str) -> EndpointCapabilities:
@@ -128,6 +132,7 @@ def endpoint_capabilities(settings: Settings, provider: str) -> EndpointCapabili
         drop_block=takes_betas and not SWITCHES.is_off(provider, Feature.DROP_BLOCK),
         responses_api=responses_api,
         responses_compact=responses_api and not SWITCHES.is_off(provider, Feature.RESPONSES_COMPACT),
+        tool_changes=takes_betas and provider == "anthropic",
     )
 
 

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from pincer.config.llm import ReasoningEffort, ThinkingMode
     from pincer.config.pricing import PriceTable, TokenUsage
-    from pincer.llm.base import LLMMessage, LLMResponse
+    from pincer.llm.base import LLMMessage, LLMResponse, ToolPlan
 
 __all__ = ["CostSummary", "CostTracker", "MeteredLLM", "get_cost_tracker", "record_response"]
 
@@ -149,6 +149,7 @@ class MeteredLLM(BaseLLMProvider):
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
+        tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
         try:
             reached = await self._costs.budget_reached()
@@ -166,6 +167,7 @@ class MeteredLLM(BaseLLMProvider):
             reasoning_effort=reasoning_effort,
             thinking=thinking,
             pinned=pinned,
+            **({"tool_plan": tool_plan} if tool_plan is not None else {}),
         )
         await record_response(self._costs, self._llm, response, self._default_provider)
         return response

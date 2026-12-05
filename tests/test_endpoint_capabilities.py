@@ -41,6 +41,17 @@ def test_an_explicit_list_replaces_the_default(listed, expected):
     assert {name: endpoint_capabilities(settings, name).server_compaction for name in expected} == expected
 
 
+def test_tool_changes_are_anthropic_itself_for_now_and_follow_the_list_of_endpoints_taking_betas():
+    settings = _settings(anthropic_compatible_provider="foundry")
+
+    assert endpoint_capabilities(settings, "anthropic").tool_changes
+    assert endpoint_capabilities(settings, "foundry").drop_block  # precondition: it does take the other betas
+    assert not endpoint_capabilities(settings, "foundry").tool_changes  # but no fallback exists for this one yet
+    assert not endpoint_capabilities(settings, "openai").tool_changes
+    unlisted = _settings(server_compaction_providers="none")
+    assert not endpoint_capabilities(unlisted, "anthropic").tool_changes  # an operator who lists no betas gets none
+
+
 @pytest.mark.parametrize("field", ["responses_api_providers", "server_compaction_providers"])
 @pytest.mark.parametrize(
     ("given", "parsed"),

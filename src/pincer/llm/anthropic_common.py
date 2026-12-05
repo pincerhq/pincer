@@ -25,6 +25,7 @@ from pincer.llm.base import (
     ThinkingDrop,
     TokenCounts,
     ToolCall,
+    ToolPlan,
     rate_limit_attempts,
     rate_limit_backoff,
     transient_status,
@@ -32,11 +33,12 @@ from pincer.llm.base import (
 from pincer.llm.capabilities import (
     BINDING_BETA,
     COMPACTION_BETA,
+    TOOL_CHANGES_BETA,
     anthropic_error_field,
     endpoint_capabilities,
     learn_from_error,
 )
-from pincer.llm.model_params import ReasoningWire, resolve_and_warn, thinking_is_bound
+from pincer.llm.model_params import ReasoningWire, resolve_and_warn, takes_tool_changes, thinking_is_bound
 from pincer.llm.replay import replayable_raw, wire_tag
 
 if TYPE_CHECKING:
@@ -145,13 +147,21 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         tools, and caching their prompt would only pay the write premium for nothing read back.
         Three breakpoints, in TTL order: the last tool and the end of the system prompt for the
         `prompt_cache_ttl` (an hour by default), then the conversation through top-level automatic
-        caching (5 minutes). Messages are never marked, so stored history is sent unchanged.
+        caching (5 minutes). Messages are never marked, so stored history is sent unchanged. The API
+        answers 400 to a breakpoint on a deferred tool, so it goes on the last tool that is not deferred
+        (the last tool, in list mode, where none is); with every tool deferred the tools carry none, and
+        the system prompt's breakpoint covers them.
         """
         kwargs: dict[str, Any] = {}
         cache = bool(tools) and getattr(self._settings, "prompt_cache_tools", True)
         marker = _BREAKPOINTS[self._settings.prompt_cache_ttl]
         if tools:
-            kwargs["tools"] = [*tools[:-1], {**tools[-1], "cache_control": dict(marker)}] if cache else tools
+            kwargs["tools"] = tools
+            last = next((i for i in reversed(range(len(tools))) if not _deferred(tools[i])), None)
+            if cache and last is not None:
+                kwargs["tools"] = [
+                    {**tool, "cache_control": dict(marker)} if i == last else tool for i, tool in enumerate(tools)
+                ]
         if system:
             kwargs["system"] = [{"type": "text", "text": system, "cache_control": dict(marker)}] if cache else system
         if cache:
@@ -168,14 +178,24 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
+        tool_plan: ToolPlan | None = None,
     ) -> dict[str, Any]:
         """Request kwargs shared by complete / stream / stream_turn. No sampling parameter is sent: the API
-        version of the 2.x SDK (2026-10-21) rejects `temperature` on every model, so a caller's value stops here."""
+        version of the 2.x SDK (2026-10-21) rejects `temperature` on every model, so a caller's value stops here.
+
+        With a `tool_plan`, on an endpoint and model that take mid-conversation tool changes (deferred mode),
+        every registered tool is declared (`tools` is not read) and the tools each message surfaced follow it
+        as addition messages; otherwise the request declares `tools`, the conversation's list."""
         model = model or self._default_model
+        caps = endpoint_capabilities(self._settings, self._provider_name)
+        deferrable: frozenset[str] | None = None  # None: list mode
+        if tool_plan is not None and caps.tool_changes and takes_tool_changes(model):
+            tools = _declared(tool_plan)
+            deferrable = frozenset(tool["name"] for tool in tools if _deferred(tool))
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tokens or self._default_max_tokens,
-            "messages": self._convert_messages(messages, model),
+            "messages": self._convert_messages(messages, model, deferrable),
         }
         if any(_has_compaction(message) for message in kwargs["messages"]):
             kwargs["betas"] = [COMPACTION_BETA]  # every request that carries the signed block needs it
@@ -189,9 +209,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         )
         kwargs.update(self._cached(tools, system))
         kwargs.update(reasoning.fragment)
-        if endpoint_capabilities(self._settings, self._provider_name).drop_block and thinking_is_bound(
-            model, reasoning
-        ):
+        if caps.drop_block and thinking_is_bound(model, reasoning):
             # Earlier thinking goes back to the model, and a block that no longer fits its history is
             # dropped by the API instead of failing the request (the strict flag makes it fail, for tests)
             behavior = "error" if self._settings.strict_thinking_binding else "drop_block"
@@ -200,7 +218,15 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 "block_binding": {"prefix_mismatch_behavior": behavior},
             }
             kwargs["betas"] = [*kwargs.get("betas", []), BINDING_BETA]
+        if deferrable is not None:
+            kwargs["betas"] = [*kwargs.get("betas", []), TOOL_CHANGES_BETA]
         return kwargs
+
+    def defers_tools(self, model: str | None = None) -> bool:
+        """Whether a request for `model` (else the default) takes its tools deferred: an endpoint that takes
+        mid-conversation tool changes (`anthropic` itself for now) and a model on the allow-list."""
+        caps = endpoint_capabilities(self._settings, self._provider_name)
+        return caps.tool_changes and takes_tool_changes(model or self._default_model)
 
     async def complete(
         self,
@@ -213,10 +239,13 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
+        tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
         for attempt in range(2):
             caps = endpoint_capabilities(self._settings, self._provider_name)
-            kwargs = self._build_kwargs(messages, tools, model, max_tokens, system, reasoning_effort, thinking, pinned)
+            kwargs = self._build_kwargs(
+                messages, tools, model, max_tokens, system, reasoning_effort, thinking, pinned, tool_plan
+            )
             try:
                 response: Message = await self._call_with_retry(kwargs)
             except anthropic.APIStatusError as e:
@@ -245,6 +274,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> AsyncIterator[StreamTurnEvent]:
         """True single-generation streaming (Sprint 5): text deltas arrive as
         the model writes; the final message (tool calls + usage) comes from the
@@ -257,7 +287,9 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         attempt = 0
         while attempt < attempts:
             caps = endpoint_capabilities(self._settings, self._provider_name)
-            kwargs = self._build_kwargs(messages, tools, model, max_tokens, system, reasoning_effort, thinking)
+            kwargs = self._build_kwargs(
+                messages, tools, model, max_tokens, system, reasoning_effort, thinking, tool_plan=tool_plan
+            )
             started = False
             try:
                 async with self._messages_api(kwargs).stream(**kwargs) as stream:
@@ -369,16 +401,28 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         stored compaction block is sent as its summary text when it does not."""
         return endpoint_capabilities(self._settings, self._provider_name).server_compaction
 
-    def _convert_messages(self, messages: list[LLMMessage], model: str) -> list[dict[str, Any]]:
+    def _convert_messages(
+        self, messages: list[LLMMessage], model: str, deferrable: frozenset[str] | None = None
+    ) -> list[dict[str, Any]]:
         """Convert unified messages to Anthropic API format.
 
         An assistant message goes back as the provider's own output (thinking included) while it
         was produced by this provider and model (see `llm.replay`); any other is rebuilt from its
         text and tool calls.
+
+        In deferred mode (`deferrable` is the set of tools declared deferred) the tools a message surfaced
+        (`LLMMessage.tool_additions`) follow it as one system-role message of `tool_addition` blocks, in
+        place on every request. In list mode (`None`) the records are not sent.
         """
         wire = wire_tag(self._provider_name, model)
         result: list[dict[str, Any]] = []
+        pending: dict[str, Any] | None = None  # the addition of the message converted last
         for msg in messages:
+            if pending is not None:
+                result.append(pending)
+                pending = None
+            if deferrable is not None:
+                pending = _addition_message(msg, deferrable)
             if msg.role == MessageRole.SYSTEM:
                 # A server compaction's block goes back as the API returned it, as an assistant message of
                 # its own, while this wire produced it, and only as the first message of the request: the
@@ -451,6 +495,8 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             else:
                 result.append({"role": msg.role.value, "content": msg.content})
 
+        if pending is not None:
+            result.append(pending)
         return self._validate_api_messages(result)
 
     @staticmethod
@@ -583,6 +629,27 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             raw=raw,
             thinking_dropped=_thinking_dropped(response),
         )
+
+
+def _deferred(tool: dict[str, Any]) -> bool:
+    return bool(tool.get("defer_loading"))
+
+
+def _declared(plan: ToolPlan) -> list[dict[str, Any]]:
+    """Every registered tool in registry order, the ones outside the core set deferred: the same list on every
+    request of a conversation, whatever it has surfaced."""
+    return [tool if tool["name"] in plan.core else {**tool, "defer_loading": True} for tool in plan.registry]
+
+
+def _addition_message(message: LLMMessage, deferrable: frozenset[str]) -> dict[str, Any] | None:
+    """The system message that surfaces the tools `message` records, or None when none of them can be: a tool
+    appears once, in the record's order, and only if it is declared deferred in this request (a core tool is
+    already in front of the model, and the API answers 400 to a reference to a tool it was not given)."""
+    names = [name for name in dict.fromkeys(message.tool_additions) if name in deferrable]
+    if not names:
+        return None
+    blocks = [{"type": "tool_addition", "tool": {"type": "tool_reference", "name": name}} for name in names]
+    return {"role": "system", "content": blocks}
 
 
 def _transient(error: anthropic.APIStatusError) -> bool:

@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import random
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from pincer.config import get_settings
 from pincer.core.log_once import LogOncePerKey
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from pincer.config import Settings
     from pincer.config.llm import ReasoningEffort, ThinkingMode
+    from pincer.llm.base import ToolPlan
 
     # (provider name, model hint) → the provider, or why it can't be built
     BuildFn = Callable[[str, str], BaseLLMProvider | str]
@@ -228,7 +229,9 @@ def plan_voice_turn(settings: Settings, value: str | None = None, *, build: Buil
 class _TurnArgs(TypedDict):
     """What every try of one ``complete``/``stream_turn`` call sends besides its messages and model:
     the primary's first try, each failover and the primary's last try ask for the same thing. One
-    shape for both methods, and every key is required, so the two cannot drift apart (#371)."""
+    shape for both methods, and every key is required, so the two cannot drift apart (#371). The one
+    exception is `tool_plan`, given only when the caller has one: a provider that has never heard of it is
+    not handed the keyword."""
 
     tools: list[dict[str, Any]] | None
     max_tokens: int | None
@@ -236,6 +239,7 @@ class _TurnArgs(TypedDict):
     system: str | None
     reasoning_effort: ReasoningEffort | None
     thinking: ThinkingMode | None
+    tool_plan: NotRequired[ToolPlan]
 
 
 class LLMRouter(BaseLLMProvider):
@@ -386,6 +390,13 @@ class LLMRouter(BaseLLMProvider):
 
     # ── BaseLLMProvider ──────────────────────────────────
 
+    def defers_tools(self, model: str | None = None) -> bool:
+        """Whether the primary takes its tools deferred. The agent asks before it knows which provider will
+        serve a request; every request also carries the conversation's list, so a failover to a provider that
+        does not defer sends that list."""
+        primary, _ = self._primary_and_failovers()
+        return primary.defers_tools(model)
+
     async def complete(
         self,
         messages: list[LLMMessage],
@@ -397,6 +408,7 @@ class LLMRouter(BaseLLMProvider):
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
+        tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
         """Providers in the order of ``_first_tries`` until one answers, as in ``stream_turn``:
         each raises a 429 at once. Then the primary again, with its retry, when its first
@@ -410,6 +422,8 @@ class LLMRouter(BaseLLMProvider):
             reasoning_effort=reasoning_effort,
             thinking=thinking,
         )
+        if tool_plan is not None:
+            request["tool_plan"] = tool_plan
         primary, first_tries = self._first_tries()
         primary_err: LLMError | None = None
         for index, provider in enumerate(first_tries):
@@ -436,6 +450,7 @@ class LLMRouter(BaseLLMProvider):
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> AsyncIterator[StreamTurnEvent]:
         """Failover discipline: providers are tried in the order of ``_first_tries``
         until one produces its first event; a mid-stream failure propagates.
@@ -455,6 +470,8 @@ class LLMRouter(BaseLLMProvider):
             reasoning_effort=reasoning_effort,
             thinking=thinking,
         )
+        if tool_plan is not None:
+            request["tool_plan"] = tool_plan
         primary, first_tries = self._first_tries()
         primary_err: LLMError | None = None
         for index, provider in enumerate(first_tries):

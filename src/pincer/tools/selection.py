@@ -189,14 +189,23 @@ class ToolSelector:
 
     # ── Selection ─────────────────────────────────────────
 
-    def _head(self, schemas: list[dict[str, Any]], recent_tool_names: Iterable[str]) -> list[str]:
+    def core(self, schemas: list[dict[str, Any]]) -> list[str]:
+        """The tools every conversation has whatever it asks: the ``tool_selection_default`` tools, then the
+        memory MCP server's. Deferred mode declares them normally and every other tool deferred, so a
+        conversation's picks never name them. It follows only the settings and the server's tool names, not the
+        turn, and it is whole where the head (``_head``) is cut at the cap: every one of them is declared."""
         registered = [s["name"] for s in schemas]
         registered_set = set(registered)
-        head: list[str] = []
+        core: list[str] = []
         for pattern in self._settings.tool_selection_default:
-            head.extend(n for n in registered if fnmatch.fnmatchcase(n, pattern))
+            core.extend(n for n in registered if fnmatch.fnmatchcase(n, pattern))
         if self._mcp_manager is not None:
-            head.extend(n for n in self._mcp_manager.tool_names(self._server) if n in registered_set)
+            core.extend(n for n in self._mcp_manager.tool_names(self._server) if n in registered_set)
+        return list(dict.fromkeys(core))
+
+    def _head(self, schemas: list[dict[str, Any]], recent_tool_names: Iterable[str]) -> list[str]:
+        registered_set = {s["name"] for s in schemas}
+        head = self.core(schemas)
         head.extend(n for n in recent_tool_names if n in registered_set)
         return list(dict.fromkeys(head))
 

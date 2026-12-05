@@ -708,3 +708,38 @@ async def test_a_head_exactly_the_cap_is_sent_whole_with_the_over_fill_warning(
     assert "(10)" in log.getMessage()
     assert "0 free" in log.getMessage()
     assert "dropping" not in log.getMessage()
+
+
+# ── The core: what deferred mode declares normally (initiative sdk-upgrade-deferred-tools, slice 7) ──
+
+
+def test_the_core_is_the_default_tools_then_the_memory_servers_registered_tools(head_settings: Settings) -> None:
+    selector = _head_selector(head_settings, ["t12", "t1*"], memory=["t3", "t7", "gone__tool"])
+
+    core = selector.core(_schemas(REGISTRY_20))
+
+    # patterns in the order of the default list, each in registry order; then the server's tools that exist
+    assert core == ["t12", "t1", "t10", "t11", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t3", "t7"]
+
+
+def test_the_core_is_whole_where_the_head_is_cut_at_the_cap(head_settings: Settings) -> None:
+    """The head is cut to the cap (ten); every core tool is declared whatever the cap says."""
+    default = _t(10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
+    selector = _head_selector(head_settings, default, memory=["t3", "t4"])
+
+    assert selector.core(_schemas(REGISTRY_20)) == [*default, "t3", "t4"]
+    assert len(selector._fit_head(selector._head(_schemas(REGISTRY_20), []))) == 10
+
+
+def test_a_tool_called_in_the_conversation_is_not_core(head_settings: Settings) -> None:
+    selector = _head_selector(head_settings, ["t10"], memory=["t3"])
+    schemas = _schemas(REGISTRY_20)
+
+    assert selector._head(schemas, ["t5", "t10"]) == ["t10", "t3", "t5"]  # recent tools are in the head
+    assert selector.core(schemas) == ["t10", "t3"]  # and out of the core: they are surfaced when first picked
+
+
+def test_the_core_does_not_depend_on_the_turn_without_a_memory_server(head_settings: Settings) -> None:
+    selector = _selector(None, head_settings.model_copy(update={"tool_selection_default": ["t10"]}))
+
+    assert selector.core(_schemas(REGISTRY_20)) == ["t10"]

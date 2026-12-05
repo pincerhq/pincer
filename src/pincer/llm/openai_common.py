@@ -29,6 +29,7 @@ from pincer.llm.base import (
     StreamTurnEvent,
     TokenCounts,
     ToolCall,
+    ToolPlan,
     prompt_cache_key,
     rate_limit_attempts,
     rate_limit_backoff,
@@ -500,6 +501,7 @@ class OpenAICompatibleProvider(SDKClientProvider[AsyncOpenAI]):
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
+        tool_plan: ToolPlan | None = None,  # this wire sends `tools`, the conversation's list
     ) -> LLMResponse:
         for attempt in range(2):
             caps = endpoint_capabilities(self._settings, self._provider_name)
@@ -659,6 +661,7 @@ class OpenAICompatibleProvider(SDKClientProvider[AsyncOpenAI]):
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,  # this wire sends `tools`, the conversation's list
     ) -> AsyncIterator[StreamTurnEvent]:
         """True single-generation streaming (Sprint 5): content deltas are
         yielded as they arrive; tool-call deltas are assembled across chunks

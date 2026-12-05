@@ -2039,6 +2039,11 @@ async def _probe_counts(
     for label in PROBE_COUNT_LABELS:
         history, tools, betas = shapes[label]
         sent = _probe_kwargs(provider, history, tools, system, betas)
+        if label == "b-reordered":
+            # Pincer's request puts the tools breakpoint on the last tool that is not deferred, so this control puts
+            # it on the deferred tool by hand: it is there to show that the API refuses one
+            last = sent["tools"][-1]
+            sent["tools"] = [*sent["tools"][:-1], {**last, "cache_control": dict(sent["system"][-1]["cache_control"])}]
         body = {"model": sent["model"], "messages": sent["messages"], "system": sent["system"], "tools": sent["tools"]}
         gate.admit()
         try:

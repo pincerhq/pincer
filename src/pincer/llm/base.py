@@ -338,8 +338,26 @@ class StreamTurnEvent:
     response: LLMResponse | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ToolPlan:
+    """What a request needs to declare its tools once for the whole conversation (deferred mode), beside
+    the `tools` list it is sent as today: `registry` is every registered tool, in registry order, and `core`
+    the names declared normally (the default tools and the memory MCP server's); every other tool is declared
+    deferred. The conversation's list stays the `tools` argument, so a wire that does not defer (OpenAI, a
+    compatible endpoint, a model outside the allow-list) sends it as before."""
+
+    registry: list[dict[str, Any]]
+    core: frozenset[str]
+
+
 class BaseLLMProvider(ABC):
     """Abstract interface every LLM provider must implement."""
+
+    def defers_tools(self, model: str | None = None) -> bool:
+        """Whether a request to this provider (for `model`, else its default) declares every tool once and
+        surfaces the picks through addition messages, given a `ToolPlan`. False unless a provider says so; the
+        router answers for its primary."""
+        return False
 
     @abstractmethod
     async def complete(
@@ -353,11 +371,14 @@ class BaseLLMProvider(ABC):
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
+        tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
         """Send messages and get a complete response.
 
         ``pinned`` marks an internal structured call whose effort and thinking are fixed by
         Pincer, not the operator's: a value the model can't take is then logged at DEBUG only.
+        ``tool_plan`` asks a provider that defers tools (``defers_tools``) to declare the whole registry
+        once; every other provider sends ``tools`` and ignores it.
         """
         ...
 
@@ -371,6 +392,7 @@ class BaseLLMProvider(ABC):
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> AsyncIterator[StreamTurnEvent]:
         """Stream ONE turn: text tokens as they arrive, then the complete
         LLMResponse (with tool calls and usage) as the final event.
@@ -387,6 +409,8 @@ class BaseLLMProvider(ABC):
         with the full content, then the response) so every provider works;
         providers with true incremental APIs override it.
         """
+        # Given only when there is one: a provider's own `complete` may not know the keyword
+        plan: dict[str, Any] = {} if tool_plan is None else {"tool_plan": tool_plan}
         response = await self.complete(
             messages,
             tools=tools,
@@ -396,6 +420,7 @@ class BaseLLMProvider(ABC):
             system=system,
             reasoning_effort=reasoning_effort,
             thinking=thinking,
+            **plan,
         )
         if response.content:
             yield StreamTurnEvent(text=response.content)

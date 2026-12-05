@@ -15,6 +15,7 @@ from pincer.llm.model_params import (
     openai_is_reasoning_model,
     resolve_and_warn,
     resolve_reasoning,
+    takes_tool_changes,
 )
 
 
@@ -409,3 +410,46 @@ def test_known_output_limits(model, limit):
 )
 def test_an_unrecognised_model_has_no_known_output_limit(model):
     assert model_max_output_tokens(model) is None
+
+
+# ── Mid-conversation tool changes (deferred tools, slice 7) ──
+# Measured live: Sonnet 5.5. The documentation also names Opus 4.8, 5 and 5.5, Fable 5, 5.1 and 5.2, Mythos 5, 5.1
+# and 5.2 and Haiku 5.5, which are not measured and so not enabled (a rejection switches the feature off per
+# endpoint, which would turn it off for the measured model too).
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-5-20260301",
+        "claude-sonnet-5.5",
+        "anthropic/claude-sonnet-5.5",
+        "us.anthropic.claude-sonnet-5-5-v1:0",
+        "Claude-Sonnet-5-5",
+    ],
+)
+def test_sonnet_5_5_takes_tool_changes_in_every_spelling(model):
+    assert takes_tool_changes(model) is True
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-sonnet-5",  # Sonnet 5: excluded by the documentation
+        "claude-sonnet-5-20260101",
+        "claude-sonnet-4-6",
+        "claude-opus-5-5",  # documented, not measured
+        "claude-opus-4-8",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-haiku-5-5",
+        "claude-haiku-4-5-20251001",
+        "claude-3-5-sonnet-20241022",
+        "gpt-5.2",
+        "voice-fast",  # an Azure deployment name
+        "",
+    ],
+)
+def test_no_other_model_takes_tool_changes(model):
+    assert takes_tool_changes(model) is False
