@@ -18,7 +18,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -53,6 +53,7 @@ from pincer.llm.base import (
     LLMResponse,
     MessageRole,
     ToolCall,
+    ToolPlan,
     ToolResult,
     prompt_cache_session,
 )
@@ -564,6 +565,31 @@ def _placed_call_sid(tool_name: str, result: ToolResult) -> str:
 
 def _schema_names(schemas: list[dict[str, Any]] | None) -> list[str]:
     return [s["name"] for s in schemas or []]
+
+
+def _unsurfaced(names: Iterable[str], core: Collection[str], history: Iterable[LLMMessage]) -> list[str]:
+    """The tools of `names` (a turn's selected list, in its order) that the model has not been given by a
+    message of `history`: not core (those are declared normally) and not in the record of any message in it.
+
+    The record of a turn is exactly this, so it heals itself: a message that leaves the history (a shrink, a
+    pair repair, a cut, a compaction window taking the place of old messages) takes its record with it, and
+    the next turn surfaces what is missing; a list built before the records existed (on the OpenAI wire) is
+    surfaced whole by its first turn; a tool that a reselection dropped and ranked again is surfaced once."""
+    surfaced = {name for message in history for name in message.tool_additions}
+    return [name for name in dict.fromkeys(names) if name not in core and name not in surfaced]
+
+
+def _prompt_tools(plan: ToolPlan | None, tools: list[dict[str, Any]] | None) -> list[str]:
+    """The tools the system prompt advertises: every registered tool when the turn declares its tools deferred
+    (the model is given them all, and the prompt must not change as a conversation picks more), else the
+    ones sent."""
+    return _schema_names(plan.registry if plan is not None else tools)
+
+
+def _plan_args(plan: ToolPlan | None) -> dict[str, Any]:
+    """The `tool_plan` keyword of a request, only when the turn has a plan: a provider that never heard of
+    plans (a test double with a fixed signature) is not handed it."""
+    return {} if plan is None else {"tool_plan": plan}
 
 
 def _refuse_truncated_output(response: LLMResponse, max_tokens: int) -> None:
@@ -1236,12 +1262,15 @@ class Agent:
         from pincer.voice.in_call_tools import current_gate
 
         call_gate = current_gate()
+        tool_plan: ToolPlan | None = None
         if not self._tools.has_tools:
             tool_schemas = None
         elif call_gate is not None:
             tool_schemas = call_gate.filter_schemas(self._tools.get_schemas()) or None
         else:
-            tool_schemas = (await self._turn_tools(session, self._tools.get_schemas(), text)).tools
+            registry = self._tools.get_schemas()
+            tool_schemas = (await self._turn_tools(session, registry, text)).tools
+            tool_plan = self._plan_turn(registry, tool_schemas, user_msg, session.messages)
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -1255,8 +1284,10 @@ class Agent:
 
         # The hints follow the tools this turn sends, in a call too: a prompt
         # that advertises a tool the model was not given gets the nearest
-        # offered tool called in its place (issue #300).
-        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+        # offered tool called in its place (issue #300). Declared deferred, every tool is given (the picks
+        # arrive in addition messages) and the prompt is built from the whole registry, the same for the
+        # whole conversation.
+        system_prompt = await build_prompt(_prompt_tools(tool_plan, tool_schemas), language)
 
         total_cost = 0.0
         turn_usage = TokenUsage()
@@ -1288,6 +1319,7 @@ class Agent:
                     messages=recovery.view(session),
                     tools=tool_schemas,
                     system=system_prompt,
+                    **_plan_args(tool_plan),
                 )
                 last_response = response
                 recovery.settled(session)
@@ -1399,9 +1431,10 @@ class Agent:
                         # New tools or system prompt: the next request still sends the turn's thinking,
                         # and the API drops what no longer fits it (drop_block)
                         tool_schemas = reselected
-                        # Read again: the turn may have changed it (set_preferred_language)
-                        language = await self._preferred_language(user_id, read=read_language)
-                        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+                        if tool_plan is None:  # declared deferred, the prompt does not follow the tools
+                            # Read again: the turn may have changed it (set_preferred_language)
+                            language = await self._preferred_language(user_id, read=read_language)
+                            system_prompt = await build_prompt(_schema_names(tool_schemas), language)
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -1496,11 +1529,17 @@ class Agent:
         if candidates is not None and allowed_tools is not None:
             candidates = [s for s in candidates if s.get("name") in allowed_tools] or None
         tool_schemas = (await self._select_tools(candidates, prompt)).tools if candidates is not None else None
+        # Declared deferred like a chat turn (the allowed subset is the registry), the record on the one user message
+        tool_plan = (
+            self._plan_turn(candidates, tool_schemas, messages[0], messages)
+            if candidates is not None and tool_schemas is not None
+            else None
+        )
         turn = await self._begin_turn(user_id)
         # No session, so no cache to keep: the time stays in this run's own prompt
         time_block = current_time_block(self._settings, turn.timezone)
         system_prompt = await self._build_system_prompt(
-            user_id, extra_system=time_block, tool_names=_schema_names(tool_schemas)
+            user_id, extra_system=time_block, tool_names=_prompt_tools(tool_plan, tool_schemas)
         )
 
         final_text = ""
@@ -1517,6 +1556,7 @@ class Agent:
                     messages=messages,
                     tools=tool_schemas,
                     system=system_prompt,
+                    **_plan_args(tool_plan),
                 )
                 last_response = response
             except LLMError:
@@ -1564,11 +1604,12 @@ class Agent:
                         # New tools or system prompt: the next request still sends the run's thinking,
                         # and the API drops what no longer fits it (drop_block)
                         tool_schemas = reselected
-                        system_prompt = await self._build_system_prompt(
-                            user_id,
-                            extra_system=time_block,
-                            tool_names=_schema_names(tool_schemas),
-                        )
+                        if tool_plan is None:  # declared deferred, the prompt does not follow the tools
+                            system_prompt = await self._build_system_prompt(
+                                user_id,
+                                extra_system=time_block,
+                                tool_names=_schema_names(tool_schemas),
+                            )
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -1747,9 +1788,12 @@ class Agent:
         await self._open_turn(session, user_msg)
 
         extra_system = ONBOARDING_FOLLOWUP_INSTRUCTION if onboarding.followup else None
-        tool_schemas = (
-            (await self._turn_tools(session, self._tools.get_schemas(), text)).tools if self._tools.has_tools else None
-        )
+        tool_schemas: list[dict[str, Any]] | None = None
+        tool_plan: ToolPlan | None = None
+        if self._tools.has_tools:
+            registry = self._tools.get_schemas()
+            tool_schemas = (await self._turn_tools(session, registry, text)).tools
+            tool_plan = self._plan_turn(registry, tool_schemas, user_msg, session.messages)
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -1761,7 +1805,7 @@ class Agent:
                 user_id, extra_system=extra_system, tool_names=tool_names, language=language
             )
 
-        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+        system_prompt = await build_prompt(_prompt_tools(tool_plan, tool_schemas), language)
         consecutive_errors = 0
         circuit_broken = False
         recovery = _Recovery()
@@ -1792,7 +1836,10 @@ class Agent:
                 step: LLMResponse | None = None
                 try:
                     async for event in self._llm.stream_turn(
-                        messages=recovery.view(session), tools=tool_schemas, system=system_prompt
+                        messages=recovery.view(session),
+                        tools=tool_schemas,
+                        system=system_prompt,
+                        **_plan_args(tool_plan),
                     ):
                         if event.response is not None:
                             step = event.response
@@ -1886,9 +1933,10 @@ class Agent:
                         # New tools or system prompt: the next request still sends the turn's thinking,
                         # and the API drops what no longer fits it (drop_block)
                         tool_schemas = reselected
-                        # Read again: the turn may have changed it (set_preferred_language)
-                        language = await self._preferred_language(user_id, read=memory)
-                        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+                        if tool_plan is None:  # declared deferred, the prompt does not follow the tools
+                            # Read again: the turn may have changed it (set_preferred_language)
+                            language = await self._preferred_language(user_id, read=memory)
+                            system_prompt = await build_prompt(_schema_names(tool_schemas), language)
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -2398,6 +2446,29 @@ class Agent:
         selected = await self._select_tools(schemas, text, session.messages, query=query, kept=kept)
         session.metadata[TOOL_LIST_KEY] = json.dumps(_schema_names(selected.tools))
         return selected
+
+    def _plan_turn(
+        self,
+        registry: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        carrier: LLMMessage,
+        history: list[LLMMessage],
+    ) -> ToolPlan | None:
+        """Record the tools this turn picked on `carrier` (its user message), and say whether the turn declares
+        its tools deferred: with a `ToolPlan` (the whole registry and the core set) when the provider takes
+        them deferred (``defers_tools``), else None and the turn sends `tools`, its list, as before.
+
+        Whenever the selector applies the record is written, on every wire, so a conversation that fails over
+        keeps it (see `_unsurfaced`); a wire that does not defer ignores it. `history` is the messages the
+        model has been given, `carrier` (a new message, with no record yet) among them. Nothing applies at or
+        under the cap, or without a selector."""
+        selector = self.tool_selector
+        if selector is None or not selector.applies(registry):
+            return None
+        core = selector.core(registry)
+        carrier.tool_additions = _unsurfaced(_schema_names(tools), core, history)
+        # `is True`: a double of the provider answers a truthy mock
+        return ToolPlan(registry, frozenset(core)) if self._llm.defers_tools() is True else None
 
     async def _reselect_after_skills(
         self,
