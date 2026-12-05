@@ -2,10 +2,11 @@
 Per-model request parameter rules.
 
 Newer models reject request params older ones accept (a 400, not a silent
-ignore), so the providers ask here before putting them on the wire. Both rules
+ignore), so the providers ask here before putting them on the wire. The rules
 are written so that a model released later lands on the restrictive side:
-dropping `temperature` from a model that would have taken it is harmless,
-sending it to one that rejects it fails the request.
+dropping a param from a model that would have taken it is harmless, sending it
+to one that rejects it fails the request. (The Anthropic wire has no
+temperature rule: it never sends one.)
 """
 
 from __future__ import annotations
@@ -47,13 +48,6 @@ class _OpenAIReasoningRule(NamedTuple):
 # dot ("anthropic/claude-opus-4.7"). The pre-4 naming
 # (claude-3-5-sonnet-20241022) puts the version first and does not match.
 _CLAUDE_MODEL_RE = re.compile(r"claude-([a-z]+)-(\d+)(?:[.-](\d{1,2})(?!\d))?")
-
-# Last (major, minor) of each family that still accepts `temperature`.
-_CLAUDE_LAST_SAMPLING_VERSION: dict[str, tuple[int, int]] = {
-    "opus": (4, 6),
-    "sonnet": (4, 6),
-    "haiku": (4, 5),
-}
 
 # OpenAI families that predate reasoning models and accept sampling params.
 _OPENAI_SAMPLING_PREFIXES = ("gpt-4", "gpt-3.5")
@@ -232,23 +226,6 @@ def model_max_output_tokens(model: str) -> int | None:
     return _OPENAI_MAX_OUTPUT_TOKENS.get(bare)
 
 
-def anthropic_accepts_sampling(model: str) -> bool:
-    """Whether `temperature` may be sent to this Anthropic-wire model.
-
-    Opus 4.7+, Sonnet 5+, Haiku 5+ and every later family (Fable, Mythos, …)
-    reject it. Names that don't follow the Claude naming scheme — the old
-    claude-3 ids, or whatever a compatible endpoint serves — keep it.
-    """
-    version = _claude_version(model)
-    if version is None:
-        return True
-    family, major, minor = version
-    last = _CLAUDE_LAST_SAMPLING_VERSION.get(family)
-    if last is None:
-        return False
-    return (major, minor) <= last
-
-
 def openai_is_reasoning_model(model: str) -> bool:
     """Whether this OpenAI-wire model is a reasoning model, which rejects
     `temperature` and wants `max_completion_tokens` instead of `max_tokens`.
@@ -332,7 +309,6 @@ class ReasoningParams:
     """What to send: `fragment` is merged into the request kwargs as is."""
 
     fragment: dict[str, Any] = field(default_factory=dict)
-    drop_temperature: bool = False
     dropped: tuple[DroppedSetting, ...] = ()
 
 
@@ -366,7 +342,6 @@ def resolve_reasoning(
 
     fragment: dict[str, Any] = {}
     dropped: list[DroppedSetting] = []
-    drop_temperature = False
     sent_effort = _step_down(effort, rule.efforts) if effort else ""
     if effort and not sent_effort:
         dropped.append(DroppedSetting("reasoning_effort", effort, DropReason.UNSUPPORTED_BY_MODEL))
@@ -378,7 +353,6 @@ def resolve_reasoning(
     if thinking == "adaptive":
         if rule.adaptive:
             fragment["thinking"] = {"type": "adaptive"}
-            drop_temperature = anthropic_accepts_sampling(model)
         else:
             dropped.append(DroppedSetting("thinking", thinking, DropReason.UNSUPPORTED_BY_MODEL))
     elif thinking == "disabled" and rule.thinks_by_default:
@@ -389,7 +363,7 @@ def resolve_reasoning(
             dropped.append(DroppedSetting("thinking", thinking, DropReason.INVALID_COMBINATION))
         else:
             fragment["thinking"] = dict(disabled)
-    return ReasoningParams(fragment=fragment, drop_temperature=drop_temperature, dropped=tuple(dropped))
+    return ReasoningParams(fragment=fragment, dropped=tuple(dropped))
 
 
 def resolve_and_warn(

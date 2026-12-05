@@ -35,7 +35,7 @@ from pincer.llm.capabilities import (
     endpoint_capabilities,
     learn_from_error,
 )
-from pincer.llm.model_params import ReasoningWire, anthropic_accepts_sampling, resolve_and_warn, thinking_is_bound
+from pincer.llm.model_params import ReasoningWire, resolve_and_warn, thinking_is_bound
 from pincer.llm.replay import replayable_raw, wire_tag
 
 if TYPE_CHECKING:
@@ -89,7 +89,6 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         self._set_client(AsyncAnthropic(api_key=api_key, base_url=base_url, max_retries=2))
         self._default_model = model
         self._default_max_tokens = settings.max_tokens
-        self._default_temperature = settings.temperature
         # Read once: every request of a turn sends the same effort/thinking
         # (changing them mid-conversation invalidates the prompt cache).
         self._reasoning_effort = settings.reasoning_effort
@@ -121,13 +120,13 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         tools: list[dict[str, Any]] | None,
         model: str | None,
         max_tokens: int | None,
-        temperature: float | None,
         system: str | None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
     ) -> dict[str, Any]:
-        """Request kwargs shared by complete / stream / stream_turn."""
+        """Request kwargs shared by complete / stream / stream_turn. No sampling parameter is sent: the API
+        version of the 2.x SDK (2026-10-21) rejects `temperature` on every model, so a caller's value stops here."""
         model = model or self._default_model
         kwargs: dict[str, Any] = {
             "model": model,
@@ -144,12 +143,6 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             self._thinking if thinking is None else thinking,
             pinned=pinned,
         )
-        if not anthropic_accepts_sampling(model):
-            logger.debug("Dropping temperature: %s does not accept it", model)
-        elif reasoning.drop_temperature:
-            logger.debug("Dropping temperature: %s does not accept it with thinking on", model)
-        else:
-            kwargs["temperature"] = temperature if temperature is not None else self._default_temperature
         kwargs.update(self._cached(tools, system))
         kwargs.update(reasoning.fragment)
         if endpoint_capabilities(self._settings, self._provider_name).drop_block and thinking_is_bound(
@@ -171,7 +164,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         tools: list[dict[str, Any]] | None = None,
         model: str | None = None,
         max_tokens: int | None = None,
-        temperature: float | None = None,
+        temperature: float | None = None,  # accepted for the provider interface; never sent on this wire
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
@@ -179,9 +172,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
     ) -> LLMResponse:
         for attempt in range(2):
             caps = endpoint_capabilities(self._settings, self._provider_name)
-            kwargs = self._build_kwargs(
-                messages, tools, model, max_tokens, temperature, system, reasoning_effort, thinking, pinned
-            )
+            kwargs = self._build_kwargs(messages, tools, model, max_tokens, system, reasoning_effort, thinking, pinned)
             try:
                 response: Message = await self._call_with_retry(kwargs)
             except anthropic.APIStatusError as e:
@@ -206,7 +197,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         tools: list[dict[str, Any]] | None = None,
         model: str | None = None,
         max_tokens: int | None = None,
-        temperature: float | None = None,
+        temperature: float | None = None,  # accepted for the provider interface; never sent on this wire
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
@@ -222,9 +213,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         attempt = 0
         while attempt < attempts:
             caps = endpoint_capabilities(self._settings, self._provider_name)
-            kwargs = self._build_kwargs(
-                messages, tools, model, max_tokens, temperature, system, reasoning_effort, thinking
-            )
+            kwargs = self._build_kwargs(messages, tools, model, max_tokens, system, reasoning_effort, thinking)
             started = False
             try:
                 async with self._messages_api(kwargs).stream(**kwargs) as stream:
@@ -274,7 +263,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         runs with the provider's default `max_tokens` (it caps the summary and any thinking
         before it). A summary comes back as `stop_reason == "compaction"` with the block in `raw`.
         """
-        kwargs = self._build_kwargs(messages, tools, model, None, None, system, reasoning_effort, thinking)
+        kwargs = self._build_kwargs(messages, tools, model, None, system, reasoning_effort, thinking)
         kwargs["betas"] = [COMPACTION_BETA, *(b for b in kwargs.get("betas", []) if b != COMPACTION_BETA)]
         kwargs["extra_body"] = dict(_COMPACTION_PARAMETER)
         caps = endpoint_capabilities(self._settings, self._provider_name)

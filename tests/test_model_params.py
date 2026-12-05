@@ -11,58 +11,11 @@ from pincer.llm.model_params import (
     DropReason,
     ReasoningParams,
     ReasoningWire,
-    anthropic_accepts_sampling,
     model_max_output_tokens,
     openai_is_reasoning_model,
     resolve_and_warn,
     resolve_reasoning,
 )
-
-
-@pytest.mark.parametrize(
-    "model",
-    [
-        "claude-haiku-5-5",
-        "claude-sonnet-5-5",
-        "claude-sonnet-5",
-        "claude-opus-4-7",
-        "claude-opus-4-8",
-        "claude-opus-5-5",
-        "claude-fable-5-1",
-        "claude-mythos-5",
-        "claude-haiku-5-5-20260801",  # dated snapshot
-        "us.anthropic.claude-haiku-5-5-v1:0",  # vendor-prefixed
-        "claude-nova-6",  # a family released later defaults to omit
-        "anthropic/claude-opus-4.7",  # gateway form: dotted minor
-        "anthropic/claude-sonnet-5.5",
-        "Claude-Opus-4-7",
-    ],
-)
-def test_anthropic_rejects_sampling(model):
-    assert anthropic_accepts_sampling(model) is False
-
-
-@pytest.mark.parametrize(
-    "model",
-    [
-        "claude-haiku-4-5-20251001",
-        "claude-haiku-4-5",
-        "claude-sonnet-4-5-20250929",
-        "claude-sonnet-4-20250514",  # date is not a minor version
-        "claude-sonnet-4-6",
-        "claude-opus-4-6",
-        "claude-opus-4-1-20250805",
-        "claude-3-5-sonnet-20241022",
-        "claude-3-haiku-20240307",
-        "anthropic/claude-sonnet-4.5",
-        "claude-3.5-sonnet",
-        "claude-x",
-        "local-model",
-        "",
-    ],
-)
-def test_anthropic_accepts_sampling(model):
-    assert anthropic_accepts_sampling(model) is True
 
 
 @pytest.mark.parametrize(
@@ -124,39 +77,38 @@ _OFF = "already off"  # disabled: nothing sent, nothing reported
 _DROP = "dropped"  # disabled: dropped as unsupported
 _UNRECOGNISED = "unrecognised"
 
-# model: (effort sent for low..max, adaptive accepted, disabled form, adaptive drops temperature)
-_CLAUDE_TABLE: dict[str, tuple[tuple[str | None, ...], bool, object, bool]] = {
-    "claude-haiku-4-5-20251001": (_NO_EFFORT, False, _OFF, False),
-    "claude-sonnet-4-5": (_NO_EFFORT, False, _OFF, False),
-    "claude-opus-4-5": (_UP_TO_HIGH, False, _OFF, False),
-    "claude-opus-4-6": (_UP_TO_MAX, True, _OFF, True),
-    "claude-sonnet-4-6": (_UP_TO_MAX, True, _OFF, True),
-    "claude-opus-4-7": (_ALL, True, _OFF, False),
-    "claude-sonnet-5": (_ALL, True, {"type": "disabled"}, False),
-    "claude-opus-5": (_ALL, True, {"type": "disabled"}, False),
-    "claude-opus-5-1": (_ALL, True, _DROP, False),  # disabled forms are exact to their version
-    "claude-sonnet-5-5": (_ALL, True, {"type": "between_tools"}, False),
-    "claude-haiku-5-5": (_ALL, True, {"type": "disabled"}, False),
-    "claude-haiku-6": (_ALL, True, _DROP, False),
-    "claude-opus-5-5": (_ALL, True, _DROP, False),
-    "claude-fable-5-1": (_ALL, True, _DROP, False),
-    "claude-mythos-5-1": (_ALL, True, _DROP, False),  # Fable's counterpart
-    "claude-3-5-sonnet-20241022": (_NO_EFFORT, False, _UNRECOGNISED, False),
+# model: (effort sent for low..max, adaptive accepted, disabled form)
+_CLAUDE_TABLE: dict[str, tuple[tuple[str | None, ...], bool, object]] = {
+    "claude-haiku-4-5-20251001": (_NO_EFFORT, False, _OFF),
+    "claude-sonnet-4-5": (_NO_EFFORT, False, _OFF),
+    "claude-opus-4-5": (_UP_TO_HIGH, False, _OFF),
+    "claude-opus-4-6": (_UP_TO_MAX, True, _OFF),
+    "claude-sonnet-4-6": (_UP_TO_MAX, True, _OFF),
+    "claude-opus-4-7": (_ALL, True, _OFF),
+    "claude-sonnet-5": (_ALL, True, {"type": "disabled"}),
+    "claude-opus-5": (_ALL, True, {"type": "disabled"}),
+    "claude-opus-5-1": (_ALL, True, _DROP),  # disabled forms are exact to their version
+    "claude-sonnet-5-5": (_ALL, True, {"type": "between_tools"}),
+    "claude-haiku-5-5": (_ALL, True, {"type": "disabled"}),
+    "claude-haiku-6": (_ALL, True, _DROP),
+    "claude-opus-5-5": (_ALL, True, _DROP),
+    "claude-fable-5-1": (_ALL, True, _DROP),
+    "claude-mythos-5-1": (_ALL, True, _DROP),  # Fable's counterpart
+    "claude-3-5-sonnet-20241022": (_NO_EFFORT, False, _UNRECOGNISED),
 }
 
 
 def _expected(model: str, effort: str, thinking: str) -> ReasoningParams:
     """What the table above says `resolve_reasoning` returns."""
-    efforts, adaptive_ok, disabled, drops_temperature = _CLAUDE_TABLE[model]
+    efforts, adaptive_ok, disabled = _CLAUDE_TABLE[model]
     if disabled == _UNRECOGNISED:
         dropped = [DroppedSetting("reasoning_effort", effort, DropReason.UNRECOGNISED_MODEL)] if effort else []
         if thinking:
             dropped.append(DroppedSetting("thinking", thinking, DropReason.UNRECOGNISED_MODEL))
-        return ReasoningParams(fragment={}, drop_temperature=False, dropped=tuple(dropped))
+        return ReasoningParams(fragment={}, dropped=tuple(dropped))
 
     fragment: dict = {}
     dropped = []
-    drop_temperature = False
     sent_effort = efforts[_EFFORTS.index(effort)] if effort else None
     if effort and sent_effort is None:
         dropped.append(DroppedSetting("reasoning_effort", effort, DropReason.UNSUPPORTED_BY_MODEL))
@@ -165,7 +117,6 @@ def _expected(model: str, effort: str, thinking: str) -> ReasoningParams:
     if thinking == "adaptive":
         if adaptive_ok:
             fragment["thinking"] = {"type": "adaptive"}
-            drop_temperature = drops_temperature
         else:
             dropped.append(DroppedSetting("thinking", "adaptive", DropReason.UNSUPPORTED_BY_MODEL))
     elif thinking == "disabled":
@@ -176,7 +127,7 @@ def _expected(model: str, effort: str, thinking: str) -> ReasoningParams:
                 dropped.append(DroppedSetting("thinking", "disabled", DropReason.INVALID_COMBINATION))
             else:
                 fragment["thinking"] = disabled
-    return ReasoningParams(fragment=fragment, drop_temperature=drop_temperature, dropped=tuple(dropped))
+    return ReasoningParams(fragment=fragment, dropped=tuple(dropped))
 
 
 @pytest.mark.parametrize("thinking", ["", "adaptive", "disabled"])
@@ -210,7 +161,6 @@ def test_resolve_reasoning_drops_everything_for_an_unrecognised_model(model):
     result = resolve_reasoning(ReasoningWire.ANTHROPIC, model, "low", "adaptive")
     assert result == ReasoningParams(
         fragment={},
-        drop_temperature=False,
         dropped=(
             DroppedSetting("reasoning_effort", "low", DropReason.UNRECOGNISED_MODEL),
             DroppedSetting("thinking", "adaptive", DropReason.UNRECOGNISED_MODEL),

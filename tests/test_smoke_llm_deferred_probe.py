@@ -1318,7 +1318,7 @@ def test_the_private_methods_the_probe_leans_on_keep_their_signatures():
     from pincer.llm.anthropic_common import AnthropicCompatibleProvider
 
     build = inspect.signature(AnthropicCompatibleProvider._build_kwargs).parameters
-    assert list(build)[:7] == ["self", "messages", "tools", "model", "max_tokens", "temperature", "system"]
+    assert list(build)[:6] == ["self", "messages", "tools", "model", "max_tokens", "system"]
     assert list(inspect.signature(AnthropicCompatibleProvider._call_with_retry).parameters) == ["self", "kwargs"]
     assert list(inspect.signature(AnthropicCompatibleProvider._parse_response).parameters) == ["self", "response"]
     prompt = inspect.signature(Agent._build_system_prompt).parameters

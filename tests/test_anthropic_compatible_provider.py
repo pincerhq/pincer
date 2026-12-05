@@ -561,68 +561,6 @@ async def test_close(anthropic_settings):
     mock_client.close.assert_awaited_once()
 
 
-# ── Per-model request params: temperature only where the model accepts it ──
-
-
-class TestTemperatureByModel:
-    REJECTS = "claude-haiku-5-5"
-    ACCEPTS = "claude-haiku-4-5-20251001"
-
-    def _provider(self, settings):
-        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
-
-        with patch(f"{MODULE}.AsyncAnthropic"):
-            provider = AnthropicCompatibleProvider(settings, "anthropic")
-
-        async def _text_stream():
-            yield "ok"
-
-        stream = MagicMock(text_stream=_text_stream())
-        stream.get_final_message = AsyncMock(return_value=_make_message())
-        stream_cm = MagicMock()
-        stream_cm.__aenter__ = AsyncMock(return_value=stream)
-        stream_cm.__aexit__ = AsyncMock(return_value=False)
-
-        provider._set_client(MagicMock())
-        provider._client.messages.stream = MagicMock(return_value=stream_cm)
-        provider._client.beta.messages.stream = provider._client.messages.stream  # a thinking model goes beta
-        return provider
-
-    async def _sent_kwargs(self, provider, method, **call_kwargs):
-        messages = [LLMMessage(role=MessageRole.USER, content="hi")]
-        if method == "complete":
-            await provider.complete(messages, **call_kwargs)
-            return provider._client.messages.stream.call_args.kwargs
-        _ = [e async for e in getattr(provider, method)(messages, **call_kwargs)]
-        return provider._client.messages.stream.call_args.kwargs
-
-    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
-    async def test_dropped_for_model_that_rejects_it(self, anthropic_settings, method):
-        provider = self._provider(anthropic_settings)
-        kwargs = await self._sent_kwargs(provider, method, model=self.REJECTS, temperature=0, max_tokens=150)
-        assert "temperature" not in kwargs
-        assert kwargs["model"] == self.REJECTS
-        assert kwargs["max_tokens"] == 150
-
-    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
-    async def test_sent_for_model_that_accepts_it(self, anthropic_settings, method):
-        provider = self._provider(anthropic_settings)
-        kwargs = await self._sent_kwargs(provider, method, model=self.ACCEPTS, temperature=0)
-        assert kwargs["temperature"] == 0  # an explicit 0 is not replaced by the default
-
-    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
-    async def test_default_model_and_temperature(self, anthropic_settings, method):
-        """No per-call model: the rule applies to the provider's default model."""
-        anthropic_settings.anthropic_model = self.REJECTS
-        provider = self._provider(anthropic_settings)
-        assert "temperature" not in await self._sent_kwargs(provider, method)
-
-        anthropic_settings.anthropic_model = self.ACCEPTS
-        provider = self._provider(anthropic_settings)
-        kwargs = await self._sent_kwargs(provider, method)
-        assert kwargs["temperature"] == anthropic_settings.temperature
-
-
 # ── Thinking blocks (issue #345) ─────────────────────
 
 _THOUGHT = "SECRET-THOUGHT-7f3a"
@@ -842,6 +780,75 @@ async def _sent_request(settings, method: str = "complete", **call_kwargs) -> di
     return llm.requests[0]
 
 
+# ── No temperature on the Anthropic wire (the 2026-10-21 API rejects it on every model) ──
+
+# Models that used to be sent a temperature, models that never were, and names Pincer does not recognise
+_USED_TO_TAKE_TEMPERATURE = (
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-4-5",
+    "claude-opus-4-5",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-3-5-sonnet-20241022",
+    "claude-x",
+    "local-model",
+    "voice-fast",
+)
+_NEVER_TOOK_TEMPERATURE = ("claude-sonnet-5-5", "claude-opus-4-7", "claude-haiku-5-5")
+
+
+class TestNoTemperatureOnTheAnthropicWire:
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    @pytest.mark.parametrize("passed", [0.3, 0, None])
+    async def test_the_summary_model_is_sent_no_temperature_whatever_the_caller_passes(
+        self, anthropic_settings, method, passed
+    ):
+        settings = anthropic_settings.model_copy(update={"default_model": "claude-haiku-4-5-20251001"})
+        body = await _sent_request(settings, method, temperature=passed, max_tokens=150)
+
+        assert (body["model"], body["max_tokens"]) == ("claude-haiku-4-5-20251001", 150)  # the request is real
+        assert "temperature" not in body
+
+    @pytest.mark.parametrize("thinking", ["", "adaptive"])
+    @pytest.mark.parametrize("model", [*_USED_TO_TAKE_TEMPERATURE, *_NEVER_TOOK_TEMPERATURE])
+    async def test_no_model_is_sent_the_configured_temperature(self, anthropic_settings, model, thinking):
+        settings = anthropic_settings.model_copy(
+            update={"default_model": model, "temperature": 0.7, "thinking": thinking}
+        )
+        body = await _sent_request(settings)
+
+        assert body["model"] == model
+        if thinking == "adaptive" and model in _ADAPTIVE_MODELS:
+            assert body["thinking"]["type"] == "adaptive"  # precondition: thinking is on, as it was when the rule bit
+        assert "temperature" not in body
+
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    async def test_a_compatible_endpoint_is_sent_no_temperature(self, anthropic_settings, method):
+        settings = anthropic_settings.model_copy(
+            update={
+                "default_provider": "my-claude",
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_model": "claude-haiku-4-5-20251001",
+                "temperature": 0.7,
+            }
+        )
+        async with sse.ScriptedAnthropic(settings, [_OK_REPLY], provider="my-claude") as llm:
+            if method == "complete":
+                await llm.provider.complete(_HI, temperature=0.3)
+            else:
+                _ = [e async for e in llm.provider.stream_turn(_HI, temperature=0.3)]
+
+        assert [r["model"] for r in llm.requests] == ["claude-haiku-4-5-20251001"]
+        assert "temperature" not in llm.requests[0]
+
+
+# Models of the table above that take adaptive thinking (what the precondition in the test above expects)
+_ADAPTIVE_MODELS = frozenset(
+    {"claude-opus-4-6", "claude-sonnet-4-6", "claude-sonnet-5-5", "claude-opus-4-7", "claude-haiku-5-5"}
+)
+
+
 # What a request thinking on the 5.x generation carries on an endpoint with the binding controls (issue #358)
 _DROP_BLOCK_THINKING = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
 _THINKS_BY_DEFAULT = (
@@ -869,15 +876,6 @@ class TestReasoningSettings:
         assert body["output_config"] == {"effort": "low"}
         assert body["thinking"] == _DROP_BLOCK_THINKING  # the 'anthropic' endpoint takes the binding controls
 
-    @pytest.mark.parametrize("model", ["claude-opus-4-6", "claude-sonnet-4-6"])
-    async def test_adaptive_thinking_drops_temperature(self, anthropic_settings, model):
-        """These models still take `temperature`, but not together with thinking (a 400)."""
-        settings = anthropic_settings.model_copy(update={"default_model": model, "thinking": "adaptive"})
-        body = await _sent_request(settings, temperature=0)
-
-        assert body["thinking"] == {"type": "adaptive"}
-        assert "temperature" not in body
-
     @pytest.mark.parametrize(
         "model",
         [
@@ -903,20 +901,16 @@ class TestReasoningSettings:
         self, anthropic_settings, model
     ):
         """Issue #358: a model that thinks by default also gets adaptive thinking with `block_binding`, as
-        it thinks adaptively either way; every other model is sent what it always was."""
+        it thinks adaptively either way; every other model is sent what it always was, minus the temperature
+        that no Anthropic-wire request carries any more."""
         settings = anthropic_settings.model_copy(update={"default_model": model})
         assert (settings.reasoning_effort, settings.thinking) == ("", "")
         body = await _sent_request(settings)
 
-        takes_temperature = model in ("claude-haiku-4-5-20251001", "claude-sonnet-4-5", "claude-opus-4-5")
-        takes_temperature |= model in ("claude-opus-4-6", "claude-sonnet-4-6", "claude-3-5-sonnet-20241022")
         binds = model in _THINKS_BY_DEFAULT
-        expected = {"model", "max_tokens", "messages", "stream"} | ({"temperature"} if takes_temperature else set())
-        assert set(body) == expected | ({"thinking"} if binds else set())
+        assert set(body) == {"model", "max_tokens", "messages", "stream"} | ({"thinking"} if binds else set())
         if binds:
             assert body["thinking"] == _DROP_BLOCK_THINKING
-        if takes_temperature:
-            assert body["temperature"] == settings.temperature
 
     @staticmethod
     async def _two_requests(settings) -> None:

@@ -17,7 +17,7 @@ from openai_wire import serve_openai
 from pydantic import SecretStr
 
 from pincer.core.agent import Agent, StreamEventType, _sanitize_tool_pairs
-from pincer.core.compaction import Compactor, LastRequest, choose_cut
+from pincer.core.compaction import CompactionOutcome, Compactor, LastRequest, choose_cut
 from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, ToolCall
 from pincer.llm.openai_common import OpenAICompatibleProvider
 from pincer.tools.registry import ToolRegistry
@@ -1058,3 +1058,28 @@ def test_the_cached_size_of_a_windows_encrypted_item_is_not_part_of_what_a_messa
     assert "compaction_chars" not in window.to_dict()
     assert "compaction_chars" not in repr(window)
     assert window == _window(10, 100)  # not compared
+
+
+async def test_the_summary_request_to_a_claude_summary_model_carries_no_temperature(
+    settings, session_manager, cost_tracker
+):
+    """The summarizer still asks for a temperature of 0.3; the Anthropic wire does not send it."""
+    await _seed(session_manager, "user1", "test")
+    async with ScriptedAnthropic(settings, [([text(_SUMMARY)], "end_turn")]) as summary_llm:
+        compactor = Compactor(
+            summary_llm.provider,
+            "claude-haiku-4-5-20251001",
+            cost_tracker,
+            session_manager,
+            None,
+            provider="anthropic",
+            is_free=False,
+            at_tokens=80_000,
+            to_tokens=50_000,
+        )
+        session = await session_manager.get_or_create("user1", "test")
+        outcome = await compactor.compact(session, LastRequest.measure(100_000, list(session.messages), 0))
+
+    assert outcome is CompactionOutcome.COMPACTED  # the summary request was really made
+    assert [r["model"] for r in summary_llm.requests] == ["claude-haiku-4-5-20251001"]
+    assert "temperature" not in summary_llm.requests[0]

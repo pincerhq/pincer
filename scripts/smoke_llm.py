@@ -1870,7 +1870,6 @@ def _probe_kwargs(
         tools,
         BASELINE_MODEL,
         PROBE_MAX_TOKENS,
-        None,
         system,
         reasoning_effort=PROBE_EFFORT,
     )
