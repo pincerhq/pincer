@@ -174,7 +174,6 @@ async def test_a_turn_over_the_limit_asks_the_server_to_compact_exactly_what_the
     assert set(llm.headers[1]["anthropic-beta"].split(",")) == set(_BETA_FEATURES)
     assert llm.headers[1]["anthropic-beta"] == _BETAS
     assert llm.urls[1].path == "/v1/messages"
-    assert llm.urls[1].params["beta"] == "true"
 
 
 async def test_after_the_swap_the_next_request_starts_with_the_block_then_the_kept_turn_unchanged(
@@ -233,7 +232,6 @@ async def test_a_request_carrying_the_block_has_the_compaction_beta_even_when_it
     assert request["compaction"] == {"type": "summarize"}
     assert next_turn["messages"][0]["content"][0]["type"] == "compaction"
     assert llm.headers[2]["anthropic-beta"] == "compact-2026-09-04"
-    assert llm.urls[2].params["beta"] == "true"
 
 
 async def _until_requests(llm: ScriptedAnthropic, count: int) -> None:
@@ -709,7 +707,6 @@ async def test_a_stored_block_goes_out_as_its_summary_text_when_the_endpoint_lea
         "content": [{"type": "text", "text": f"[Previous conversation summary]\n{_SUMMARY}"}],
     }
     assert "anthropic-beta" not in llm.headers[2]
-    assert llm.urls[2].params.get("beta") is None
 
 
 class _Router:

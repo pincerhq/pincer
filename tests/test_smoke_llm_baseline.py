@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 from anthropic_sse import ScriptedAnthropic, serve_anthropic, text, tool_use
 
@@ -40,6 +41,9 @@ def _guard_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fakes go through MockTransport; any real transport is a bug in the test or the script."""
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _no_network)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _no_network)
+    # The Anthropic SDK sends through httpx2, which the two lines above do not reach
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", _no_network)
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", _no_network)
 
 
 @pytest.fixture(autouse=True)
@@ -166,12 +170,12 @@ class CountingTransport:
         self.llm = llm
         self.bodies: list[dict[str, Any]] = []
 
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if not request.url.path.endswith("/count_tokens"):
             return await self.llm._serve(request)
         body = json.loads(request.content)
         self.bodies.append(body)
-        return httpx.Response(200, json={"input_tokens": fake_tokens(body)})
+        return httpx2.Response(200, json={"input_tokens": fake_tokens(body)})
 
 
 def _install_counting(llm: ScriptedAnthropic) -> CountingTransport:
@@ -488,6 +492,8 @@ def _never_build_core(*args: Any) -> Any:
 def test_dry_run_lists_every_baseline_request_and_sends_nothing(smoke, capsys, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", _no_network)
     monkeypatch.setattr(httpx.Client, "send", _no_network)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", _no_network)
+    monkeypatch.setattr(httpx2.Client, "send", _no_network)
 
     code = smoke.main(["--cost-baseline", "--dry-run"], settings=_settings(), build_core=_never_build_core)
 

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import anthropic_sse as sse
 import httpx
+import httpx2
 import pytest
 from openai_wire import (
     OPENAI_SLEEP,
@@ -881,7 +882,7 @@ async def test_a_primary_that_failed_for_good_is_not_tried_again(settings, metho
 
 @pytest.mark.parametrize("method", ["stream_turn", "complete"])
 @pytest.mark.parametrize(
-    "failure", [httpx.ReadTimeout("scripted timeout"), httpx.ConnectError("scripted lost connection")]
+    "failure", [httpx2.ReadTimeout("scripted timeout"), httpx2.ConnectError("scripted lost connection")]
 )
 async def test_a_primary_that_timed_out_or_lost_its_connection_is_not_tried_again(settings, method, failure):
     """Q24a: a timeout or a lost connection is not transient: on a call, asking again would only

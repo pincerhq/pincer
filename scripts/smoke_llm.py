@@ -73,7 +73,12 @@ import anthropic
 from pincer.config import Settings
 from pincer.config.pricing import PriceTable, TokenUsage, load_price_table
 from pincer.exceptions import LLMError
-from pincer.llm.anthropic_common import AnthropicCompatibleProvider, _thinking_dropped, _usage_counts
+from pincer.llm.anthropic_common import (
+    AnthropicCompatibleProvider,
+    _input_transformations,
+    _thinking_dropped,
+    _usage_counts,
+)
 from pincer.llm.base import (
     STOP_REASON_MAX_TOKENS,
     BaseLLMProvider,
@@ -1989,7 +1994,7 @@ def _probe_step(label: str, turn: int, call: CapturedCall, prices: PriceTable) -
     return ProbeStep(
         label=label,
         record=_record(turn, call, "anthropic", prices),
-        transformations=list((message.model_extra or {}).get("input_transformations") or []),
+        transformations=_input_transformations(message),
         thinking_blocks=sum(1 for b in message.content if b.type in ("thinking", "redacted_thinking")),
         betas=tuple(call.kwargs.get("betas") or ()),
         tools_deferred=sum(1 for t in tools if t.get("defer_loading")),

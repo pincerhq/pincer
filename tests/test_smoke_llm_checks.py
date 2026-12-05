@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 from anthropic_sse import ScriptedAnthropic, serve_anthropic, text, thinking, tool_use
 from openai_wire import serve_openai
@@ -39,6 +40,9 @@ def _guard_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fakes go through MockTransport; any real transport is a bug in the test or the script."""
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _no_network)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _no_network)
+    # The Anthropic SDK sends through httpx2, which the two lines above do not reach
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", _no_network)
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", _no_network)
 
 
 async def test_the_network_guard_is_live():
@@ -46,6 +50,13 @@ async def test_the_network_guard_is_live():
     async with httpx.AsyncClient() as client:
         with pytest.raises(NetworkUsed):
             await client.get("https://smoke-guard.invalid/")  # .invalid never resolves, even unguarded
+
+
+async def test_the_network_guard_covers_the_http_layer_the_anthropic_sdk_uses():
+    # control: the SDK sends through httpx2, which the httpx patches do not reach; this must raise too
+    async with httpx2.AsyncClient() as client:
+        with pytest.raises(NetworkUsed):
+            await client.get("https://smoke-guard.invalid/")
 
 
 @pytest.fixture(scope="module")
@@ -115,14 +126,14 @@ class FakeBuild:
         if provider in ("openai", settings.openai_compatible_provider):
             openai_fake = ScriptedOpenAI(settings, provider, model, self._scripts.get(key, []))
             self.fakes[key] = openai_fake
-            serve_openai(openai_fake.provider, self._ordered(openai_fake))
+            serve_openai(openai_fake.provider, self._ordered_openai(openai_fake))
             return openai_fake.provider
         fake = ScriptedAnthropic(settings, self._scripts.get(key, []))
-        serve_anthropic(fake.provider, self._ordered(fake))
+        serve_anthropic(fake.provider, self._ordered_anthropic(fake))
         self.fakes[key] = fake
         return fake.provider
 
-    def _ordered(self, fake: ScriptedAnthropic | ScriptedOpenAI) -> httpx.MockTransport:
+    def _ordered_openai(self, fake: ScriptedOpenAI) -> httpx.MockTransport:
         def handle(request: httpx.Request) -> httpx.Response:
             try:
                 return fake._handle(request)
@@ -130,6 +141,15 @@ class FakeBuild:
                 self.order.append(fake.requests[-1])
 
         return httpx.MockTransport(handle)
+
+    def _ordered_anthropic(self, fake: ScriptedAnthropic) -> httpx2.MockTransport:
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            try:
+                return fake._handle(request)
+            finally:
+                self.order.append(fake.requests[-1])
+
+        return httpx2.MockTransport(handle)
 
     def requests(self, key: str = _VOICE) -> list[dict[str, Any]]:
         return self.fakes[key].requests
@@ -505,6 +525,8 @@ def _never_build(*args: Any) -> Any:
 def test_dry_run_lists_every_request_and_sends_nothing(smoke, capsys, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", _no_network)
     monkeypatch.setattr(httpx.Client, "send", _no_network)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", _no_network)
+    monkeypatch.setattr(httpx2.Client, "send", _no_network)
 
     code = smoke.main(["--dry-run"], settings=_azure_settings(), build=_never_build)
 

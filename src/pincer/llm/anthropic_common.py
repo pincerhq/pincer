@@ -86,7 +86,12 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             base_url = settings.anthropic_compatible_base_url
             model = settings.anthropic_compatible_model or settings.default_model
 
-        self._set_client(AsyncAnthropic(api_key=api_key, base_url=base_url, max_retries=2))
+        # One explicit credential (the SDK then reads none from the environment), sent as `Authorization: Bearer`.
+        # The SDK's own OpenTelemetry tracing is off: with a tracer provider registered (the `telemetry` extra) it
+        # would open a span per call and send `traceparent` to the endpoint
+        self._set_client(
+            AsyncAnthropic(api_key=api_key, base_url=base_url, max_retries=2, open_telemetry=False)
+        )
         self._default_model = model
         self._default_max_tokens = settings.max_tokens
         # Read once: every request of a turn sends the same effort/thinking
@@ -549,15 +554,28 @@ def _transient(error: anthropic.APIStatusError) -> bool:
     return transient_status(error.status_code) or anthropic_error_field(error, "type") in _TRANSIENT_ERROR_TYPES
 
 
+def _input_transformations(response: Message | BetaMessage) -> list[dict[str, Any]]:
+    """What the API reports it changed in the request (`input_transformations`), as plain dicts of every type.
+    On the beta Message of the 2.x SDK it is a typed field (it lived in `model_extra` before, which is now
+    empty there: reading that would report no drop, ever); a plain Message keeps it as an extra, and `getattr`
+    reaches both. A malformed value reads as none."""
+    entries = getattr(response, "input_transformations", None)
+    if not isinstance(entries, list):
+        return []
+    return [
+        entry.model_dump(mode="json", exclude_none=True) if hasattr(entry, "model_dump") else dict(entry)
+        for entry in entries
+        if hasattr(entry, "model_dump") or isinstance(entry, dict)
+    ]
+
+
 def _thinking_dropped(response: Message | BetaMessage) -> list[ThinkingDrop]:
-    """The thinking blocks the API reports it dropped from the request (`input_transformations`,
-    an extra field of the beta Message). Entries of another type are not Pincer's to read."""
-    extra = response.model_extra
-    entries = (extra.get("input_transformations") if isinstance(extra, dict) else None) or []
+    """The thinking blocks the API reports it dropped from the request. Entries of another type (a mismatch it
+    allowed, or a kind that arrives later) are not drops and not Pincer's to read."""
     return [
         ThinkingDrop(path=str(entry.get("path", "")), reason=str(entry.get("reason", "")))
-        for entry in entries
-        if isinstance(entry, dict) and entry.get("type") == "thinking_dropped"
+        for entry in _input_transformations(response)
+        if entry.get("type") == "thinking_dropped"
     ]
 
 

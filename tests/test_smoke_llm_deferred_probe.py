@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 from anthropic_sse import ScriptedAnthropic, serve_anthropic, text, thinking, tool_use
 
@@ -40,6 +41,9 @@ def _no_network(*args: Any, **kwargs: Any) -> Any:
 def _guard_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _no_network)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _no_network)
+    # The Anthropic SDK sends through httpx2, which the two lines above do not reach
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", _no_network)
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", _no_network)
 
 
 @pytest.fixture(autouse=True)
@@ -169,7 +173,7 @@ class ProbeTransport:
         self.betas: list[str] = []
         self.refuse = refuse
 
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if not request.url.path.endswith("/count_tokens"):
             return await self.llm._serve(request)
         body = json.loads(request.content)
@@ -182,8 +186,8 @@ class ProbeTransport:
                 message = message or DEFERRED_BREAKPOINT_REFUSAL.format(name=tool["name"])
         if tokens is None or message:
             error = {"type": "error", "error": {"type": "invalid_request_error", "message": message or "bad body"}}
-            return httpx.Response(400, json=error)
-        return httpx.Response(200, json={"input_tokens": tokens})
+            return httpx2.Response(400, json=error)
+        return httpx2.Response(200, json={"input_tokens": tokens})
 
 
 class Run:
@@ -976,6 +980,8 @@ def _planned(out: str) -> list[str]:
 def test_dry_run_lists_every_probe_request_and_sends_nothing(smoke, capsys, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", _no_network)
     monkeypatch.setattr(httpx.Client, "send", _no_network)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", _no_network)
+    monkeypatch.setattr(httpx2.Client, "send", _no_network)
 
     code = smoke.main(
         ["--deferred-probe", "--dry-run"], settings=_settings(), build=_never_build_provider,
@@ -1321,6 +1327,9 @@ def test_the_private_methods_the_probe_leans_on_keep_their_signatures():
     assert list(build)[:6] == ["self", "messages", "tools", "model", "max_tokens", "system"]
     assert list(inspect.signature(AnthropicCompatibleProvider._call_with_retry).parameters) == ["self", "kwargs"]
     assert list(inspect.signature(AnthropicCompatibleProvider._parse_response).parameters) == ["self", "response"]
+    from pincer.llm.anthropic_common import _input_transformations
+
+    assert list(inspect.signature(_input_transformations).parameters) == ["response"]
     prompt = inspect.signature(Agent._build_system_prompt).parameters
     assert list(prompt)[:2] == ["self", "user_id"]
     assert prompt["tool_names"].kind is inspect.Parameter.KEYWORD_ONLY and prompt["tool_names"].default is None

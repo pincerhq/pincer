@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import anthropic_sse as sse
 import pytest
 from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
+from pydantic import SecretStr
 
 from pincer.config.pricing import TokenUsage
 from pincer.llm.base import ImageContent, LLMMessage, MessageRole, ToolCall
@@ -311,7 +312,7 @@ async def test_complete_accepts_max_tokens_the_sdk_refuses_to_send_unstreamed(an
     operations that may take longer than 10 minutes" on a non-streaming call."""
     import json
 
-    import httpx
+    import httpx2
 
     from pincer.llm.anthropic_common import AnthropicCompatibleProvider
 
@@ -342,9 +343,9 @@ async def test_complete_accepts_max_tokens_the_sdk_refuses_to_send_unstreamed(an
     body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
     sent: list[dict] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         sent.append(json.loads(request.content))
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
 
     provider = AnthropicCompatibleProvider(anthropic_settings, "anthropic")
     await provider._client.close()
@@ -1132,3 +1133,141 @@ async def test_writes_without_a_ttl_breakdown_are_five_minute_writes(anthropic_s
     assert await _usage_of(anthropic_settings, "complete", usage) == TokenUsage(
         input_tokens=36, cache_write_5m_tokens=500, output_tokens=5
     )
+
+
+# ── What the 2.x SDK changed: typed `input_transformations`, bearer keys, no tracing ──
+
+_BINDING_SETTINGS = {"default_model": "claude-sonnet-5-5", "thinking": "adaptive"}  # binds, so the beta types answer
+_DROP = {"type": "thinking_dropped", "path": "messages.1.content.0", "reason": "prefix_binding_mismatch"}
+_ALLOWED = {"type": "thinking_mismatch_allowed", "path": "messages.3.content.0", "reason": "prefix_binding_mismatch"}
+
+
+async def _drops(settings, *, message: dict | None = None, delta: dict | None = None) -> list[tuple[str, str]]:
+    """(path, reason) of the thinking blocks the provider reports dropped for one scripted reply."""
+    reply = ([sse.text("ok")], "end_turn", {}, message or {}, delta or {})
+    async with sse.ScriptedAnthropic(settings, [reply]) as llm:
+        response = await llm.provider.complete(_HI)
+    assert llm.requests[0]["thinking"]["block_binding"]  # precondition: a request the API reports drops for
+    return [(d.path, d.reason) for d in response.thinking_dropped]
+
+
+class TestThinkingDropsOnTheBetaMessage:
+    async def test_a_drop_the_api_reports_is_read(self, anthropic_settings):
+        settings = anthropic_settings.model_copy(update=_BINDING_SETTINGS)
+
+        drops = await _drops(settings, message={"input_transformations": [_DROP]})
+
+        assert drops == [("messages.1.content.0", "prefix_binding_mismatch")]
+
+    async def test_a_mismatch_the_api_allowed_is_not_a_drop(self, anthropic_settings):
+        settings = anthropic_settings.model_copy(update=_BINDING_SETTINGS)
+
+        drops = await _drops(settings, message={"input_transformations": [_ALLOWED, _DROP]})
+
+        assert drops == [("messages.1.content.0", "prefix_binding_mismatch")]
+
+    async def test_a_drop_on_the_closing_message_delta_is_read_too(self, anthropic_settings):
+        settings = anthropic_settings.model_copy(update=_BINDING_SETTINGS)
+
+        drops = await _drops(settings, delta={"input_transformations": [_DROP]})
+
+        assert drops == [("messages.1.content.0", "prefix_binding_mismatch")]
+
+    async def test_an_entry_of_a_kind_pincer_does_not_know_is_ignored(self, anthropic_settings):
+        settings = anthropic_settings.model_copy(update=_BINDING_SETTINGS)
+        unknown = {"type": "not_a_kind_pincer_knows", "path": "messages.5.content.0", "reason": "whatever"}
+
+        drops = await _drops(settings, message={"input_transformations": [unknown]})
+
+        assert drops == []
+
+
+class TestOneBearerCredential:
+    """The provider's own client construction (the SDK's real client, only its transport replaced)."""
+
+    @staticmethod
+    def _install(monkeypatch) -> list[Any]:
+        """Replace `AsyncAnthropic` in the provider module by the real class wearing a recording transport."""
+        import httpx2
+        from anthropic import AsyncAnthropic
+
+        seen: list[Any] = []
+
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            seen.append(request)
+            return httpx2.Response(
+                200, headers={"content-type": "text/event-stream"}, content=sse.sse_body([sse.text("ok")], "end_turn")
+            )
+
+        def build(**kwargs: Any) -> AsyncAnthropic:
+            return AsyncAnthropic(**kwargs, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+
+        monkeypatch.setattr(f"{MODULE}.AsyncAnthropic", build)
+        # credentials a developer's shell may hold: an explicit key must win, and be the only one sent
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "decoy-token-from-the-environment")
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        return seen
+
+    @pytest.mark.parametrize("compatible", [False, True])
+    async def test_the_configured_key_is_sent_as_the_only_credential_and_as_a_bearer_token(
+        self, anthropic_settings, monkeypatch, compatible
+    ):
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        seen = self._install(monkeypatch)
+        settings = anthropic_settings.model_copy(
+            update={
+                "anthropic_api_key": SecretStr("sk-ant-the-key"),
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_api_key": SecretStr("proxy-the-key"),
+            }
+        )
+        provider = AnthropicCompatibleProvider(settings, "my-claude" if compatible else "anthropic")
+        await provider.complete(_HI)
+        await provider.close()
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        expected = "proxy-the-key" if compatible else "sk-ant-the-key"
+        assert headers["authorization"] == f"Bearer {expected}"
+        assert "x-api-key" not in headers
+        assert headers["anthropic-version"] == "2026-10-21"
+
+    async def test_a_compatible_endpoint_without_a_key_gets_the_placeholder_as_a_bearer_token(
+        self, anthropic_settings, monkeypatch
+    ):
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        seen = self._install(monkeypatch)
+        settings = anthropic_settings.model_copy(
+            update={
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_api_key": SecretStr(""),
+            }
+        )
+        provider = AnthropicCompatibleProvider(settings, "my-claude")
+        await provider.complete(_HI)
+        await provider.close()
+
+        assert seen[0].headers["authorization"] == "Bearer none"
+        assert "x-api-key" not in seen[0].headers
+
+    async def test_a_request_made_inside_a_traced_span_carries_no_trace_context(self, anthropic_settings, monkeypatch):
+        """With a tracer provider registered (the `telemetry` extra) the 2.x SDK would open a span per call and
+        send `traceparent` to the endpoint. Pincer keeps the SDK's tracing off."""
+        pytest.importorskip("opentelemetry.sdk.trace")
+        from opentelemetry.sdk.trace import TracerProvider
+
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        seen = self._install(monkeypatch)
+        provider = AnthropicCompatibleProvider(anthropic_settings, "anthropic")
+        with TracerProvider().get_tracer("test").start_as_current_span("outer") as span:
+            assert span.get_span_context().is_valid  # precondition: a recording span is current
+            await provider.complete(_HI)
+        await provider.close()
+
+        assert len(seen) == 1
+        assert "traceparent" not in seen[0].headers

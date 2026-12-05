@@ -228,11 +228,11 @@ class _Anthropic:
         self.clients: list = []
 
     def client(self, **kwargs):  # type: ignore[no-untyped-def]
-        import httpx
+        import httpx2
         from anthropic import AsyncAnthropic
 
         client = AsyncAnthropic(
-            api_key=kwargs.get("api_key"), http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
+            api_key=kwargs.get("api_key"), http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self._handle))
         )
         self.clients.append(client)
         return client
@@ -240,12 +240,12 @@ class _Anthropic:
     def _handle(self, request):  # type: ignore[no-untyped-def]
         import json
 
-        import httpx
+        import httpx2
         from anthropic_sse import sse_body, text
 
         self.requests.append(json.loads(request.content))
         body = sse_body([text("sampled")], "end_turn", usage={"input_tokens": 1_000})
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body)
 
 
 @pytest.fixture

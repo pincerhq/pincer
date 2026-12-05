@@ -12,6 +12,7 @@ import logging
 
 import anthropic
 import httpx
+import httpx2
 import openai
 import pytest
 from anthropic_sse import Reject, ScriptedAnthropic, text
@@ -45,10 +46,10 @@ def _openai(status: int, path: str, body: object = None) -> openai.APIStatusErro
 
 
 def _anthropic(status: int, message: str, error_type: str = "invalid_request_error") -> anthropic.APIStatusError:
-    request = httpx.Request("POST", "https://api.example.test/v1/messages")
+    request = httpx2.Request("POST", "https://api.example.test/v1/messages")
     body = {"type": "error", "error": {"type": error_type, "message": message}}
     cls = anthropic.BadRequestError if status == 400 else anthropic.APIStatusError
-    return cls(f"Error code: {status} - {body}", response=httpx.Response(status, request=request), body=body)
+    return cls(f"Error code: {status} - {body}", response=httpx2.Response(status, request=request), body=body)
 
 
 def _beta(*names: str) -> str:
