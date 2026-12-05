@@ -378,9 +378,10 @@ The `pincer_user_id` is the unified cross-channel identity — the same ID regar
 
 ### Tool selection (tool RAG)
 
-OpenAI-compatible APIs reject requests with more than 128 tools. When the
-default or a failover provider is OpenAI-wire and the registry holds more than
-`PINCER_TOOL_SELECTION_MAX` tools (default 127, at most 127), each chat turn
+Every provider takes a long tool list at a price (OpenAI-compatible APIs even
+reject more than 128 tools), so when the registry holds more than
+`PINCER_TOOL_SELECTION_MAX` tools (default 50, at most 127: the bound keeps
+OpenAI's limit out of reach on any wire, also after a failover), each chat turn
 sends only:
 
 1. the `PINCER_TOOL_SELECTION_DEFAULT` tools (phone, `send_file`/`send_image`,
@@ -390,17 +391,36 @@ sends only:
 3. tools already called in the conversation,
 4. the tools that best match the request, filling the slots up to
    `PINCER_TOOL_SELECTION_MAX` minus `PINCER_TOOL_SELECTION_HEADROOM` (default
-   27, so 100 tools).
+   15, so 35 tools).
 
 A conversation's first selection goes out in registry order. Later turns keep
 that list and append, at the end, the tools they need that it lacks: the three
 kinds above that are missing, plus the top `PINCER_TOOL_SELECTION_HEADROOM`
-ranked matches. The tools already sent stay the same prompt prefix, so OpenAI's
-cache keeps hitting. The list is kept with the session, so it survives a
-restart. Only when appending would pass `PINCER_TOOL_SELECTION_MAX` is the list
-selected afresh, which costs one cache miss. Anthropic-only setups always get every tool: Anthropic has no
-cap, and it caches the whole tools block as a static prefix, which a per-turn
-selection would invalidate. Voice calls keep their own tool filter.
+ranked matches. The tools already sent stay the same prompt prefix, so the
+provider's cache keeps hitting (on Anthropic, a turn that appends tools still
+re-writes the cache once, because the tools come first in the prompt). The list is kept with the
+session, so it survives a restart, and a conversation stored before selection
+reached Anthropic selects its list on its next turn. Only when appending would
+pass `PINCER_TOOL_SELECTION_MAX` is the list selected afresh, which costs one
+cache miss. Scheduled and other headless runs select fresh on every run. Voice
+calls keep their own tool filter and do not use the selector.
+
+When tools 1-3 are more than a fresh list fills (`MAX - HEADROOM`), they are all
+sent, so fewer than `HEADROOM` slots stay free and ranked matches enter only
+when they fit; a warning says so once and names the fix: raise
+`PINCER_TOOL_SELECTION_MAX` or shorten `PINCER_TOOL_SELECTION_DEFAULT`. When
+they exceed `MAX`, the tail is cut (recently called tools first, then memory
+tools from the end, then default tools) and a warning names what was dropped,
+once per distinct set.
+
+An explicit `PINCER_TOOL_SELECTION_HEADROOM` must stay below `MAX`: with the
+default `MAX` of 50, a headroom of 50 or more fails at startup unless you also
+raise `MAX`.
+
+The standalone `pincer serve` has no memory server, so there is nothing to rank
+on and no memory tools: it only selects (default and recent tools first, then
+registry order) when an OpenAI-wire provider is reachable, and sends every tool
+otherwise. Under `pincer run` the web chat shares the full agent.
 
 The ranking query is the user's message plus the end of the assistant message
 it answers, so a short "ja, bitte" to a proposal still ranks the proposed tool.

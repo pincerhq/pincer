@@ -210,6 +210,36 @@ Always on, without setting anything:
   without Telegram, WhatsApp or Teams, tools that need approval ran without
   asking.
 
+#### Tool selection runs on every provider, with a cap of 50 and a headroom of 15
+
+- Selection used to apply only with an OpenAI-wire default or failover provider. It now applies whenever the
+  registry holds more than `PINCER_TOOL_SELECTION_MAX` tools, on Anthropic too: each conversation sends its own
+  append-only tool list (the default tools, every tool of the memory MCP server, tools already called, and the best
+  ranked matches) instead of every registered tool. A conversation's first turn sends `MAX - HEADROOM` tools;
+  later turns append the tools they need at the end, so the tools already sent stay a cached prefix.
+- Defaults change: `PINCER_TOOL_SELECTION_MAX` 127 to 50, `PINCER_TOOL_SELECTION_HEADROOM` 27 to 15 (35 tools on
+  a fresh conversation). 127 stays the upper bound on `MAX`, which keeps OpenAI's 128-tool limit out of reach on
+  any wire, including after a failover. The values are provisional until the final measurement.
+- A deployment that sets only `PINCER_TOOL_SELECTION_HEADROOM` to 50 or more (it was valid below 127) now fails at
+  startup with `tool_selection_headroom (N) must be below tool_selection_max (50)`: set `PINCER_TOOL_SELECTION_MAX`
+  above it. A deployment that sets only `MAX` gets a headroom of 15, not 27.
+- Headless and scheduled runs on Anthropic get the trimmed list too (selected fresh on every run); an
+  `allowed_tools` subset at or under the cap still sends all of it. Voice calls keep their own tool filter and do
+  not use the selector.
+- A conversation stored before this change has no tool list on the Anthropic wire: its next turn selects a list
+  and stores it, which costs one prompt-cache write. A list that names tools that no longer exist drops them.
+- The selector's answer now names the tools a turn added, apart from the whole list (internal).
+- When the always-sent tools (default, memory, recently called) are more than a fresh list fills, they are all
+  sent and a warning says so (once per episode), naming the remedy: raise `MAX` or shorten
+  `PINCER_TOOL_SELECTION_DEFAULT`. When they exceed `MAX`, the cut is made from the tail (recent tools first, then
+  memory tools, then default tools) and a warning names what was dropped, once per distinct set; before, it
+  warned on every turn.
+- The standalone `pincer serve` has no memory server, so it cannot rank: it builds a selector only when an
+  OpenAI-wire provider is reachable, as before, and sends every tool otherwise. Under `pincer run` the web agent
+  is the full one and selects.
+- Not yet verified live: the tests use a scripted Anthropic transport. The final measurement of the
+  tool-selection work checks the prompt cache and the dropped thinking blocks against the real API.
+
 #### BREAKING: `openai` 3.x SDK: OS trust store, shorter error messages, `OPENAI_CUSTOM_HEADERS`
 
 - Pincer now runs on `openai` 3.65 (was 2.32), for Chat Completions, the Responses API, `/responses/compact`
