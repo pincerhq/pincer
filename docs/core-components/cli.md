@@ -748,6 +748,7 @@ All variables use `PINCER_` prefix.
 | `PINCER_ANTHROPIC_COMPATIBLE_PROVIDER` | | Name for an Anthropic-wire endpoint |
 | `PINCER_ANTHROPIC_COMPATIBLE_BASE_URL` | | Base URL for that endpoint |
 | `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` | | Optional key for that endpoint, sent as `Authorization: Bearer` (not `X-Api-Key`) |
+| `PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER` | `false` | `true` sends that endpoint's key as `X-Api-Key` (no `Authorization` header) for a gateway that reads only the old header; the key goes to the endpoint's own origin only, never to another host a redirect points at. Never applies to the built-in `anthropic` provider. Checked against a mock transport only: pass one live request after upgrading |
 | `PINCER_ANTHROPIC_COMPATIBLE_MODEL` | | Model for that endpoint |
 | `PINCER_SUMMARY_PROVIDER` | primary | Pool provider that writes history compaction summaries |
 

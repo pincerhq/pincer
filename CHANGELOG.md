@@ -31,6 +31,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unless they answer `y` to the prompt and parse the `API key: …` /
   `Password: …` line; without a terminal they get exit code 3 instead.
 
+#### `PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER`: the old key header for compatible endpoints
+
+- A gateway or proxy that reads only `X-Api-Key` rejects the bearer token the 2.x SDK sends. With the new setting
+  `true` (default `false`), the Anthropic-compatible endpoint's key is sent as `X-Api-Key: <key>` and no
+  `Authorization` header; a keyless endpoint gets the placeholder `none`, as before the upgrade. It never applies
+  to the built-in `anthropic` provider, whose key stays a bearer token. Beta requests, streaming, SDK retries and
+  failover use the same header.
+- The key goes only to the endpoint's own origin. Redirects are followed as before, but the HTTP layer strips
+  `Authorization` when a redirect leaves the origin and would copy `X-Api-Key` along, so Pincer drops the key on
+  every hop that is not the endpoint's origin (and it does not come back if a later hop returns to it).
+- Not yet verified against a real gateway: the tests use a mock transport. Pass one live request to each
+  compatible endpoint after upgrading; the final measurement of the tool-selection work does so for the endpoints
+  a deployment configures.
+
 #### `PINCER_PROMPT_CACHE_TTL`: Claude's cache lifetime, `5m` or `1h`
 
 - New setting with the two lifetimes the Anthropic API takes, default `1h`: nothing changes until you set it. It
@@ -209,8 +223,8 @@ Always on, without setting anything:
 - API keys go out as `Authorization: Bearer <key>`, not `X-Api-Key`. This covers
   `PINCER_ANTHROPIC_API_KEY` and `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` (an endpoint with no
   key set gets the placeholder `none` as its bearer token). A compatible endpoint or gateway that reads
-  only `X-Api-Key` rejects Pincer's requests; pass one live request to each Anthropic-compatible
-  endpoint after upgrading.
+  only `X-Api-Key` rejects Pincer's requests: set `PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER=true`
+  for it (below), and pass one live request to each Anthropic-compatible endpoint after upgrading.
 - Requests that use an Anthropic beta (thinking binding, server compaction) no longer carry `?beta=true` in
   the URL: the 2.x SDK sends the `anthropic-beta` header alone. Three tests that asserted the
   parameter absent (a request without a beta) now check the header only.
