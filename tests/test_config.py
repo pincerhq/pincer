@@ -616,3 +616,38 @@ def test_invalid_backend_url_error_hides_the_password(field: str) -> None:
         model(**{field: "redis://:hunter2@h:abc/0"})
     assert "hunter2" not in str(exc.value)
     assert field in str(exc.value)
+
+
+def test_the_prompt_cache_ttl_defaults_to_one_hour(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PINCER_PROMPT_CACHE_TTL", raising=False)
+    assert _settings_from_env(tmp_path).prompt_cache_ttl == "1h"
+
+
+@pytest.mark.parametrize("value", ["5m", "1h"])
+def test_the_prompt_cache_ttl_takes_the_two_lifetimes_the_api_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("PINCER_PROMPT_CACHE_TTL", value)
+    assert _settings_from_env(tmp_path).prompt_cache_ttl == value
+
+
+@pytest.mark.parametrize("value", ["30m", "1H", "5M", " 1h", "1d", "60", "true"])
+def test_any_other_prompt_cache_ttl_fails_the_load_naming_both_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("PINCER_PROMPT_CACHE_TTL", value)
+    with pytest.raises(ValidationError, match="prompt_cache_ttl") as error:
+        _settings_from_env(tmp_path)
+    assert "'5m'" in str(error.value)
+    assert "'1h'" in str(error.value)
+
+
+def test_an_empty_prompt_cache_ttl_fails_the_load_but_an_empty_variable_is_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Passed to the constructor (or set in a file) an empty value is refused. An empty environment variable
+    is ignored by the loader, like every setting's: it means unset, so the default."""
+    with pytest.raises(ValidationError, match="prompt_cache_ttl"):
+        Settings(prompt_cache_ttl="", data_dir=tmp_path, _env_file=None)  # type: ignore[arg-type, call-arg]
+    monkeypatch.setenv("PINCER_PROMPT_CACHE_TTL", "")
+    assert _settings_from_env(tmp_path).prompt_cache_ttl == "1h"

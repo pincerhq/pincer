@@ -251,3 +251,125 @@ async def test_a_one_hour_write_is_stored_and_priced_at_the_one_hour_rate(settin
     )
     assert row.cost_usd == pytest.approx((7 * 0.10 + 50_000 * 0.20 + 5 * 0.50) / 1e6)
     assert response.cost_usd == pytest.approx(0.0100032)
+
+
+# The TTL setting (slice 12): the explicit breakpoints follow it, the automatic one never does
+
+
+async def test_a_five_minute_ttl_puts_the_default_kind_on_the_tools_and_the_system_prompt(agent_llm, settings):
+    settings.prompt_cache_ttl = "5m"
+    llm, make_agent = agent_llm([([text("Hi")], "end_turn")])
+    async with llm:
+        await make_agent().handle_message("user1", "test", "hello", memory=False)
+
+    [request] = llm.requests
+    assert _markers(request) == 3  # precondition: the tools, the system prompt and the conversation are all marked
+    assert [t.get("cache_control") for t in request["tools"]] == [None, _AUTOMATIC]
+    assert request["system"][0]["cache_control"] == _AUTOMATIC
+    assert request["cache_control"] == _AUTOMATIC
+    assert _markers(request["messages"]) == 0
+
+
+async def _sent(settings, ttl: str | None, method: str = "complete") -> str:
+    """The raw body of one request with tools and a system prompt, under `ttl` (None: the setting as it is)."""
+    if ttl is not None:
+        settings = settings.model_copy(update={"prompt_cache_ttl": ttl})
+    async with ScriptedAnthropic(settings, [([text("Hi")], "end_turn")]) as llm:
+        messages = [LLMMessage(role=MessageRole.USER, content="hello")]
+        if method == "complete":
+            await llm.provider.complete(messages, tools=_TOOLS, system="You are Pincer.")
+        else:
+            _ = [e async for e in llm.provider.stream_turn(messages, tools=_TOOLS, system="You are Pincer.")]
+    [raw] = llm.raw_requests
+    return raw
+
+
+async def test_the_default_ttl_and_an_explicit_one_hour_send_the_same_bytes(settings):
+    default = await _sent(settings, None)
+    explicit = await _sent(settings, "1h")
+
+    request = json.loads(explicit)
+    assert request["tools"][-1]["cache_control"] == _ONE_HOUR  # precondition: the longer kind is on the wire
+    assert request["system"][0]["cache_control"] == _ONE_HOUR
+    assert default == explicit
+
+
+@pytest.mark.parametrize("method", ["complete", "stream_turn"])
+async def test_the_ttl_changes_only_the_tools_and_system_breakpoints(settings, method):
+    five = json.loads(await _sent(settings, "5m", method))
+    hour = json.loads(await _sent(settings, "1h", method))
+
+    assert five != hour  # precondition: the setting reached the request
+    assert five["tools"][-1]["cache_control"] == _AUTOMATIC
+    assert hour["tools"][-1]["cache_control"] == _ONE_HOUR
+    # Everything else, the automatic breakpoint on the conversation included, is the same under both values
+    hour["tools"][-1]["cache_control"] = dict(_AUTOMATIC)
+    hour["system"][0]["cache_control"] = dict(_AUTOMATIC)
+    assert hour == five
+    assert five["cache_control"] == _AUTOMATIC
+    assert _markers(five["messages"]) == 0
+
+
+async def test_the_ttl_does_not_turn_caching_on(settings):
+    """A one-shot request without tools stays unmarked, and so does a request when `prompt_cache_tools` is off."""
+    settings = settings.model_copy(update={"prompt_cache_ttl": "5m"})
+    async with ScriptedAnthropic(settings, [([text("summary")], "end_turn")]) as llm:
+        await llm.provider.complete([LLMMessage(role=MessageRole.USER, content="hi")], system="You summarize.")
+    off = settings.model_copy(update={"prompt_cache_tools": False})
+    async with ScriptedAnthropic(off, [([text("Hi")], "end_turn")]) as llm_off:
+        await llm_off.provider.complete(
+            [LLMMessage(role=MessageRole.USER, content="hi")], tools=_TOOLS, system="You are Pincer."
+        )
+
+    assert [_markers(r) for r in (*llm.requests, *llm_off.requests)] == [0, 0]
+    assert llm_off.requests[0]["tools"]  # precondition: the second request does carry tools
+
+
+@pytest.mark.parametrize(
+    ("written", "cost"),
+    [
+        # 7 input + 50,000 written + 5 output at shipped Haiku 5.5: 0.10 input / 0.125 5-minute write / 0.50 output
+        ({"ephemeral_5m_input_tokens": 50_000, "ephemeral_1h_input_tokens": 0}, (7 * 0.10 + 50_000 * 0.125 + 5 * 0.5)),
+        # 2,000 at the 5-minute rate and 3,000 at the 1-hour rate (0.20), each priced at its own
+        (
+            {"ephemeral_5m_input_tokens": 2_000, "ephemeral_1h_input_tokens": 3_000},
+            (7 * 0.10 + 2_000 * 0.125 + 3_000 * 0.20 + 5 * 0.5),
+        ),
+    ],
+    ids=["five-minute-write", "mixed-writes"],
+)
+async def test_a_five_minute_write_is_stored_and_priced_at_the_five_minute_rate(
+    settings, session_manager, tmp_path, written, cost
+):
+    """The split comes from what the API reports it wrote, not from the setting: under `5m` a 5-minute write
+    is priced at `cache_write`, a 1-hour write beside it at `cache_write_1h`."""
+    shipped = tmp_path / "shipped"
+    shipped.mkdir()
+    shutil.copy(_REPO_ROOT / "pincer.toml", shipped / "pincer.toml")
+    costs = CostTracker(tmp_path / "priced.db", daily_budget=100.0, prices=load_price_table(shipped))
+    await costs.initialize()
+    settings.default_model = "claude-haiku-5-5"
+    settings.prompt_cache_ttl = "5m"
+    await _onboarded(session_manager)
+    usage = {
+        "input_tokens": 7,
+        "cache_creation_input_tokens": sum(written.values()),
+        "cache_creation": written,
+    }
+    try:
+        async with ScriptedAnthropic(settings, [([text("Hi")], "end_turn", usage)]) as llm:
+            agent = Agent(settings, llm.provider, session_manager, costs, _registry())
+            response = await agent.handle_message("user1", "test", "hello", memory=False)
+    finally:
+        await costs.close()
+
+    async with session_scope(get_database_url(tmp_path / "priced.db")) as session:
+        [row] = await CostLogRepository(session).list()
+    assert (row.model, row.input_tokens, row.cache_write_5m_tokens, row.cache_write_1h_tokens) == (
+        "claude-haiku-5-5",
+        7,
+        written["ephemeral_5m_input_tokens"],
+        written["ephemeral_1h_input_tokens"],
+    )
+    assert row.cost_usd == pytest.approx(cost / 1e6)
+    assert response.cost_usd == pytest.approx(cost / 1e6)

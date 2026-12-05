@@ -52,10 +52,12 @@ logger = logging.getLogger(__name__)
 
 # Content block types that carry a response's thinking
 _THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
-# Prompt cache breakpoints (owner ruling Q17): tools and system live for an hour, so messages
-# minutes apart reuse them; the conversation uses top-level automatic caching (5 minutes)
+# Prompt cache breakpoints (owner ruling Q17): tools and system live for an hour by default, so messages
+# minutes apart reuse them; the conversation uses top-level automatic caching (5 minutes). The tools and system
+# lifetime is the `prompt_cache_ttl` setting: the API's default kind is 5 minutes, "1h" names the longer one
 _ONE_HOUR: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
 _AUTOMATIC: dict[str, str] = {"type": "ephemeral"}
+_BREAKPOINTS: dict[str, dict[str, str]] = {"5m": _AUTOMATIC, "1h": _ONE_HOUR}
 # On-demand compaction (issue #358): the request that asks for a summary carries the beta of
 # `COMPACTION_BETA`; `thinking.block_binding` (thinking-block binding controls) is accepted with `BINDING_BETA`
 _COMPACTION_PARAMETER = {"compaction": {"type": "summarize"}}
@@ -105,16 +107,17 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         Only a request with tools is cached: it is an agent loop (chat, voice, headless) whose
         prefix is sent again on every request. One-shot calls (summaries, extractions) send no
         tools, and caching their prompt would only pay the write premium for nothing read back.
-        Three breakpoints, in TTL order: the last tool and the end of the system prompt for an
-        hour, then the conversation through top-level automatic caching (5 minutes). Messages
-        are never marked, so stored history is sent unchanged.
+        Three breakpoints, in TTL order: the last tool and the end of the system prompt for the
+        `prompt_cache_ttl` (an hour by default), then the conversation through top-level automatic
+        caching (5 minutes). Messages are never marked, so stored history is sent unchanged.
         """
         kwargs: dict[str, Any] = {}
         cache = bool(tools) and getattr(self._settings, "prompt_cache_tools", True)
+        marker = _BREAKPOINTS[self._settings.prompt_cache_ttl]
         if tools:
-            kwargs["tools"] = [*tools[:-1], {**tools[-1], "cache_control": dict(_ONE_HOUR)}] if cache else tools
+            kwargs["tools"] = [*tools[:-1], {**tools[-1], "cache_control": dict(marker)}] if cache else tools
         if system:
-            kwargs["system"] = [{"type": "text", "text": system, "cache_control": dict(_ONE_HOUR)}] if cache else system
+            kwargs["system"] = [{"type": "text", "text": system, "cache_control": dict(marker)}] if cache else system
         if cache:
             kwargs["cache_control"] = dict(_AUTOMATIC)
         return kwargs

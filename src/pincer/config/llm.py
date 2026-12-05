@@ -11,6 +11,8 @@ from pincer.utils.csv_list import split_csv
 # "" = not set: nothing is sent and the model runs on its own default.
 ReasoningEffort = Literal["", "low", "medium", "high", "xhigh", "max"]
 ThinkingMode = Literal["", "adaptive", "disabled"]
+# The two lifetimes the Anthropic API takes for a cache breakpoint
+PromptCacheTTL = Literal["5m", "1h"]
 
 
 # The voice and summary overrides. "" inherits the global setting; "default" sends nothing, so the
@@ -179,6 +181,12 @@ class LLMSettings(BaseModel):
         default=True,
         description="Anthropic prompt caching on requests with tools: the tools and the system prompt for "
         "1 hour, the conversation automatically for 5 minutes (issue #357). False sends no cache breakpoint.",
+    )
+    prompt_cache_ttl: PromptCacheTTL = Field(
+        default="1h",
+        description="Lifetime of the Anthropic cache breakpoints on the tools and the system prompt: '1h' (writes "
+        "cost 2x the input price) or '5m' (1.25x). The conversation's automatic breakpoint is always 5 minutes. "
+        "No effect on OpenAI-wire endpoints",
     )
     max_tokens: int = Field(default=8192, ge=1, le=128000)
     temperature: float = Field(

@@ -630,3 +630,18 @@ async def test_the_cost_log_gets_the_split_usage_of_every_request(openai_setting
         )
         for r in rows
     ] == [("openai", 400, 600, 0, 0, 200), ("openai", 300, 600, 100, 0, 200)]
+
+
+@pytest.mark.parametrize(("provider", "path"), [("openai", "/v1/responses"), ("groq", "/v1/chat/completions")])
+async def test_the_prompt_cache_ttl_does_not_change_an_openai_wire_request(settings, provider, path):
+    """The setting is for Claude's cache breakpoints: OpenAI-wire bodies are the same under both values."""
+    bodies = []
+    for ttl in ("5m", "1h"):
+        wire = _compatible(settings, provider, prompt_cache_ttl=ttl, openai_api_key=SecretStr("sk-test"))
+        llm = ScriptedOpenAI(wire, [[message_item("ok")]], provider=provider)
+        await llm.provider.complete(_HI, tools=GOLDEN_TOOLS, system="You are Pincer.")
+        assert llm.paths == [path]  # precondition: the request went to the intended OpenAI endpoint
+        bodies.append(llm.requests)
+
+    assert bodies[0] == bodies[1]
+    assert bodies[0][0].get("tools")  # precondition: the request carries tools, where a cache field would go
