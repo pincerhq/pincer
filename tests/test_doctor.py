@@ -2341,16 +2341,22 @@ def test_llm_reasoning_checks_never_fail_the_deploy_gate():
 
 
 def test_llm_reasoning_checks_make_no_network_call(monkeypatch):
-    """No API call: any HTTP request through httpx (both SDKs use it) raises here."""
+    """No API call: any HTTP request through httpx or httpx2 (the SDKs of both wires use httpx2) raises here."""
     import httpx
+    import httpx2
 
     def no_network(*_args, **_kwargs):
         raise AssertionError("the doctor made a network call")
 
     monkeypatch.setattr(httpx.Client, "send", no_network)
     monkeypatch.setattr(httpx.AsyncClient, "send", no_network)
+    monkeypatch.setattr(httpx2.Client, "send", no_network)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", no_network)
     with pytest.raises(AssertionError, match="network call"):  # the guard is live
         httpx.Client().get("https://example.invalid")
+    # control: the SDKs send through httpx2, which the httpx patches do not reach
+    with pytest.raises(AssertionError, match="network call"):
+        httpx2.Client().get("https://example.invalid")
     # Voice and summary on another provider than the default: the voice plan builds that leaf
     cfg = _llm_cfg(
         openai_api_key="sk-test",

@@ -15,6 +15,7 @@ import httpx
 import httpx2
 import pytest
 from anthropic_sse import ScriptedAnthropic, serve_anthropic, text, thinking, tool_use
+from openai import AsyncOpenAI
 from openai_wire import serve_openai
 
 from pincer.config import Settings
@@ -40,7 +41,7 @@ def _guard_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fakes go through MockTransport; any real transport is a bug in the test or the script."""
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _no_network)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _no_network)
-    # The Anthropic SDK sends through httpx2, which the two lines above do not reach
+    # Both SDKs send through httpx2, which the two lines above do not reach
     monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", _no_network)
     monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", _no_network)
 
@@ -57,6 +58,16 @@ async def test_the_network_guard_covers_the_http_layer_the_anthropic_sdk_uses():
     async with httpx2.AsyncClient() as client:
         with pytest.raises(NetworkUsed):
             await client.get("https://smoke-guard.invalid/")
+
+
+async def test_the_network_guard_covers_the_http_layer_the_openai_sdk_uses():
+    # control: the OpenAI SDK's default client sends through httpx2 too (the old guard let it reach the DNS)
+    client = AsyncOpenAI(api_key="sk-test", base_url="https://smoke-guard.invalid/v1", max_retries=0)
+    try:
+        with pytest.raises(NetworkUsed):
+            await client.chat.completions.create(model="gpt-5.2", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await client.close()
 
 
 @pytest.fixture(scope="module")
@@ -104,12 +115,12 @@ class ScriptedOpenAI:
         self.provider = OpenAICompatibleProvider(settings.model_copy(update={field: model}), name)
         serve_openai(self.provider, self._handle)
 
-    def _handle(self, request: httpx.Request) -> httpx.Response:
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(json.loads(request.content))
         scripted = self._responses.pop(0)
         if isinstance(scripted, int):
-            return httpx.Response(scripted, json={"error": {"message": "scripted failure", "type": "invalid"}})
-        return httpx.Response(200, json=_COMPLETION)
+            return httpx2.Response(scripted, json={"error": {"message": "scripted failure", "type": "invalid"}})
+        return httpx2.Response(200, json=_COMPLETION)
 
 
 class FakeBuild:
@@ -133,14 +144,14 @@ class FakeBuild:
         self.fakes[key] = fake
         return fake.provider
 
-    def _ordered_openai(self, fake: ScriptedOpenAI) -> httpx.MockTransport:
-        def handle(request: httpx.Request) -> httpx.Response:
+    def _ordered_openai(self, fake: ScriptedOpenAI) -> httpx2.MockTransport:
+        def handle(request: httpx2.Request) -> httpx2.Response:
             try:
                 return fake._handle(request)
             finally:
                 self.order.append(fake.requests[-1])
 
-        return httpx.MockTransport(handle)
+        return httpx2.MockTransport(handle)
 
     def _ordered_anthropic(self, fake: ScriptedAnthropic) -> httpx2.MockTransport:
         def handle(request: httpx2.Request) -> httpx2.Response:

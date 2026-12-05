@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx2
 from openai import AsyncOpenAI
 from pydantic import SecretStr
 
@@ -53,15 +53,15 @@ PNG_1X1 = base64.b64decode(
 
 def serve_openai(
     provider: OpenAICompatibleProvider,
-    handle: Callable[[httpx.Request], httpx.Response] | httpx.MockTransport,
+    handle: Callable[[httpx2.Request], httpx2.Response] | httpx2.MockTransport,
     **options: Any,
 ) -> None:
     """Send ``provider``'s requests to ``handle`` from now on: a new SDK client over a mock
     transport, with ``options`` (``api_key`` "sk-test" unless given). The provider's previous
     client is not closed: close it first if it was used."""
-    transport = handle if isinstance(handle, httpx.MockTransport) else httpx.MockTransport(handle)
+    transport = handle if isinstance(handle, httpx2.MockTransport) else httpx2.MockTransport(handle)
     options.setdefault("api_key", "sk-test")
-    provider._set_client(AsyncOpenAI(http_client=httpx.AsyncClient(transport=transport), **options))
+    provider._set_client(AsyncOpenAI(http_client=httpx2.AsyncClient(transport=transport), **options))
 
 
 def reasoning_item(item_id: str = "rs_1", encrypted: str = "ENC-1") -> dict[str, Any]:
@@ -147,7 +147,7 @@ def completion_body(text: str, prompt_tokens: int = 10, model: str = "gpt-4o") -
     }
 
 
-def _chat_stream(reply: str, prompt_tokens: int, model: str) -> httpx.Response:
+def _chat_stream(reply: str, prompt_tokens: int, model: str) -> httpx2.Response:
     """A streamed Chat Completions reply: the text (or a tool call) in one chunk, then the usage."""
     delta: dict[str, Any] = {"role": "assistant", "content": reply}
     finish = "stop"
@@ -164,7 +164,7 @@ def _chat_stream(reply: str, prompt_tokens: int, model: str) -> httpx.Response:
     }
     usage_ = {**chunk, "choices": [], "usage": completion_body(reply, prompt_tokens)["usage"]}
     sse = f"data: {json.dumps(chunk)}\n\ndata: {json.dumps(usage_)}\n\ndata: [DONE]\n\n"
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
 
 
 # ── Streamed Responses replies ───────────────────────────────────────────────
@@ -290,7 +290,7 @@ def responses_events(
     return events
 
 
-class RecordingStream(httpx.AsyncByteStream):
+class RecordingStream(httpx2.AsyncByteStream):
     """A streamed HTTP body that remembers whether the client closed it; with ``hang`` it never ends
     after its chunks (a model still generating)."""
 
@@ -343,7 +343,7 @@ class Turn:
         return output
 
 
-def _chat_turn_chunks(turn: Turn, model: str) -> httpx.Response:
+def _chat_turn_chunks(turn: Turn, model: str) -> httpx2.Response:
     """A streamed Chat Completions reply of ``turn``: a chunk per text piece, a first chunk per tool
     call then its argument pieces, the finish reason, then the usage."""
 
@@ -376,7 +376,7 @@ def _chat_turn_chunks(turn: Turn, model: str) -> httpx.Response:
         usage_["prompt_tokens_details"] = {"cached_tokens": turn.cached}  # type: ignore[assignment]
     chunks.append({**chunk({}), "choices": [], "usage": usage_})
     sse = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
 
 
 class Incomplete(list[dict[str, Any]]):
@@ -475,14 +475,14 @@ class ScriptedOpenAI:
         self.requests: list[dict[str, Any]] = []
         self.paths: list[str] = []
         self.urls: list[str] = []
-        self.headers: list[httpx.Headers] = []
+        self.headers: list[httpx2.Headers] = []
         self.streams: list[RecordingStream] = []  # the HTTP body of each streamed reply served
         self.provider = OpenAICompatibleProvider(settings, provider)
         url = base_url if base_url is not None else str(self.provider._client.base_url)
         # No SDK retries: a test sees the provider's own handling of a 429
         serve_openai(self.provider, self._serve, api_key=self.provider._client.api_key, base_url=url, max_retries=0)
 
-    async def _serve(self, request: httpx.Request) -> httpx.Response:
+    async def _serve(self, request: httpx2.Request) -> httpx2.Response:
         """`_handle`, then a held `Compaction` reply waits for its gate."""
         pending = self._replies[0] if self._replies else None
         response = self._handle(request)
@@ -490,10 +490,10 @@ class ScriptedOpenAI:
             await pending.gate.wait()
         return response
 
-    def _stream(self, content: bytes, hang: bool = False) -> httpx.Response:
+    def _stream(self, content: bytes, hang: bool = False) -> httpx2.Response:
         body = RecordingStream([content], hang)
         self.streams.append(body)
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
 
     def _items_events(self, reply: Reply) -> list[dict[str, Any]]:
         """The events of a streamed reply scripted as output items (or a Chat text)."""
@@ -506,7 +506,7 @@ class ScriptedOpenAI:
         status = "incomplete" if isinstance(reply, Incomplete) else "completed"
         return responses_events(reply, usage(self._prompt_tokens), self._model, status)
 
-    def _handle(self, request: httpx.Request) -> httpx.Response:
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         self.requests.append(body)
         self.paths.append(request.url.path)
@@ -516,15 +516,15 @@ class ScriptedOpenAI:
         if isinstance(reply, Exception):
             raise reply
         if isinstance(reply, int):
-            return httpx.Response(reply, json={"error": {"message": f"scripted {reply}", "type": "scripted"}})
+            return httpx2.Response(reply, json={"error": {"message": f"scripted {reply}", "type": "scripted"}})
         if isinstance(reply, RawStream):
             return self._stream(_sse(reply.events), reply.hang)
         if isinstance(reply, Status):
             error = reply.body or {"error": {"message": f"scripted {reply.code}", "type": "scripted"}}
-            return httpx.Response(reply.code, json=error)
+            return httpx2.Response(reply.code, json=error)
         if isinstance(reply, Compaction):
             assert request.url.path.endswith("/responses/compact"), f"a compaction served to {request.url.path}"
-            return httpx.Response(200, json=compacted_body(reply.items, reply.usage))
+            return httpx2.Response(200, json=compacted_body(reply.items, reply.usage))
         if isinstance(reply, Turn):
             if not request.url.path.endswith("/responses"):
                 return _chat_turn_chunks(reply, self._model)
@@ -538,9 +538,9 @@ class ScriptedOpenAI:
                 reply = [function_call_item(reply[len(CALL) :], {}) if reply.startswith(CALL) else message_item(reply)]
             if isinstance(reply, tuple):
                 output, usage_ = reply
-                return httpx.Response(200, json=response_body(output, usage_, self._model, extras=self._extras))
+                return httpx2.Response(200, json=response_body(output, usage_, self._model, extras=self._extras))
             status = "incomplete" if isinstance(reply, Incomplete) else "completed"
-            return httpx.Response(
+            return httpx2.Response(
                 200, json=response_body(reply, usage(self._prompt_tokens), self._model, status, self._extras)
             )
         if not isinstance(
@@ -550,7 +550,7 @@ class ScriptedOpenAI:
             reply = "".join(p["text"] for i in items if i["type"] == "message" for p in i["content"])
         if body.get("stream"):
             return _chat_stream(reply, self._prompt_tokens, self._model)
-        return httpx.Response(200, json=completion_body(reply, self._prompt_tokens, self._model))
+        return httpx2.Response(200, json=completion_body(reply, self._prompt_tokens, self._model))
 
 
 def openai_endpoint_settings(settings: Settings, model: str, **update: Any) -> Settings:
@@ -643,18 +643,18 @@ async def golden_chat_request(
     )
     seen: list[tuple[str, str]] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx2.Request) -> httpx2.Response:
         seen.append((request.url.path, request.content.decode()))
         if request.url.path.endswith(
             "/responses"
         ):  # the wrong API still gets a valid reply: the test fails on its path
             if stream:
                 events = responses_events([message_item("ok")], model=spec["model"])
-                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse(events))
-            return httpx.Response(200, json=response_body([message_item("ok")], model=spec["model"]))
+                return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=_sse(events))
+            return httpx2.Response(200, json=response_body([message_item("ok")], model=spec["model"]))
         if stream:
             return _chat_stream("ok", 10, spec["model"])
-        return httpx.Response(200, json=completion_body("ok", model=spec["model"]))
+        return httpx2.Response(200, json=completion_body("ok", model=spec["model"]))
 
     llm = OpenAICompatibleProvider(pinned, provider)
     serve_openai(llm, handle, base_url="http://127.0.0.1:8000/v1")

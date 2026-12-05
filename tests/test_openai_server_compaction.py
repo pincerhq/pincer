@@ -15,7 +15,7 @@ import logging
 from contextlib import aclosing
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from anthropic_sse import ScriptedAnthropic, text
 from openai_wire import (
@@ -419,7 +419,7 @@ _NO_WINDOW_LOG = "Session test:user1: the server returned no compaction item, hi
         (Compaction([user_item("Which tea?"), compaction_item(encrypted="")], usage(500, 20)), _NO_WINDOW_LOG, True),
         (400, "Compacting session test:user1 on the server failed", False),
         (500, "Compacting session test:user1 on the server failed", False),
-        (httpx.ConnectError("refused"), "Compacting session test:user1 on the server failed", False),
+        (httpx2.ConnectError("refused"), "Compacting session test:user1 on the server failed", False),
     ],
     ids=["no item", "empty window", "empty encrypted content", "HTTP 400", "HTTP 500", "connection error"],
 )

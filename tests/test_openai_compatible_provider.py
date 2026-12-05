@@ -729,19 +729,19 @@ async def _sent_body(settings, method: str = "complete", **call_kwargs) -> dict:
     """The request body the provider really sends for one call of `method`."""
     import json
 
-    import httpx
+    import httpx2
 
     from pincer.llm.openai_common import OpenAICompatibleProvider
 
     bodies: list[dict] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         bodies.append(body)
         if body.get("stream"):
             sse = f"data: {json.dumps(_CHUNK)}\n\ndata: [DONE]\n\n"
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
-        return httpx.Response(200, json=_COMPLETION)
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+        return httpx2.Response(200, json=_COMPLETION)
 
     provider = OpenAICompatibleProvider(settings, "openai")
     await provider._client.close()
@@ -823,16 +823,16 @@ async def _usage_of(method: str, usage: dict) -> TokenUsage:
     """The usage a real response carrying `usage` (OpenAI's JSON) parses to."""
     import json
 
-    import httpx
+    import httpx2
 
     from pincer.llm.openai_common import OpenAICompatibleProvider
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx2.Request) -> httpx2.Response:
         if json.loads(request.content).get("stream"):
             last = {**_CHUNK, "choices": [], "usage": usage}
             sse = f"data: {json.dumps(_CHUNK)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n"
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
-        return httpx.Response(200, json={**_COMPLETION, "usage": usage})
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+        return httpx2.Response(200, json={**_COMPLETION, "usage": usage})
 
     provider = OpenAICompatibleProvider(_reasoning_settings("gpt-5.4-mini"), "openai")
     await provider._client.close()
@@ -934,7 +934,7 @@ class TestGpt6Family:
         and the startup check lets it start (ruling Q13)."""
         import json
 
-        import httpx
+        import httpx2
         from pydantic import SecretStr
 
         from pincer.config.llm import call_effort, call_thinking
@@ -959,9 +959,9 @@ class TestGpt6Family:
 
         bodies: list[dict] = []
 
-        def handle(request: httpx.Request) -> httpx.Response:
+        def handle(request: httpx2.Request) -> httpx2.Response:
             bodies.append(json.loads(request.content))
-            return httpx.Response(200, json=_COMPLETION)
+            return httpx2.Response(200, json=_COMPLETION)
 
         provider = OpenAICompatibleProvider(settings, "openai")
         await provider._client.close()

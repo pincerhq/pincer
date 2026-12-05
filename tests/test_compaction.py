@@ -10,7 +10,7 @@ import warnings
 from contextlib import aclosing
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from anthropic_sse import ScriptedAnthropic, text
 from openai_wire import serve_openai
@@ -139,10 +139,10 @@ class _ScriptedOpenAI:
         )
         serve_openai(self.provider, self._handle)
 
-    def _handle(self, request: httpx.Request) -> httpx.Response:
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(json.loads(request.content))
         content, prompt, cached = self._replies.pop(0)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "id": "chatcmpl-1",

@@ -41,7 +41,7 @@ def _guard_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fakes go through MockTransport; any real transport is a bug in the test or the script."""
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _no_network)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _no_network)
-    # The Anthropic SDK sends through httpx2, which the two lines above do not reach
+    # Both SDKs send through httpx2, which the two lines above do not reach
     monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", _no_network)
     monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", _no_network)
 

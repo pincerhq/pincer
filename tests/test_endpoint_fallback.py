@@ -11,7 +11,6 @@ import json
 import logging
 
 import anthropic
-import httpx
 import httpx2
 import openai
 import pytest
@@ -41,8 +40,8 @@ _AZURE_NO_DEPLOYMENT = {
 
 
 def _openai(status: int, path: str, body: object = None) -> openai.APIStatusError:
-    request = httpx.Request("POST", f"{_BASE}{path}")
-    return openai.APIStatusError(f"{status}", response=httpx.Response(status, request=request), body=body)
+    request = httpx2.Request("POST", f"{_BASE}{path}")
+    return openai.APIStatusError(f"{status}", response=httpx2.Response(status, request=request), body=body)
 
 
 def _anthropic(status: int, message: str, error_type: str = "invalid_request_error") -> anthropic.APIStatusError:
