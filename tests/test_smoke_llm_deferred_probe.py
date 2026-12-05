@@ -26,6 +26,7 @@ _WEATHER = "openweathermap__get_current_weather"
 _SYSTEM = "You are a test assistant. " * 40
 _NONCE = "a1b2c3d4e5f60718"
 _CONTROL_NONCE = "0f1e2d3c4b5a6978"
+_REORDER_NONCE = "1a2b3c4d5e6f7089"
 
 
 class NetworkUsed(AssertionError):
@@ -128,7 +129,10 @@ _B3 = ([text("4C and rain.")], "end_turn", _usage(w5=150, read=1200, out=40, unc
 # the control writes its list, then a tools[] edit writes it all again and the API drops the thinking
 _C1 = ([_THOUGHT, text("A, B, C.")], "end_turn", _usage(w1=700, w5=100, read=0, out=80, uncached=5))
 _C2 = ([_THOUGHT, text("Kyiv is cold.")], "end_turn", _usage(w1=750, w5=150, read=0, out=70, uncached=8), _DROPPED)
-_PAID = [_B1, _B2, _B3, _C1, _C2]
+# the deferred-breakpoint arm: D1 writes its own prefix, D2 reads all of it back
+_D1 = ([_THOUGHT, text("A, B, C.")], "end_turn", _usage(w1=900, w5=100, read=0, out=80, uncached=5))
+_D2 = ([text("Kavy.")], "end_turn", _usage(w5=60, read=1000, out=20, uncached=8))
+_PAID = [_B1, _B2, _B3, _C1, _C2, _D1, _D2]
 
 
 def probe_tokens(body: dict[str, Any], lenient: bool = False) -> int | None:
@@ -214,6 +218,7 @@ async def _run(
             gate=gate or smoke.RequestGate(20, 5.0),
             nonce=_NONCE,
             control_nonce=_CONTROL_NONCE,
+            reorder_nonce=_REORDER_NONCE,
             prices=prices,
             emit=lambda _line: None,
             **options,
@@ -225,11 +230,11 @@ def _by_name(tools: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {t["name"]: t for t in tools}
 
 
-async def test_the_probe_sends_five_requests_and_reports_each_one(smoke, prices):
+async def test_the_probe_sends_seven_requests_and_reports_each_one(smoke, prices):
     run = await _run(smoke, prices)
 
-    assert [s.label for s in run.probe.steps] == ["b1", "b2", "b3", "c1", "c2"]
-    assert len(run.paid) == 5  # precondition: all five reached the API
+    assert [s.label for s in run.probe.steps] == ["b1", "b2", "b3", "c1", "c2", "d1", "d2"]
+    assert len(run.paid) == 7  # precondition: all five reached the API
     b1 = run.probe.step("b1")
     assert (b1.record.usage.cache_write_1h_tokens, b1.record.usage.cache_write_5m_tokens) == (900, 100)
     assert b1.record.usage.cache_read_tokens == 0
@@ -250,7 +255,7 @@ async def test_the_deferred_conversation_never_changes_its_declared_tools(smoke,
     run = await _run(smoke, prices)
 
     b1, b2, b3 = run.paid[:3]
-    assert len(run.paid) == 5  # precondition: the three requests of the conversation were sent
+    assert len(run.paid) == 7  # precondition: the three requests of the conversation were sent
     assert b1["tools"] == b2["tools"] == b3["tools"]  # byte-identical: surfacing a tool never edits tools[]
     assert len(b1["tools"]) == len(_SCHEMAS)  # every registered tool is declared, in registry order
     assert [t["name"] for t in b1["tools"]] == [t["name"] for t in _SCHEMAS]
@@ -277,12 +282,12 @@ async def test_turn_two_surfaces_the_added_tool_by_reference_directly_after_the_
 async def test_only_the_deferred_conversation_asks_for_the_tool_changes_beta(smoke, prices):
     run = await _run(smoke, prices)
 
-    assert len(run.paid) == 5  # precondition
-    for index in (0, 1, 2):
+    assert len(run.paid) == 7  # precondition
+    for index in (0, 1, 2, 5, 6):  # the deferred conversation and the deferred-breakpoint arm
         assert smoke.PROBE_BETA in _betas(run.llm, index)
     for index in (3, 4):
         assert smoke.PROBE_BETA not in _betas(run.llm, index)  # the control is a plain conversation
-    for index in range(5):
+    for index in range(7):
         assert smoke.BINDING_BETA in _betas(run.llm, index)  # drops are reported on every request
 
 
@@ -290,7 +295,7 @@ async def test_only_the_deferred_conversation_asks_for_the_tool_changes_beta(smo
 async def test_thinking_is_on_and_a_drop_is_reported_rather_than_refused(smoke, prices, strict):
     run = await _run(smoke, prices, settings=_settings(strict_thinking_binding=strict))
 
-    assert len(run.paid) == 5  # precondition
+    assert len(run.paid) == 7  # precondition
     for body in run.paid:
         assert body["thinking"]["type"] == "adaptive"
         assert body["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
@@ -313,7 +318,7 @@ async def test_the_tools_breakpoint_sits_on_the_last_tool_which_is_deferred(smok
 async def test_the_control_edits_tools_instead_of_adding_a_message(smoke, prices):
     run = await _run(smoke, prices)
 
-    c1, c2 = run.paid[3:]
+    c1, c2 = run.paid[3:5]
     core_in_order = [t["name"] for t in _SCHEMAS if t["name"] in _CORE]
     assert [t["name"] for t in c1["tools"]] == core_in_order  # list mode: only the core list
     assert [t["name"] for t in c2["tools"]] == [*core_in_order, _WEATHER]  # then the new tool is appended
@@ -334,11 +339,11 @@ def _count_body(run: Run, label: str) -> dict[str, Any]:
     return run.counting.bodies[run.probe.counts.index(_count(run, label))]
 
 
-async def test_eight_free_counts_are_taken_before_anything_is_paid(smoke, prices):
+async def test_nine_free_counts_are_taken_before_anything_is_paid(smoke, prices):
     run = await _run(smoke, prices)
 
     assert [c.label for c in run.probe.counts] == list(smoke.PROBE_COUNT_LABELS)
-    assert len(run.counting.bodies) == 8  # precondition: each count reached the counter
+    assert len(run.counting.bodies) == 9  # precondition: each count reached the counter
     assert all(c.tokens is not None and not c.error for c in run.probe.counts[:2])
     a, b, core_only = (_count_body(run, n) for n in ("a", "b", "core-only"))
     # the same one message and system prompt; what differs is only how the tools are declared
@@ -357,7 +362,7 @@ async def test_each_free_count_asks_the_way_its_label_says(smoke, prices):
     run = await _run(smoke, prices)
 
     index = {c.label: i for i, c in enumerate(run.probe.counts)}
-    assert len(run.counting.bodies) == 8  # precondition
+    assert len(run.counting.bodies) == 9  # precondition
     assert run.counting.betas[index["a"]] == ""  # the all-tools count carries no beta
     assert smoke.PROBE_BETA in run.counting.betas[index["b"]]
     # (the SDK adds its own token-counting beta to any beta count)
@@ -452,6 +457,8 @@ def _passing(smoke, **replace):
         "b3": _step(smoke, "b3", read=9_700, w5=200, uncached=10),
         "c1": _step(smoke, "c1", w1=9_300, w5=100, uncached=20),
         "c2": _step(smoke, "c2", w1=9_350, w5=150, uncached=10, dropped=1),
+        "d1": _step(smoke, "d1", w1=9_300, w5=100, uncached=20, on_deferred=True),
+        "d2": _step(smoke, "d2", read=9_400, w5=60, uncached=8),
     }
     steps.update(replace)
     return [steps[label] for label in smoke.PROBE_PAID_LABELS if steps[label] is not None]
@@ -547,14 +554,54 @@ def test_turn_three_keeps_the_cache_that_turn_two_built(smoke, b3, verdict):
     assert _verdicts(smoke, _passing(smoke, b3=step))["turn three"].passed is verdict
 
 
-def test_the_breakpoint_on_a_deferred_tool_counts_only_when_one_was_exercised(smoke):
+def test_the_layout_check_decides_on_read_back_whichever_tool_carries_the_breakpoint(smoke):
     on_core = _step(smoke, "b1", w1=9_300, w5=100, uncached=20, on_deferred=False)
 
-    assert _verdicts(smoke, _passing(smoke))["layout"].passed is True
-    undecided = _verdicts(smoke, _passing(smoke, b1=on_core))["layout"]
-    assert undecided.passed is None and "core" in undecided.detail  # the last tool is core: nothing was exercised
+    on_deferred = _verdicts(smoke, _passing(smoke))["layout"]
+    assert on_deferred.passed is True and "deferred" in on_deferred.detail
+    core = _verdicts(smoke, _passing(smoke, b1=on_core))["layout"]
+    # production order puts a core tool last: that layout is read back, and the other case is the arm's job
+    assert core.passed is True and "core tool" in core.detail and "last_tool" in core.detail
     unread = _step(smoke, "b2", read=0, w5=9_500, uncached=10, called=(_WEATHER,))
     assert _verdicts(smoke, _passing(smoke, b2=unread))["layout"].passed is False  # accepted, but not cached
+
+
+@pytest.mark.parametrize(
+    ("d1", "d2", "verdict", "needle"),
+    [
+        (dict(w1=9_300, w5=100), dict(read=9_400, w5=60), True, "read back"),
+        (dict(w1=9_300, w5=100), dict(read=0, w5=9_500), False, "does not cache"),  # accepted but never read
+        (dict(w1=9_300, w5=100), dict(read=9_355, w5=60), False, "does not cache"),  # one token past the slack
+        (dict(w1=9_300, w5=100), dict(read=9_356, w5=60), True, "read back"),
+        (None, None, None, "not run"),  # the arm was never sent
+    ],
+)
+def test_a_breakpoint_on_a_deferred_tool_must_be_read_back_too(smoke, d1, d2, verdict, needle):
+    steps = {"d1": None, "d2": None}
+    if d1 is not None:
+        steps = {"d1": _step(smoke, "d1", uncached=20, **d1), "d2": _step(smoke, "d2", uncached=8, **d2)}
+
+    check = _verdicts(smoke, _passing(smoke, **steps))["layout"]
+
+    assert _passing(smoke)[-2].prompt_tokens == 9_420  # precondition: D1's prompt, the table is written against it
+    assert check.passed is verdict and needle in check.detail
+
+
+def test_the_arms_breakpoint_counts_only_when_it_really_sat_on_a_deferred_tool(smoke):
+    on_core = _step(smoke, "d1", w1=9_300, w5=100, uncached=20, on_deferred=False)
+
+    check = _verdicts(smoke, _passing(smoke, d1=on_core))["layout"]
+
+    assert check.passed is None and "not on a deferred tool" in check.detail  # nothing was exercised
+
+
+@pytest.mark.parametrize(("reordered", "verdict"), [(9_427, True), (9_428, False)])
+def test_reordering_the_tools_is_reported_to_leave_the_token_count_alone(smoke, reordered, verdict):
+    counts = _counts(smoke, **{**_REAL, "b": 9_427, "b_reordered": reordered})
+
+    check = _verdicts(smoke, _passing(smoke), counts)["reordering"]
+
+    assert check.passed is verdict and check.decisive is False
 
 
 @pytest.mark.parametrize(
@@ -611,7 +658,7 @@ def _decisive(probe):
 async def test_a_deferral_that_works_ends_in_a_pass(smoke, prices):
     run = await _run(smoke, prices)
 
-    assert len(run.paid) == 5  # precondition: the whole probe ran
+    assert len(run.paid) == 7  # precondition: the whole probe ran
     assert [(c.name, c.passed) for c in _decisive(run.probe) if c.passed is not True] == []
     assert (run.probe.invalid, run.probe.rejected, run.probe.refused) == ("", "", "")
     assert run.probe.verdict == "PASS"
@@ -711,7 +758,8 @@ async def test_the_added_tool_has_to_be_a_deferred_tool_of_the_registry(smoke, p
     async with ScriptedAnthropic(settings, []) as llm:
         probe = await smoke.run_probe(
             llm.provider, _SCHEMAS, _SYSTEM, core, added,
-            gate=smoke.RequestGate(20, 5.0), nonce=_NONCE, control_nonce=_CONTROL_NONCE, prices=prices,
+            gate=smoke.RequestGate(20, 5.0), nonce=_NONCE, control_nonce=_CONTROL_NONCE, reorder_nonce=_REORDER_NONCE,
+            prices=prices,
             emit=lambda _line: None,
         )  # fmt: skip
 
@@ -726,7 +774,7 @@ def _marker(nonce: str) -> str:
 async def test_the_nonce_marks_the_first_core_tool_and_the_two_arms_share_it(smoke, prices):
     run = await _run(smoke, prices)
 
-    assert len(run.paid) == 5 and len(run.counting.bodies) == 8  # precondition: every body is checked
+    assert len(run.paid) == 7 and len(run.counting.bodies) == 9  # precondition: every body is checked
     registry = {t["name"]: t for t in _SCHEMAS}
     first_core = next(t["name"] for t in _SCHEMAS if t["name"] in _CORE)  # tools[0] is not core in this registry
     assert _SCHEMAS[0]["name"] not in _CORE
@@ -737,11 +785,11 @@ async def test_the_nonce_marks_the_first_core_tool_and_the_two_arms_share_it(smo
     shared = [*run.counting.bodies[:3], *run.paid[:3]]  # counts a, b, core-only and B1-B3
     for body in shared:
         assert description(body, first_core) == registry[first_core]["description"] + _marker(_NONCE)
-    for body in [*run.paid[3:]]:  # the control has its own marker, of the same length
+    for body in [*run.paid[3:5]]:  # the control has its own marker, of the same length
         assert description(body, first_core) == registry[first_core]["description"] + _marker(_CONTROL_NONCE)
     assert len(_NONCE) == len(_CONTROL_NONCE)
     # nothing but that one description differs from the registry (defer flags and the breakpoint aside)
-    for body in [*shared, *run.paid[3:]]:
+    for body in [*shared, *run.paid[3:5]]:
         for tool in body["tools"]:
             plain = {k: v for k, v in tool.items() if k not in ("defer_loading", "cache_control")}
             expected = dict(registry[tool["name"]])
@@ -750,13 +798,22 @@ async def test_the_nonce_marks_the_first_core_tool_and_the_two_arms_share_it(smo
             assert plain == expected
 
 
-@pytest.mark.parametrize(("nonce", "control"), [("a" * 16, "a" * 16), ("a" * 16, "b" * 12)])
-async def test_two_nonces_that_are_equal_or_of_different_length_are_refused(smoke, prices, nonce, control):
+@pytest.mark.parametrize(
+    ("nonce", "control", "reorder"),
+    [
+        ("a" * 16, "a" * 16, "c" * 16),  # B and the control share a cache key
+        ("a" * 16, "b" * 16, "a" * 16),  # B and the deferred-breakpoint arm do
+        ("a" * 16, "b" * 16, "b" * 16),  # the control and the arm do
+        ("a" * 16, "b" * 12, "c" * 16),  # not the same tokens
+        ("a" * 16, "b" * 16, "c" * 20),
+    ],
+)
+async def test_three_nonces_that_are_equal_or_of_different_length_are_refused(smoke, prices, nonce, control, reorder):
     async with ScriptedAnthropic(_settings(), []) as llm:
         probe = await smoke.run_probe(
             llm.provider, _SCHEMAS, _SYSTEM, _CORE, _WEATHER,
-            gate=smoke.RequestGate(20, 5.0), nonce=nonce, control_nonce=control, prices=prices,
-            emit=lambda _line: None,
+            gate=smoke.RequestGate(20, 5.0), nonce=nonce, control_nonce=control, reorder_nonce=reorder,
+            prices=prices, emit=lambda _line: None,
         )  # fmt: skip
 
     assert probe.verdict == "INVALID" and "nonce" in probe.invalid
@@ -767,10 +824,10 @@ _ANSWERED_B2 = ([_THOUGHT, text("It is cold in Kyiv.")], "end_turn", _usage(w5=2
 
 
 async def test_a_second_turn_that_calls_no_tool_skips_turn_three_and_still_runs_the_control(smoke, prices):
-    run = await _run(smoke, prices, [_B1, _ANSWERED_B2, _C1, _C2])
+    run = await _run(smoke, prices, [_B1, _ANSWERED_B2, _C1, _C2, _D1, _D2])
 
-    assert [s.label for s in run.probe.steps] == ["b1", "b2", "c1", "c2"]
-    assert len(run.paid) == 4  # precondition: the control ran after the skipped turn
+    assert [s.label for s in run.probe.steps] == ["b1", "b2", "c1", "c2", "d1", "d2"]
+    assert len(run.paid) == 6  # precondition: the control and the deferred-breakpoint arm ran after the skipped turn
     assert _check(run.probe.checks, "tool").passed is False
     assert _check(run.probe.checks, "turn three").passed is None
     assert run.probe.verdict == "FAIL"
@@ -806,7 +863,7 @@ async def test_a_rejected_request_is_recorded_verbatim_and_never_retried_or_lear
     assert run.probe.rejected == f"b1: HTTP 400: {_BETA_REJECTED}"
     assert run.probe.verdict == "REJECTED" and run.probe.exit_code == 1
     assert SWITCHES.listed() == []  # the endpoint's capabilities were not touched: the probe saw the error itself
-    assert len(run.probe.counts) == 8  # what was measured before the rejection is kept
+    assert len(run.probe.counts) == 9  # what was measured before the rejection is kept
 
 
 async def test_a_rejection_on_a_later_request_keeps_what_the_earlier_ones_measured(smoke, prices):
@@ -828,11 +885,11 @@ async def test_a_failure_that_is_not_a_rejection_stops_the_run_and_is_never_retr
 
 
 async def test_the_request_limit_stops_the_run_before_the_request_over_it(smoke, prices):
-    run = await _run(smoke, prices, gate=smoke.RequestGate(10, 5.0))  # 8 counts, then room for 2 paid requests
+    run = await _run(smoke, prices, gate=smoke.RequestGate(11, 5.0))  # 9 counts, then room for 2 paid requests
 
     assert [s.label for s in run.probe.steps] == ["b1", "b2"]
     assert len(run.paid) == 2  # the third was refused before sending
-    assert "request limit of 10" in run.probe.refused and run.probe.verdict == "INCOMPLETE"
+    assert "request limit of 11" in run.probe.refused and run.probe.verdict == "INCOMPLETE"
 
 
 async def test_the_spend_cap_stops_the_run_before_the_request_that_would_pass_it(smoke, prices):
@@ -864,7 +921,7 @@ async def test_the_free_phase_counts_and_checks_the_shapes_without_sending_a_pai
     run = await _run(smoke, prices, [], counts_only=True, gate=gate)
 
     assert run.paid == [] and run.probe.steps == []
-    assert gate.sent == 8 and len(run.probe.counts) == 8  # precondition: all eight counts were taken
+    assert gate.sent == 9 and len(run.probe.counts) == 9  # precondition: all nine counts were taken
     shapes = {c.name: c for c in run.probe.shape_checks}
     assert (shapes["inline header"].passed, shapes["older header"].passed) == (True, True)
     assert shapes["undeclared refused"].passed is True and shapes["no beta"].passed is True
@@ -892,7 +949,7 @@ async def test_a_refused_inline_shape_is_recorded_verbatim_and_stops_a_paid_run_
 async def test_the_shape_gate_can_be_lifted_so_the_paid_shape_is_tried_on_its_own(smoke, prices):
     run = await _run(smoke, prices, _PAID, refuse=_refuse_additions_under(smoke.PROBE_BETA), shape_gate=False)
 
-    assert len(run.paid) == 5  # the paid requests went out although the free count of the addition was refused
+    assert len(run.paid) == 7  # the paid requests went out although the free count of the addition was refused
     assert run.probe.rejected == "" and run.probe.verdict == "PASS"
     assert _count(run, "b-turn2-addition").error == f"HTTP 400: {_NO_SYSTEM_ROLE}"  # still on record
 
@@ -934,15 +991,17 @@ def test_dry_run_lists_every_probe_request_and_sends_nothing(smoke, capsys, monk
     out = capsys.readouterr().out
     assert code == 0
     assert _planned(out) == [
-        *(f"deferred-probe/{label}" for label in ("b1", "b2", "b3", "c1", "c2")),  # paid, in the order they are sent
+        *(
+            f"deferred-probe/{label}" for label in ("b1", "b2", "b3", "c1", "c2", "d1", "d2")
+        ),  # paid, in the order they are sent
         *(f"deferred-probe/count-{label}" for label in smoke.PROBE_COUNT_LABELS),
     ]
     lines = [line for line in out.splitlines() if "check=deferred-probe" in line]
     paid = [line for line in lines if "kind=" not in line]
-    assert len(paid) == 5 and all(line.startswith("anthropic:claude-sonnet-5-5 ") for line in paid)
+    assert len(paid) == 7 and all(line.startswith("anthropic:claude-sonnet-5-5 ") for line in paid)
     assert all("max_tokens=8000" in line for line in paid)
-    assert sum("kind=count_tokens" in line for line in lines) == 8
-    assert "13 requests (8 free token counts" in out and "$0.40" in out and "15 requests" in out
+    assert sum("kind=count_tokens" in line for line in lines) == 9
+    assert "16 requests (9 free token counts" in out and "$0.40" in out and "18 requests" in out
     assert "nothing was sent" in out
 
 
@@ -955,13 +1014,13 @@ def test_a_dry_run_of_the_free_phase_lists_only_the_counts(smoke, capsys):
     out = capsys.readouterr().out
     assert code == 0
     assert _planned(out) == [f"deferred-probe/count-{label}" for label in smoke.PROBE_COUNT_LABELS]
-    assert "8 requests (8 free token counts" in out and "10 requests" in out and "nothing was sent" in out
+    assert "9 requests (9 free token counts" in out and "11 requests" in out and "nothing was sent" in out
 
 
 def test_a_probe_plan_over_the_request_ceiling_is_refused_before_anything_is_built(
     smoke, capsys, monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(smoke, "MAX_LIVE_REQUESTS", 12)  # the plan is 13
+    monkeypatch.setattr(smoke, "MAX_LIVE_REQUESTS", 15)  # the plan is 16
 
     code = smoke.main(
         ["--deferred-probe", "--out-dir", str(tmp_path)], settings=_settings(), build=_never_build_provider,
@@ -970,18 +1029,18 @@ def test_a_probe_plan_over_the_request_ceiling_is_refused_before_anything_is_bui
 
     captured = capsys.readouterr()
     assert code == 2
-    assert "Refusing to run: 13 requests" in captured.err and captured.out == ""
+    assert "Refusing to run: 16 requests" in captured.err and captured.out == ""
 
 
 def test_a_dry_run_over_the_request_ceiling_says_it_would_be_refused(smoke, capsys, monkeypatch):
-    monkeypatch.setattr(smoke, "MAX_LIVE_REQUESTS", 12)
+    monkeypatch.setattr(smoke, "MAX_LIVE_REQUESTS", 15)
 
     code = smoke.main(
         ["--deferred-probe", "--dry-run"], settings=_settings(), build=_never_build_provider,
         build_core=_never_build_core,
     )  # fmt: skip
 
-    assert code == 2 and "13 requests" in capsys.readouterr().out
+    assert code == 2 and "16 requests" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1077,7 +1136,7 @@ def test_a_live_probe_prints_the_counts_every_request_the_checks_and_the_verdict
     assert code == 0, out
     assert cores.closed == 1 and cores.asked[0][1] == tmp_path  # the registry was read once, then shut down
     assert providers.asked == [("anthropic", "claude-sonnet-5-5")]
-    assert len(providers.llm.requests) == 5 and len(providers.counting.bodies) == 8
+    assert len(providers.llm.requests) == 7 and len(providers.counting.bodies) == 9
     assert os.environ["PINCER_DATABASE_URL"] == f"sqlite:///{tmp_path / 'baseline.db'}"  # the scratch database
     for label in smoke.PROBE_COUNT_LABELS:
         assert f"count {label}: " in out
@@ -1123,7 +1182,7 @@ def test_the_free_phase_sends_nothing_paid_and_says_which_shapes_the_api_took(
 
     out = capsys.readouterr().out
     assert code == 0, out
-    assert providers.llm.requests == [] and len(providers.counting.bodies) == 8
+    assert providers.llm.requests == [] and len(providers.counting.bodies) == 9
     assert "PASS  inline header" in out and "PASS  older header" in out and "PASS  undeclared refused" in out
     assert "verdict: PASS" in out
     document = json.loads(next(tmp_path.glob("probe-*.json")).read_text())
@@ -1145,7 +1204,7 @@ def test_a_refused_shape_in_the_free_phase_is_printed_verbatim_and_exits_one(
 
 
 def test_a_failed_probe_exits_three_and_says_which_check_failed(smoke, capsys, monkeypatch, tmp_path, prices):
-    cores, providers = _live_probe(smoke, monkeypatch, prices, [_B1, _ANSWERED_B2, _C1, _C2])
+    cores, providers = _live_probe(smoke, monkeypatch, prices, [_B1, _ANSWERED_B2, _C1, _C2, _D1, _D2])
 
     code = _probe_main(smoke, tmp_path, cores, providers)
 
@@ -1215,7 +1274,7 @@ def test_the_saved_json_keeps_the_raw_usage_the_drops_the_layout_and_the_block_s
     (path,) = tmp_path.glob("probe-*.json")
     assert f"saved: {path}" in out
     document = json.loads(path.read_text())
-    assert [s["label"] for s in document["steps"]] == ["b1", "b2", "b3", "c1", "c2"]
+    assert [s["label"] for s in document["steps"]] == ["b1", "b2", "b3", "c1", "c2", "d1", "d2"]
     b1 = document["steps"][0]
     assert b1["record"]["raw_usage"]["cache_creation"]["ephemeral_1h_input_tokens"] == 900  # as the API said it
     assert document["steps"][4]["transformations"] == _DROPPED["input_transformations"]  # the drop, raw
@@ -1278,7 +1337,7 @@ def test_the_private_methods_the_probe_leans_on_keep_their_signatures():
 async def test_the_probe_sends_each_reply_back_the_way_pincer_stores_and_replays_it(smoke, prices):
     run = await _run(smoke, prices)
 
-    assert len(run.paid) == 5  # precondition
+    assert len(run.paid) == 7  # precondition
     thought = {"type": "thinking", "thinking": "Weigh the three stops.", "signature": "SIG-1"}
     assert run.paid[1]["messages"][1] == {
         "role": "assistant",
@@ -1290,3 +1349,109 @@ async def test_the_probe_sends_each_reply_back_the_way_pincer_stores_and_replays
     }
     result = run.paid[2]["messages"][5]["content"][0]
     assert (result["tool_use_id"], result["content"]) == ("tu_1", smoke.PROBE_CANNED_RESULT)
+
+
+# ── the deferred-breakpoint arm: the same tools with a deferred one moved last, so the breakpoint sits on it ──
+
+
+async def test_the_arm_declares_the_same_tools_with_a_deferred_one_last_and_asks_a_new_question(smoke, prices):
+    run = await _run(smoke, prices)
+
+    b1, d1, d2 = run.paid[0], run.paid[5], run.paid[6]
+    assert len(run.paid) == 7  # precondition: both requests of the arm were sent
+    assert sorted(t["name"] for t in d1["tools"]) == sorted(t["name"] for t in b1["tools"])  # the same tools
+    # (this registry already ends on a deferred tool, so nothing moves; the real case, a core tool last, is below)
+    assert d1["tools"][-1]["name"] == _WEATHER and d1["tools"][-1]["defer_loading"] is True
+    assert [t["name"] for t in d1["tools"] if "cache_control" in t] == [_WEATHER]  # the breakpoint is on it
+    assert d1["tools"] == d2["tools"]  # turn two of the arm declares exactly what turn one did
+    assert [m["role"] for m in d2["messages"]] == ["user", "assistant", "user"]  # no addition: nothing is surfaced
+    assert d2["messages"][2]["content"] == smoke.PROBE_TURN3 and d2["messages"][0] == d1["messages"][0]
+
+
+_CORE_LAST = [
+    _schema(n) for n in ("websearch__search", "file_read", "slack__post", _WEATHER, "memory__recall", "make_call")
+]
+
+
+async def test_a_core_tool_last_in_the_registry_is_the_case_the_arm_exists_for(smoke, prices):
+    run = await _run(smoke, prices, schemas=_CORE_LAST)
+
+    b1, d1 = run.paid[0], run.paid[5]
+    assert len(run.paid) == 7 and b1["tools"][-1]["name"] == "make_call"  # precondition: B ends on a core tool
+    assert [t["name"] for t in b1["tools"] if "cache_control" in t] == ["make_call"]
+    assert d1["tools"][-1]["name"] == _WEATHER and d1["tools"][-1].get("defer_loading") is True  # moved last
+    assert [t["name"] for t in d1["tools"] if "cache_control" in t] == [_WEATHER]
+    others = [t["name"] for t in d1["tools"][:-1]]
+    assert others == [t["name"] for t in _CORE_LAST if t["name"] != _WEATHER]  # the rest keep their order
+    assert run.probe.step("b1").cache_control_deferred is False and run.probe.step("d1").cache_control_deferred is True
+    reordered = _count_body(run, "b-reordered")["tools"]  # the free count asks about the same reordering
+    assert reordered[-1]["name"] == _WEATHER and [t["name"] for t in reordered] == [t["name"] for t in d1["tools"]]
+
+
+async def test_the_arm_has_its_own_nonce_and_the_reordered_count_shares_bs(smoke, prices):
+    run = await _run(smoke, prices)
+
+    first_core = next(t["name"] for t in _SCHEMAS if t["name"] in _CORE)
+    registry = {t["name"]: t for t in _SCHEMAS}
+
+    def description(body: dict[str, Any]) -> str:
+        return _by_name(body["tools"])[first_core]["description"]
+
+    assert len(run.paid) == 7 and len(run.counting.bodies) == 9  # precondition
+    for body in run.paid[5:]:
+        assert description(body) == registry[first_core]["description"] + _marker(_REORDER_NONCE)
+    # the count that shows reordering is free of token cost is compared with B's own count: same marker
+    reordered = _count_body(run, "b-reordered")
+    assert description(reordered) == registry[first_core]["description"] + _marker(_NONCE)
+    assert description(_count_body(run, "b")) == description(reordered)
+    assert smoke.PROBE_BETA in run.counting.betas[run.probe.counts.index(_count(run, "b-reordered"))]
+    assert len({_NONCE, _CONTROL_NONCE, _REORDER_NONCE}) == 3
+
+
+_WARM_D1 = ([_THOUGHT, text("A, B, C.")], "end_turn", _usage(w1=100, read=900, out=80, uncached=5))
+_D1_WITHOUT_THINKING = ([text("A, B, C.")], "end_turn", _usage(w1=900, w5=100, out=80, uncached=5))
+
+
+async def test_a_warm_start_of_the_arm_voids_the_run(smoke, prices):
+    run = await _run(smoke, prices, [_B1, _B2, _B3, _C1, _C2, _WARM_D1])
+
+    assert len(run.paid) == 6 and run.probe.steps[-1].label == "d1"
+    assert run.probe.verdict == "INVALID" and "d1" in run.probe.invalid and "cold" in run.probe.invalid
+
+
+async def test_a_first_reply_of_the_arm_without_thinking_does_not_void_a_read_back_that_needs_none(smoke, prices):
+    run = await _run(smoke, prices, [_B1, _B2, _B3, _C1, _C2, _D1_WITHOUT_THINKING, _D2])
+
+    assert run.probe.step("d1").thinking_blocks == 0  # precondition: no thinking in D1
+    assert len(run.paid) == 7 and run.probe.invalid == ""  # whether a prefix is read does not depend on it
+    assert _check(run.probe.checks, "layout").passed is True
+
+
+@pytest.mark.parametrize(
+    ("scripted", "sent", "stopped"),
+    [
+        ([_BILLED_B1], 1, "aborted"),  # deferral saved nothing
+        ([_WARM_B1], 1, "invalid"),
+        (
+            [_B1, _B2, _B3, _C1, _QUIET_C2],
+            5,
+            "invalid",
+        ),  # the control could not have failed: nothing worth a deferred arm
+        ([_B1, _B2, _B3, _C1, _CUT_C2], 5, "invalid"),
+        ([_B1, _B2, _B3, _C1, 429], 5, "error"),  # C2 was sent and failed; the arm after it was not
+    ],
+)
+async def test_the_arm_is_not_sent_once_the_run_has_stopped(smoke, prices, scripted, sent, stopped):
+    run = await _run(smoke, prices, scripted)
+
+    assert len(run.paid) == sent  # nothing expensive followed what stopped the run
+    assert not any(s.label.startswith("d") for s in run.probe.steps)
+    assert getattr(run.probe, stopped)
+
+
+async def test_the_request_limit_can_stop_the_run_in_the_arm(smoke, prices):
+    run = await _run(smoke, prices, gate=smoke.RequestGate(9 + 6, 5.0))  # 9 counts, then six paid requests
+
+    assert [s.label for s in run.probe.steps] == ["b1", "b2", "b3", "c1", "c2", "d1"]
+    assert "request limit of 15" in run.probe.refused and run.probe.verdict == "INCOMPLETE"
+    assert _check(run.probe.checks, "layout").passed is None  # B2 read, but the arm's read-back never happened

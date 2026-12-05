@@ -183,8 +183,11 @@ PROBE_CANNED_RESULT = json.dumps({"city": "Kyiv", "temp_c": 4, "conditions": "li
 PROBE_STUB_REPLY = "A at 9:00, then C at 11:00, then B is closed; so A, B at 9:20, C at 11:00."
 # A tool no request declares: an addition naming it must be refused (the free shape check's own control)
 PROBE_UNDECLARED_TOOL = "probe__never_declared"
-# The labels of the five paid requests (B: deferred, one conversation; C: the control) and the eight free counts
-PROBE_PAID_LABELS = ("b1", "b2", "b3", "c1", "c2")
+# The user turn of the deferred-breakpoint arm's second request: new text, and no tool is needed
+PROBE_TURN3 = "Thanks. One more thing: suggest a name for a small coffee shop in Lviv, in one line."
+# The labels of the seven paid requests (B: deferred, one conversation; C: the control; D: the same tools with a
+# deferred one moved last, so the breakpoint sits on it) and the nine free counts
+PROBE_PAID_LABELS = ("b1", "b2", "b3", "c1", "c2", "d1", "d2")
 PROBE_COUNT_LABELS = (
     "a",
     "b",
@@ -194,6 +197,7 @@ PROBE_COUNT_LABELS = (
     "b-turn2-addition-old-header",
     "b-turn2-undeclared",
     "b-no-beta",
+    "b-reordered",
 )
 # B1 ends the run when its billed prompt is at least this share of the all-tools count: deferral saved nothing
 PROBE_NO_SAVING_SHARE = 0.9
@@ -1719,19 +1723,33 @@ def _turn_three_check(b2: ProbeStep | None, b3: ProbeStep | None) -> Check:
     return Check("turn three", b3.reads >= needed and b3.writes <= PROBE_B3_WRITE_CEILING, detail)
 
 
-def _layout_check(b1: ProbeStep | None, b2: ProbeStep | None) -> Check:
+def _layout_check(b1: ProbeStep | None, b2: ProbeStep | None, d1: ProbeStep | None, d2: ProbeStep | None) -> Check:
+    """Is the tools breakpoint accepted and cached, on the tool registry order gives it (B) and on a deferred tool
+    (the arm D, the same tools with a deferred one last)? Each is read back when the next request reads the
+    previous prompt."""
     if b1 is None or b2 is None:
         return Check("layout", None, "B1 or B2 was not sent")
-    if not b1.cache_control_deferred:
+    kind = "deferred" if b1.cache_control_deferred else "core"
+    main = (
+        f"breakpoint on the {kind} tool {b1.cache_control_on} (tool {b1.cache_control_index + 1} of "
+        f"{b1.tools_declared}): B1 wrote {b1.writes}, B2 read {b2.reads}"
+    )
+    if not (b1.writes > 0 and _prefix_read(b1, b2)):
+        return Check("layout", False, f"{main}: not read back")
+    if d1 is None or d2 is None:
+        return Check("layout", None, f"{main}, read back; the deferred-breakpoint arm was not run")
+    if not d1.cache_control_deferred:
         return Check(
             "layout",
             None,
-            f"the breakpoint sat on {b1.cache_control_on}, a core tool: no breakpoint on a deferred tool was exercised",
+            f"{main}, read back; the arm's breakpoint was on {d1.cache_control_on}, not on a deferred tool",
         )
-    detail = (
-        f"breakpoint on the deferred tool {b1.cache_control_on} was accepted; B1 wrote {b1.writes}, B2 read {b2.reads}"
+    arm = f"D1 wrote {d1.writes} with the breakpoint on the deferred tool {d1.cache_control_on}, D2 read {d2.reads}"
+    if not (d1.writes > 0 and _prefix_read(d1, d2)):
+        return Check("layout", False, f"{main}, read back; a breakpoint on a deferred tool does not cache ({arm})")
+    return Check(
+        "layout", True, f"{main}, read back; a breakpoint on a deferred tool is accepted and read back ({arm})"
     )
-    return Check("layout", b1.writes > 0 and _prefix_read(b1, b2), detail)
 
 
 def _control_check(c1: ProbeStep | None, c2: ProbeStep | None) -> Check:
@@ -1758,6 +1776,13 @@ def _deferral_count_check(counts: list[ProbeCount], b1: ProbeStep | None) -> Che
     return Check(name, close, f"count(B) {counted} against B1 billed {b1.prompt_tokens}", decisive=False)
 
 
+def _reordering_check(counts: list[ProbeCount]) -> Check:
+    name, plain, moved = "reordering", _tokens(counts, "b"), _tokens(counts, "b-reordered")
+    if plain is None or moved is None:
+        return Check(name, None, "the free count of B or of B reordered is missing", decisive=False)
+    return Check(name, plain == moved, f"count(B) {plain}, with a deferred tool moved last {moved}", decisive=False)
+
+
 def evaluate(counts: list[ProbeCount], steps: list[ProbeStep], added_name: str) -> list[Check]:
     """The probe's verdicts from the numbers it measured (pure: nothing is sent)."""
     s = {step.label: step for step in steps}
@@ -1767,10 +1792,11 @@ def evaluate(counts: list[ProbeCount], steps: list[ProbeStep], added_name: str) 
         _drops_check(s.get("b2"), s.get("b3"), s.get("c2")),
         _tool_check(s.get("b2"), added_name),
         _turn_three_check(s.get("b2"), s.get("b3")),
-        _layout_check(s.get("b1"), s.get("b2")),
+        _layout_check(s.get("b1"), s.get("b2"), s.get("d1"), s.get("d2")),
         _control_check(s.get("c1"), s.get("c2")),
         _drop_channel_check(s.get("c2")),
         _deferral_count_check(counts, s.get("b1")),
+        _reordering_check(counts),
     ]
 
 
@@ -1779,6 +1805,15 @@ def deferred(schemas: list[dict[str, Any]], core_names: Sequence[str]) -> list[d
     out of the model's context until a `tool_addition` surfaces it."""
     core = set(core_names)
     return [t if t["name"] in core else {**t, "defer_loading": True} for t in schemas]
+
+
+def deferred_last(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`tools` with the last deferred tool moved to the end, so the tools breakpoint (always on the last declared
+    tool) sits on a deferred tool. Nothing moves when the last tool is already deferred."""
+    for index in range(len(tools) - 1, -1, -1):
+        if tools[index].get("defer_loading"):
+            return [*tools[:index], *tools[index + 1 :], tools[index]]
+    return tools
 
 
 def tool_addition(names: Sequence[str]) -> dict[str, Any]:
@@ -1875,7 +1910,11 @@ def _tool_shape(tool: dict[str, Any]) -> dict[str, Any]:
 
 
 def _shapes(
-    provider: AnthropicCompatibleProvider, system: str, tools_b: list[dict[str, Any]], added_name: str
+    provider: AnthropicCompatibleProvider,
+    system: str,
+    tools_b: list[dict[str, Any]],
+    tools_d: list[dict[str, Any]],
+    added_name: str,
 ) -> dict[str, Any]:
     """The exact block shapes of the deferred conversation (B1), recorded so slice 7 builds the same ones."""
     sent = _probe_kwargs(provider, [_user_turn(PROBE_TURN1)], tools_b, system, (PROBE_BETA,))
@@ -1885,6 +1924,11 @@ def _shapes(
         "deferred_tool": _tool_shape(first_deferred) if first_deferred else None,
         "tool_with_breakpoint": _tool_shape(marked) if marked else None,
         "tool_addition_message": tool_addition([added_name]),
+        "deferred_last": {
+            "tool": tools_d[-1]["name"],
+            "was_at": [t["name"] for t in tools_b].index(tools_d[-1]["name"]) + 1,
+            "now_at": len(tools_d),
+        },
         "system_block": {k: v for k, v in sent["system"][-1].items() if k != "text"},
         "top_level_cache_control": sent.get("cache_control"),
         "thinking": sent["thinking"],
@@ -1893,7 +1937,7 @@ def _shapes(
 
 
 def _registry_problem(
-    schemas: list[dict[str, Any]], core: Sequence[str], added_name: str, nonce: str, control_nonce: str
+    schemas: list[dict[str, Any]], core: Sequence[str], added_name: str, nonces: Sequence[str]
 ) -> str:
     """Why this registry or these nonces cannot make a probe, or "": checked before anything is sent."""
     names = {t["name"] for t in schemas}
@@ -1903,8 +1947,8 @@ def _registry_problem(
         return f"the tool to add, {added_name!r}, is not registered"
     if added_name in core:
         return f"the tool to add, {added_name!r}, is a core tool: it is never deferred, so it is never added"
-    if nonce == control_nonce or len(nonce) != len(control_nonce):
-        return "the two nonces must differ and have the same length (same tokens, different cache keys)"
+    if len(set(nonces)) != len(nonces) or len({len(n) for n in nonces}) != 1:
+        return "the nonces must all differ and have the same length (same tokens, different cache keys)"
     return ""
 
 
@@ -1918,9 +1962,10 @@ class _StopProbe(Exception):
     """The probe cannot go on; `Probe` says why."""
 
 
-def _step_problem(step: ProbeStep, *, starts: bool) -> str:
-    """Why a request voids the run, or "". `starts` marks the first request of an arm (B1, C1), which has to be a
-    cold write for its numbers to mean anything."""
+def _step_problem(step: ProbeStep, *, starts: bool, thinking_required: bool = True) -> str:
+    """Why a request voids the run, or "". `starts` marks the first request of an arm (B1, C1, D1), which has to be
+    a cold write for its numbers to mean anything; B1 and C1 also need a thinking block to keep or drop (D1 does
+    not: whether a prefix is read does not depend on it)."""
     if step.record.stop_reason == STOP_REASON_MAX_TOKENS:
         return (
             f"{step.label} hit max_tokens ({PROBE_MAX_TOKENS}): a truncated reply says nothing about "
@@ -1928,7 +1973,7 @@ def _step_problem(step: ProbeStep, *, starts: bool) -> str:
         )
     if starts and (step.reads != 0 or step.writes == 0):
         return f"{step.label} was not a cold start: it wrote {step.writes} tokens and read {step.reads}"
-    if starts and step.thinking_blocks == 0:
+    if starts and thinking_required and step.thinking_blocks == 0:
         return f"{step.label} returned no thinking block: there is nothing for the next request to keep or drop"
     return ""
 
@@ -1960,10 +2005,11 @@ async def _probe_counts(
     added_name: str,
     gate: RequestGate,
 ) -> list[ProbeCount]:
-    """The eight free token counts, in `PROBE_COUNT_LABELS` order: the first request with every tool declared
+    """The nine free token counts, in `PROBE_COUNT_LABELS` order: the first request with every tool declared
     normally (A), deferred (B) and with only the core list; the second turn's body without and with the
     addition, and the addition under the older header; an addition naming an undeclared tool (the API must
-    refuse it, or the free check cannot fail); B without any beta. A refusal is recorded verbatim, not raised."""
+    refuse it, or the free check cannot fail); B without any beta; B with a deferred tool moved last (reordering must
+    not change the count). A refusal is recorded verbatim, not raised."""
     first, second = _user_turn(PROBE_TURN1), _user_turn(PROBE_TURN2)
     stub = {"role": "assistant", "content": PROBE_STUB_REPLY}
     turn2 = [first, stub, second]
@@ -1977,6 +2023,7 @@ async def _probe_counts(
         "b-turn2-addition-old-header": ([*turn2, tool_addition([added_name])], tools_b, (PROBE_BETA_OLD,)),
         "b-turn2-undeclared": ([*turn2, tool_addition([PROBE_UNDECLARED_TOOL])], tools_b, (PROBE_BETA,)),
         "b-no-beta": ([first], tools_b, ()),
+        "b-reordered": ([first], deferred_last(tools_b), (PROBE_BETA,)),
     }
     counts = []
     for label in PROBE_COUNT_LABELS:
@@ -2006,22 +2053,25 @@ async def run_probe(
     gate: RequestGate,
     nonce: str,
     control_nonce: str,
+    reorder_nonce: str,
     prices: PriceTable,
     emit: Callable[[str], object] = print,
     counts_only: bool = False,
     shape_gate: bool = True,
 ) -> Probe:
-    """The five paid requests: B1-B3 one conversation with every non-core tool deferred (turn two surfaces
-    `added_name`), C1-C2 the control that edits tools[] instead."""
+    """The seven paid requests: B1-B3 one conversation with every non-core tool deferred (turn two surfaces
+    `added_name`), C1-C2 the control that edits tools[] instead, D1-D2 the same tools with a deferred one last,
+    so the breakpoint sits on it (never sent once anything above has stopped the run)."""
     probe = Probe()
     core = tuple(core_names)
-    if problem := _registry_problem(schemas, core, added_name, nonce, control_nonce):
+    if problem := _registry_problem(schemas, core, added_name, (nonce, control_nonce, reorder_nonce)):
         probe.invalid = problem
         return probe
     tools_a = nonce_first_core(schemas, nonce, core)
     tools_b = deferred(tools_a, core)
     probe.counts = await _probe_counts(provider, system, tools_a, tools_b, core, added_name, gate)
-    probe.shapes = _shapes(provider, system, tools_b, added_name)
+    tools_d = deferred_last(deferred(nonce_first_core(schemas, reorder_nonce, core), core))
+    probe.shapes = _shapes(provider, system, tools_b, tools_d, added_name)
     probe.shape_checks = _shape_checks(probe.counts)
     shapes = {c.name: c for c in probe.shape_checks}
     if shapes["undeclared refused"].passed is False:
@@ -2050,6 +2100,7 @@ async def run_probe(
             betas: Sequence[str],
             *,
             starts: bool,
+            thinking_required: bool = True,
         ) -> Any:
             """One paid request, stopping the whole run (never retrying) when it cannot be trusted or went wrong."""
             try:
@@ -2065,7 +2116,7 @@ async def run_probe(
                 raise _StopProbe from e
             probe.steps.append(_probe_step(label, len(probe.steps) + 1, calls[-1], prices))
             emit(f"{label}: done")
-            if problem := _step_problem(probe.steps[-1], starts=starts):
+            if problem := _step_problem(probe.steps[-1], starts=starts, thinking_required=thinking_required):
                 probe.invalid = problem
                 raise _StopProbe
             return calls[-1].message
@@ -2092,14 +2143,18 @@ async def run_probe(
                 )
             reply = await send("c1", [first], control_list, (), starts=True)
             await send("c2", [first, _replayed(provider, reply), second], [*control_list, added], (), starts=False)
+            if _control_check(probe.step("c1"), probe.step("c2")).passed is False:
+                probe.invalid = (
+                    "the control could not have failed: editing tools[] left the prefix read and dropped no "
+                    "thinking, so the probe cannot be trusted to notice a cache write or a dropped block"
+                )
+                raise _StopProbe
+            reply = await send("d1", [first], tools_d, (PROBE_BETA,), starts=True, thinking_required=False)
+            third = _user_turn(PROBE_TURN3)
+            await send("d2", [first, _replayed(provider, reply), third], tools_d, (PROBE_BETA,), starts=False)
         except _StopProbe:
             pass
     probe.checks = evaluate(probe.counts, probe.steps, added_name)
-    if not probe.invalid and not probe.refused and any(c.name == "control" and c.passed is False for c in probe.checks):
-        probe.invalid = (
-            "the control could not have failed: editing tools[] left the prefix read and dropped no thinking, so "
-            "the probe cannot be trusted to notice a cache write or a dropped block"
-        )
     return probe
 
 
@@ -2150,6 +2205,12 @@ def render_probe(probe: Probe, meta: dict[str, Any]) -> list[str]:
         lines.append(
             f"layout: cache_control on {first.cache_control_on} ({kind}), tool {first.cache_control_index + 1} of "
             f"{first.tools_declared} declared, {first.tools_deferred} of them deferred"
+        )
+    if (arm := next((s for s in probe.steps if s.label == "d1"), None)) is not None:
+        kind = "a deferred tool" if arm.cache_control_deferred else "a core tool"
+        lines.append(
+            f"layout, deferred tool last: cache_control on {arm.cache_control_on} ({kind}), tool "
+            f"{arm.cache_control_index + 1} of {arm.tools_declared} declared"
         )
     lines += [_check_line(c) for c in probe.checks]
     for name, reason in (
@@ -2268,7 +2329,7 @@ async def _probe_live(
         print(f"  FAIL  no deferred tool starts with {PROBE_ADDED_PREFIX!r}, so turn two has nothing to add")
         return 1
     provider = build(settings, "anthropic", BASELINE_MODEL)
-    nonce, control_nonce = secrets.token_hex(8), secrets.token_hex(8)
+    nonce, control_nonce, reorder_nonce = secrets.token_hex(8), secrets.token_hex(8), secrets.token_hex(8)
     try:
         probe = await run_probe(
             provider,
@@ -2279,6 +2340,7 @@ async def _probe_live(
             gate=RequestGate(planned + PROBE_SLACK_REQUESTS, PROBE_MAX_COST_USD),
             nonce=nonce,
             control_nonce=control_nonce,
+            reorder_nonce=reorder_nonce,
             prices=load_price_table(),
             emit=lambda line: print(redact(line, settings)),
             counts_only=args.count_only,
@@ -2292,6 +2354,7 @@ async def _probe_live(
         "thinking": settings.thinking or "-",
         "nonce": nonce,
         "control_nonce": control_nonce,
+        "reorder_nonce": reorder_nonce,
         "max_tokens": PROBE_MAX_TOKENS,
         "count_only": args.count_only,
         "added_tool": added,
