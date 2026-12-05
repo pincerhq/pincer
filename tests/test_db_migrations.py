@@ -3265,3 +3265,83 @@ def test_0036_parks_retired_rows_on_downgrade_and_retires_them_again_on_upgrade(
         assert list(contents) == ["compacted away", "kept"]
         parked = conn.execute(sa.text("SELECT content FROM pincer_session_messages_retired")).scalars().all()
         assert parked == ["lonely"]
+
+
+# ── 0039: the tools a message surfaced ────────────────────────────────
+
+
+def _message_checks(inspector: sa.Inspector) -> set[str]:
+    return {c["name"] for c in inspector.get_check_constraints("pincer_session_messages")}
+
+
+def test_0039_adds_the_tool_additions_column_with_its_check_and_the_downgrade_keeps_every_row(migration_url, tmp_path):
+    from pincer.db.ids import new_id
+    from pincer.db.types import from_epoch_ms
+
+    sessions, messages, _ = _0036_tables()
+    cfg = _config(migration_url, tmp_path)
+    command.upgrade(cfg, "0038")
+    ref = new_id()
+    seeded = {name: new_id() for name in ("user", "reply")}
+    with _connect(migration_url) as conn:
+        conn.execute(
+            sessions.insert(),
+            {
+                "id": ref,
+                "session_id": "web:alice",
+                "user_id": "alice",
+                "channel": "web",
+                "created_at": from_epoch_ms(1000),
+                "updated_at": from_epoch_ms(1000),
+            },
+        )
+        conn.execute(
+            messages.insert(),
+            [
+                {"id": seeded["user"], "session_id": ref, "role": "user", "content": "hi"}
+                | {"created_at": from_epoch_ms(2000)},
+                {"id": seeded["reply"], "session_id": ref, "role": "assistant", "content": "hello"}
+                | {"created_at": from_epoch_ms(3000)},
+            ],
+        )
+        before = sa.inspect(conn)
+        shape = _shape(before, "pincer_session_messages")
+        foreign_keys = before.get_foreign_keys("pincer_session_messages")
+        checks = _message_checks(before)
+    assert "tool_additions" not in {name for name, _ in shape["columns"]}  # type: ignore[attr-defined]
+
+    command.upgrade(cfg, "0039")
+    with _connect(migration_url) as conn:
+        inspector = sa.inspect(conn)
+        after = _shape(inspector, "pincer_session_messages")
+        # The table is otherwise as it was: the same indexes (partial ones too), keys and constraints
+        assert after["columns"] == sorted([*shape["columns"], ("tool_additions", True)])  # type: ignore[call-overload]
+        assert {k: v for k, v in after.items() if k != "columns"} == {k: v for k, v in shape.items() if k != "columns"}
+        assert inspector.get_foreign_keys("pincer_session_messages") == foreign_keys
+        assert _message_checks(inspector) == {*checks, "ck_session_messages_tool_additions"}
+        # the rows from before surfaced nothing
+        old = conn.execute(sa.text("SELECT content, tool_additions FROM pincer_session_messages ORDER BY content"))
+        assert [tuple(row) for row in old.all()] == [("hello", None), ("hi", None)]
+        # a user message can record the tools it surfaced; an assistant message cannot
+        conn.execute(
+            sa.text("UPDATE pincer_session_messages SET tool_additions = :names WHERE content = 'hi'"),
+            {"names": '["t5", "t6"]'},
+        )
+    with pytest.raises(sa.exc.IntegrityError), _connect(migration_url) as conn:
+        conn.execute(
+            sa.text("UPDATE pincer_session_messages SET tool_additions = :names WHERE content = 'hello'"),
+            {"names": '["t5"]'},
+        )
+
+    command.downgrade(cfg, "0038")
+    with _connect(migration_url) as conn:
+        inspector = sa.inspect(conn)
+        assert _shape(inspector, "pincer_session_messages") == shape
+        assert inspector.get_foreign_keys("pincer_session_messages") == foreign_keys
+        assert _message_checks(inspector) == checks
+        kept = conn.execute(sa.text("SELECT content FROM pincer_session_messages ORDER BY content")).scalars().all()
+        assert kept == ["hello", "hi"]  # every row survives, without its record
+
+    command.upgrade(cfg, "0039")  # and up again
+    with _connect(migration_url) as conn:
+        assert "tool_additions" in {c["name"] for c in sa.inspect(conn).get_columns("pincer_session_messages")}

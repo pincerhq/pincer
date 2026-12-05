@@ -158,6 +158,11 @@ class LLMMessage:
     # block before the user's words, saved with the session and replayed as it was; never shown
     # to people as history (the user's words are `content`).
     context: str = ""
+    # The tools surfaced with this message, by name: on a user message or a tool result, the tools the model was
+    # given from here on in deferred mode (a system-role `tool_addition` message after it, see `llm.anthropic_common`).
+    # Written on every wire whenever the tool selector applies, so a conversation that fails over keeps its record;
+    # a wire that does not defer ignores it. Saved with the session, never shown to people as history.
+    tool_additions: list[str] = field(default_factory=list)
     # The row the message is stored as, set by the session store when the message is saved or loaded;
     # None before. Not in `to_dict`, not compared. A message built to replace another in a history (a
     # tool-pair repair) takes it over, so it keeps that message's place instead of moving to the end.
@@ -186,6 +191,8 @@ class LLMMessage:
             d["images"] = [image.to_ref() for image in self.images if image.sha256]
         if self.context:
             d["context"] = self.context
+        if self.tool_additions:
+            d["tool_additions"] = list(self.tool_additions)
         if self.raw:
             d["raw"] = self.raw
         if self.wire:
@@ -221,6 +228,7 @@ class LLMMessage:
             raw=list(d.get("raw", [])),
             wire=d.get("wire", ""),
             context=d.get("context", ""),
+            tool_additions=list(d.get("tool_additions", [])),
         )
 
 
