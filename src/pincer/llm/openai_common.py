@@ -101,6 +101,20 @@ _RATE_LIMIT_WAIT_S = 5.0
 _ERROR_BODY_CHARS = 500
 
 
+def build_openai_client(api_key: str, *, base_url: str | None = None, max_retries: int = 2) -> AsyncOpenAI:
+    """The one way Pincer builds an OpenAI client: the configured key is the only credential.
+
+    The 3.x SDK reads `OPENAI_CUSTOM_HEADERS` from the environment, and an `Authorization` in it replaces the key
+    passed here (2.x ignored the variable). Passing the header explicitly makes the SDK drop the ambient one.
+    """
+    return AsyncOpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        max_retries=max_retries,
+        default_headers={"Authorization": f"Bearer {api_key}"},
+    )
+
+
 def cap_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The first ``OPENAI_MAX_TOOLS`` tools; the rest are named in a warning."""
     if len(tools) > OPENAI_MAX_TOOLS:
@@ -369,7 +383,7 @@ class OpenAICompatibleProvider(SDKClientProvider[AsyncOpenAI]):
         self._sends_cache_key = provider in settings.prompt_cache_key_providers and not is_free_provider(
             settings, provider
         )
-        self._set_client(AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=2))
+        self._set_client(build_openai_client(api_key, base_url=base_url))
         # Chat Completions (today's code) or the Responses API for this endpoint, read once
         self._settings = settings
         self._default_model = model

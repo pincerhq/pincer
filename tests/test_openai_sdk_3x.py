@@ -63,8 +63,7 @@ async def test_a_voice_note_is_transcribed_through_the_sdk_on_the_wire(monkeypat
 
     sdk_client = openai.AsyncOpenAI
     monkeypatch.setattr(
-        openai,
-        "AsyncOpenAI",
+        "pincer.llm.openai_common.AsyncOpenAI",
         lambda **kwargs: sdk_client(**kwargs, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))),
     )
 
@@ -193,3 +192,95 @@ async def test_an_error_that_names_its_reason_is_not_repeated(settings):
     error = await _failure(provider, "complete")
 
     assert str(error) == "openai API error: 500 Error code: 500 - This model is overloaded"
+
+
+# ── One credential ───────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def decoy_env(monkeypatch):
+    """Ambient OpenAI variables the 3.x SDK reads: a header block (its Authorization replaced an explicit key),
+    an API key and an admin key."""
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer sk-decoy-custom\nX-Decoy: yes")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-decoy-env")
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "sk-decoy-admin")
+
+
+def _recording(monkeypatch) -> list[httpx2.Request]:
+    """Every OpenAI client built from now on (by the provider or by transcription) is the SDK's own class on a
+    mock transport that records the requests."""
+    sent: list[httpx2.Request] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if request.url.path.endswith("/audio/transcriptions"):
+            return httpx2.Response(200, json={"text": "hi"})
+        return httpx2.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+
+    sdk_client = openai.AsyncOpenAI
+
+    def build(**kwargs):
+        return sdk_client(**kwargs, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", build)
+    monkeypatch.setattr("pincer.llm.openai_common.AsyncOpenAI", build)
+    return sent
+
+
+def _only_credential(request: httpx2.Request) -> str:
+    assert len(request.headers.get_list("authorization")) == 1
+    assert "x-api-key" not in request.headers
+    return request.headers["authorization"]
+
+
+async def test_the_configured_key_is_the_only_credential_whatever_the_environment_holds(
+    settings, decoy_env, monkeypatch
+):
+    sent = _recording(monkeypatch)
+    provider = OpenAICompatibleProvider(chat_completions_settings(settings), "openai")  # key: sk-test
+
+    await provider.complete(HI)
+    await provider._client.with_options(max_retries=0).chat.completions.create(model="m", messages=[])
+
+    assert len(sent) == 2  # precondition: both requests went out
+    assert [_only_credential(request) for request in sent] == ["Bearer sk-test", "Bearer sk-test"]
+    await provider.close()
+
+
+async def test_a_keyless_compatible_endpoint_sends_the_placeholder_not_an_ambient_credential(
+    settings, decoy_env, monkeypatch
+):
+    sent = _recording(monkeypatch)
+    pinned = settings.model_copy(
+        update={
+            "openai_compatible_provider": "local",
+            "openai_compatible_base_url": "http://127.0.0.1:8000/v1",
+            "openai_compatible_model": "llama-3.3-70b",
+            "responses_api_providers": [],
+        }
+    )
+    provider = OpenAICompatibleProvider(pinned, "local")
+
+    await provider.complete(HI)
+
+    [request] = sent
+    assert _only_credential(request) == "Bearer none"
+    await provider.close()
+
+
+async def test_transcription_sends_the_configured_key_too(decoy_env, monkeypatch):
+    sent = _recording(monkeypatch)
+
+    assert await transcribe_voice(b"OGG", "audio/ogg", "sk-test") == "hi"  # precondition: the request went out
+
+    [request] = sent
+    assert _only_credential(request) == "Bearer sk-test"
