@@ -465,11 +465,13 @@ class ScriptedOpenAI:
         self.provider = OpenAICompatibleProvider(settings, provider)
         url = base_url if base_url is not None else str(self.provider._client.base_url)
         # No SDK retries: a test sees the provider's own handling of a 429
-        self.provider._client = AsyncOpenAI(
-            api_key=self.provider._client.api_key,
-            base_url=url,
-            max_retries=0,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._serve)),
+        self.provider._set_client(
+            AsyncOpenAI(
+                api_key=self.provider._client.api_key,
+                base_url=url,
+                max_retries=0,
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._serve)),
+            ),
         )
 
     async def _serve(self, request: httpx.Request) -> httpx.Response:
@@ -647,10 +649,12 @@ async def golden_chat_request(
         return httpx.Response(200, json=completion_body("ok", model=spec["model"]))
 
     llm = OpenAICompatibleProvider(pinned, provider)
-    llm._client = AsyncOpenAI(
-        api_key="sk-test",
-        base_url="http://127.0.0.1:8000/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    llm._set_client(
+        AsyncOpenAI(
+            api_key="sk-test",
+            base_url="http://127.0.0.1:8000/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+        ),
     )
     with prompt_cache_session(lambda: GOLDEN_CACHE_KEY):
         if stream:

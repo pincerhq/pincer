@@ -137,8 +137,8 @@ class _ScriptedOpenAI:
             ),
             "openai",
         )
-        self.provider._client = AsyncOpenAI(
-            api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
+        self.provider._set_client(
+            AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._handle)))
         )
 
     def _handle(self, request: httpx.Request) -> httpx.Response:

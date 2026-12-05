@@ -497,8 +497,9 @@ from the variable name.
   marker, so the model never sees a dangling tool result.
 - Web chat: `POST /api/chat/message` answers `402` when the budget is reached
   and `503` when it can't be read; `/api/chat/stream` sends one `error` event.
-  A turn that already placed a call answers `200` / `done` with the warning in
-  the new `budget_warning` field. See
+  A turn that already placed a call answers `200` / `done`: its text with the
+  warning in the new `budget_warning` field, or, when it wrote nothing, the
+  warning as its text and no `budget_warning`. See
   [the REST reference](docs/reference/rest-api.md#daily-budget-on-apichatmessage-and-apichatstream).
 - A budget that can't be read fails closed mid-turn (no further paid request).
   Scheduled actions report "Could not check the daily budget" instead of a raw

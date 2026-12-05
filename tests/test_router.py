@@ -28,7 +28,6 @@ from pincer.llm.base import (
     LLMMessage,
     LLMResponse,
     MessageRole,
-    RequestClients,
     StreamTurnEvent,
     rate_limit_attempts,
     rate_limit_retries,
@@ -596,8 +595,8 @@ async def _rate_limited_openai(settings) -> tuple[BaseLLMProvider, list[httpx.Re
         settings.model_copy(update={"openai_api_key": SecretStr("sk-test"), "openai_model": "gpt-5-mini"}), "openai"
     )
     await provider.close()
-    provider._client = AsyncOpenAI(  # type: ignore[attr-defined]
-        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    provider._set_client(  # type: ignore[attr-defined]
+        AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     )
     return provider, sent
 
@@ -822,47 +821,41 @@ async def test_an_error_chunk_after_text_does_not_fail_over(settings):
     assert fallback.requests == []
 
 
-async def test_one_no_retry_copy_per_sdk_client():
-    """Requests that fail over at once share one copy of their client without SDK retries; a
-    swapped-in client (as the scripted tests do) gets its own."""
-    from anthropic import AsyncAnthropic
+@pytest.mark.parametrize("provider_name", ["anthropic", "openai"])
+async def test_requests_that_fail_over_at_once_share_one_no_retry_copy(settings, provider_name):
+    """Inside ``rate_limit_retries(False)`` a provider sends with a copy of its client without SDK
+    retries, made with the client; otherwise with the client itself. A swapped-in client (as the
+    scripted tests do) brings its own copy."""
+    from pydantic import SecretStr
 
-    clients = RequestClients[AsyncAnthropic]()
-    client, other = AsyncAnthropic(api_key="sk-ant-test"), AsyncAnthropic(api_key="sk-ant-test")
+    from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+    from pincer.llm.openai_common import OpenAICompatibleProvider
+
+    if provider_name == "anthropic":
+        provider: AnthropicCompatibleProvider | OpenAICompatibleProvider = AnthropicCompatibleProvider(
+            settings, "anthropic"
+        )
+    else:
+        provider = OpenAICompatibleProvider(
+            settings.model_copy(update={"openai_api_key": SecretStr("sk-test"), "openai_model": "gpt-5-mini"}),
+            "openai",
+        )
     try:
-        assert clients.pick(client) is client  # retries on: the client itself
+        client = provider._client
+        assert provider._request_client() is client
         with rate_limit_retries(False):
-            copy = clients.pick(client)
+            copy = provider._request_client()
             assert copy is not client
             assert copy.max_retries == 0
-            assert clients.pick(client) is copy
-            assert clients.pick(other) is not copy
-            assert clients.pick(other).max_retries == 0
+            assert provider._request_client() is copy
+        await provider.close()
+        provider._set_client(client.with_options(max_retries=2))  # type: ignore[arg-type]
+        with rate_limit_retries(False):
+            swapped = provider._request_client()
+            assert swapped is not copy
+            assert swapped.max_retries == 0
     finally:
-        await client.close()
-        await other.close()
-
-
-class _PlainClient:
-    """An SDK client double that can be neither hashed nor weakly referenced."""
-
-    __slots__ = ("max_retries",)
-    __hash__ = None  # type: ignore[assignment]
-
-    def __init__(self, max_retries: int = 2) -> None:
-        self.max_retries = max_retries
-
-    def with_options(self, *, max_retries: int) -> _PlainClient:
-        return _PlainClient(max_retries)
-
-
-def test_a_client_that_cannot_be_hashed_or_weakly_referenced_gets_its_copy():
-    clients = RequestClients[_PlainClient]()
-    client = _PlainClient()
-    with rate_limit_retries(False):
-        copy = clients.pick(client)
-        assert copy.max_retries == 0
-        assert clients.pick(client) is copy
+        await provider.close()
 
 
 @pytest.mark.parametrize("method", ["stream_turn", "complete"])
@@ -969,8 +962,6 @@ def test_transient_status_matches_the_sdks_retry_set(status, transient):
 async def _openai_answering(settings, statuses: list[int], text: str) -> tuple[BaseLLMProvider, list[httpx.Request]]:
     """An OpenAI provider on the real SDK answering each status in `statuses` in turn, then `text`
     (as a stream or a completion, whichever was asked), and the requests it sent."""
-    import json
-
     from openai import AsyncOpenAI
     from pydantic import SecretStr
 
@@ -1015,8 +1006,8 @@ async def _openai_answering(settings, statuses: list[int], text: str) -> tuple[B
         "openai",
     )
     await provider.close()
-    provider._client = AsyncOpenAI(  # type: ignore[attr-defined]
-        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    provider._set_client(  # type: ignore[attr-defined]
+        AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     )
     return provider, sent
 

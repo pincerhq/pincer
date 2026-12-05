@@ -22,11 +22,10 @@ from pincer.exceptions import LLMError, LLMRateLimitError
 from pincer.llm.base import (
     STOP_REASON_COMPACTION,
     STOP_REASON_MAX_TOKENS,
-    BaseLLMProvider,
     LLMMessage,
     LLMResponse,
     MessageRole,
-    RequestClients,
+    SDKClientProvider,
     StreamTurnEvent,
     TokenCounts,
     ToolCall,
@@ -313,7 +312,7 @@ def _error_kind(kind: str | int) -> str:
 # ── Base class ────────────────────────────────────────────────────────────────
 
 
-class OpenAICompatibleProvider(BaseLLMProvider):
+class OpenAICompatibleProvider(SDKClientProvider[AsyncOpenAI]):
     """Provider for any OpenAI-wire endpoint.
 
     `provider == "openai"` uses the well-known API (key + built-in base URL); any
@@ -352,8 +351,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self._sends_cache_key = provider in settings.prompt_cache_key_providers and not is_free_provider(
             settings, provider
         )
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=2)
-        self._request_clients = RequestClients[AsyncOpenAI]()
+        self._set_client(AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=2))
         # Chat Completions (today's code) or the Responses API for this endpoint, read once
         self._settings = settings
         self._default_model = model
@@ -568,7 +566,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         kwargs: dict[str, Any] = {"model": model, "input": convert_messages_to_responses(messages, wire)}
         caps = endpoint_capabilities(self._settings, self._provider_name)
         try:
-            response = await self._request_clients.pick(self._client).responses.compact(**kwargs)
+            response = await self._request_client().responses.compact(**kwargs)
         except openai.APIStatusError as e:
             # A 404 here switches the endpoint's compaction off (the Compactor then uses the summary model)
             learn_from_error(self._settings, self._provider_name, e, caps)
@@ -697,7 +695,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             model_name = ""
             usage: Any = None
             try:
-                stream = await self._request_clients.pick(self._client).chat.completions.create(**kwargs)
+                stream = await self._request_client().chat.completions.create(**kwargs)
                 async for chunk in stream:
                     if getattr(chunk, "usage", None):
                         usage = chunk.usage
@@ -763,7 +761,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             done: dict[int, Any] = {}
             terminal: Response | None = None
             try:
-                stream = await self._request_clients.pick(self._client).responses.create(**kwargs)
+                stream = await self._request_client().responses.create(**kwargs)
                 async with stream:  # closes the HTTP stream when the caller stops reading
                     async for event in stream:
                         if event.type == "response.output_text.delta":
@@ -824,15 +822,12 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         logger.warning("%s rate limited, retrying in %.1fs", self._provider_name, wait)
         await asyncio.sleep(wait)
 
-    async def close(self) -> None:
-        await self._client.close()
-
     async def _call_with_retry(self, kwargs: dict[str, Any], *, responses: bool = False) -> Any:
         """One request, with the 429 retries; the Responses API when ``responses``, else Chat Completions."""
         attempts = rate_limit_attempts()
         for attempt in range(attempts):
             try:
-                client = self._request_clients.pick(self._client)
+                client = self._request_client()
                 if responses:
                     return await client.responses.create(**kwargs)
                 return await client.chat.completions.create(**kwargs)

@@ -581,7 +581,7 @@ class TestStreamTurn:
             for c in chunks:
                 yield c
 
-        provider._client = MagicMock()
+        provider._set_client(MagicMock())
         provider._client.chat.completions.create = AsyncMock(side_effect=lambda **kw: fake_stream(**kw))
 
         events = [e async for e in provider.stream_turn(messages=[], max_tokens=150)]
@@ -606,7 +606,7 @@ class TestStreamTurn:
             for c in chunks:
                 yield c
 
-        provider._client = MagicMock()
+        provider._set_client(MagicMock())
         provider._client.chat.completions.create = AsyncMock(side_effect=lambda **kw: fake_stream(**kw))
 
         events = [e async for e in provider.stream_turn(messages=[])]
@@ -627,7 +627,7 @@ class TestStreamTurn:
             create = AsyncMock(return_value=_make_chat_completion())
         else:
             create = AsyncMock(side_effect=lambda **kw: fake_stream(**kw))
-        provider._client = MagicMock()
+        provider._set_client(MagicMock())
         provider._client.chat.completions.create = create
 
         if method == "complete":
@@ -745,8 +745,8 @@ async def _sent_body(settings, method: str = "complete", **call_kwargs) -> dict:
 
     provider = OpenAICompatibleProvider(settings, "openai")
     await provider._client.close()
-    provider._client = AsyncOpenAI(
-        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    provider._set_client(
+        AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     )
     try:
         if method == "complete":
@@ -839,8 +839,8 @@ async def _usage_of(method: str, usage: dict) -> TokenUsage:
 
     provider = OpenAICompatibleProvider(_reasoning_settings("gpt-5.4-mini"), "openai")
     await provider._client.close()
-    provider._client = AsyncOpenAI(
-        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    provider._set_client(
+        AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     )
     try:
         if method == "complete":
@@ -971,8 +971,8 @@ class TestGpt6Family:
 
         provider = OpenAICompatibleProvider(settings, "openai")
         await provider._client.close()
-        provider._client = AsyncOpenAI(
-            api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        provider._set_client(
+            AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
         )
         costs = AsyncMock()
         costs.budget_reached.return_value = False

@@ -151,8 +151,10 @@ class ScriptedAnthropic:
 
     async def __aenter__(self) -> ScriptedAnthropic:
         await self.provider._client.close()
-        self.provider._client = AsyncAnthropic(
-            api_key="sk-ant-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._serve))
+        self.provider._set_client(
+            AsyncAnthropic(
+                api_key="sk-ant-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._serve))
+            )
         )
         return self
 

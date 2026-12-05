@@ -79,29 +79,6 @@ def rate_limit_attempts() -> int:
     return RATE_LIMIT_ATTEMPTS if _rate_limit_retries.get() else 1
 
 
-class _SDKClient(Protocol):
-    """What ``RequestClients`` needs of an SDK client (AsyncAnthropic, AsyncOpenAI)."""
-
-    def with_options(self, *, max_retries: int) -> Self: ...
-
-
-class RequestClients[C: _SDKClient]:
-    """A provider's client for one request: its client, or, inside ``rate_limit_retries(False)``,
-    a copy without the SDK's own retries, so a 429 fails over at once. The copy shares the
-    client's HTTP connection pool; it is made once, and again when the provider's client is
-    replaced (tests swap it after construction)."""
-
-    def __init__(self) -> None:
-        self._pair: tuple[C, C] | None = None  # (client, its no-retry copy)
-
-    def pick(self, client: C) -> C:
-        if rate_limit_attempts() > 1:
-            return client
-        if self._pair is None or self._pair[0] is not client:
-            self._pair = (client, client.with_options(max_retries=0))
-        return self._pair[1]
-
-
 class MessageRole(StrEnum):
     SYSTEM = "system"
     USER = "user"
@@ -420,3 +397,33 @@ class BaseLLMProvider(ABC):
     async def close(self) -> None:
         """Clean up resources (HTTP clients, etc.)."""
         ...
+
+
+class _SDKClient(Protocol):
+    """What ``SDKClientProvider`` needs of an SDK client (AsyncAnthropic, AsyncOpenAI)."""
+
+    def with_options(self, *, max_retries: int) -> Self: ...
+
+    async def close(self) -> None: ...
+
+
+class SDKClientProvider[C: _SDKClient](BaseLLMProvider):
+    """A provider that sends through one SDK client, plus a copy of it without the SDK's own
+    retries for requests inside ``rate_limit_retries(False)``, so a 429 fails over at once."""
+
+    _client: C
+    _no_retry_client: C
+
+    def _set_client(self, client: C) -> None:
+        """Send through ``client`` from now on. The no-retry copy shares its HTTP connection pool,
+        so closing the client closes both."""
+        self._client = client
+        self._no_retry_client = client.with_options(max_retries=0)
+
+    def _request_client(self) -> C:
+        """The client for one request: the client, or inside ``rate_limit_retries(False)`` its
+        no-retry copy."""
+        return self._client if rate_limit_attempts() > 1 else self._no_retry_client
+
+    async def close(self) -> None:
+        await self._client.close()
