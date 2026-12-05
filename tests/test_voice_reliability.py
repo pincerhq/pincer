@@ -335,13 +335,13 @@ class TestCallReportPersistence:
         real_complete = CallsService.complete_call_report
         calls = 0
 
-        async def complete_racing_the_insert(service, call_sid, outcome, text, reported_at):
+        async def complete_racing_the_insert(service, call_sid, outcome, text, reported_at, redial_at=None):
             nonlocal calls
             calls += 1
             if calls == 1:
                 await service.save_call_origin({"call_sid": call_sid, "user_id": "123", "created_at": reported_at})
                 return False
-            return await real_complete(service, call_sid, outcome, text, reported_at)
+            return await real_complete(service, call_sid, outcome, text, reported_at, redial_at)
 
         monkeypatch.setattr(CallsService, "complete_call_report", complete_racing_the_insert)
         assert await status_notify.finalize_report("CA1", "report", "busy")
@@ -350,6 +350,42 @@ class TestCallReportPersistence:
         row = await (await self._service(store)).get_call_origin("CA1")
         assert (row["report_outcome"], row["report_text"]) == ("busy", "report")
         assert row["reported_at"]
+
+    async def test_a_note_and_the_redial_time_are_stored_and_sent_with_the_report(self, store):
+        from datetime import UTC, datetime
+
+        sent = self._capture()
+        noted: list[str] = []
+
+        async def reporter(_user, _channel, _session_key, text):
+            noted.append(text)
+
+        status_notify.set_session_reporter(reporter)
+        await status_notify.track_outbound_call(
+            "CA2", "123", channel="web", pincer_user_id="alice", session_key="k1", first_call_sid="CA1"
+        )
+        due = datetime(2026, 12, 3, 12, 30, tzinfo=UTC)
+        await status_notify.set_redial_at("CA2", due)
+        assert await status_notify.add_report_note("CA2", "retrying in 30 min")
+        await status_notify.finalize_report("CA2", "no answer", "no-answer")
+        await status_notify.drain()
+
+        assert sent == ["no answer\nretrying in 30 min"]
+        assert len(noted) == 1 and noted[0].endswith("no answer\nretrying in 30 min")
+        (row,) = await (await self._service(store)).list_call_reports("alice", "k1")
+        assert (row["report_text"], row["first_call_sid"]) == (sent[0], "CA1")
+        assert datetime.fromisoformat(row["redial_at"]) == due
+        # The report is out: a late note is the caller's to send.
+        assert not await status_notify.add_report_note("CA2", "too late")
+        assert not await status_notify.add_report_note("CA_unknown", "no such call")
+
+    async def test_a_restored_redial_keeps_its_first_call(self, store):
+        self._capture()
+        await status_notify.track_outbound_call("CA2", "123", channel="web", first_call_sid="CA1")
+        self._restart()
+        await status_notify.hydrate(600)
+        info = status_notify.get_call_info("CA2")
+        assert info is not None and info.first_call_sid == "CA1"
 
     async def test_a_database_failure_at_dial_time_keeps_the_call_tracked(self, store, monkeypatch):
         from pincer.services.voice import CallsService

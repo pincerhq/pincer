@@ -90,6 +90,11 @@ class _OutboundCallInfo:
     # allow_tools, validated against the tier table at dial time). In memory
     # only: a call that outlives a restart has lost its live state anyway.
     tool_grants: frozenset[str] = frozenset()
+    # On an appointment redial, the SID of the first dial.
+    first_call_sid: str = ""
+    # What the final report ends with, and when the call is redialled (ISO, "" = it is not).
+    report_note: str = ""
+    redial_at: str = ""
     # Reloaded from its origin row after a restart: any live state it had is gone.
     restored: bool = False
     # When the call was placed (ISO).
@@ -146,6 +151,7 @@ def register_outbound_call(
     pincer_user_id: str = "",
     session_key: str = "",
     tool_grants: frozenset[str] | set[str] | list[str] | tuple[str, ...] = (),
+    first_call_sid: str = "",
 ) -> None:
     """Track an outbound call so status updates can reach its initiating user
     (name and instructions ride along into the call prompt). In memory only;
@@ -163,10 +169,29 @@ def register_outbound_call(
         pincer_user_id=pincer_user_id,
         session_key=session_key,
         tool_grants=frozenset(tool_grants or ()),
+        first_call_sid=first_call_sid,
         placed_at=datetime.now(UTC).isoformat(),
     )
     while len(_outbound_calls) > _MAX_TRACKED:
         _outbound_calls.pop(next(iter(_outbound_calls)), None)
+
+
+def _origin_values(call_sid: str, info: _OutboundCallInfo, created_at: str) -> dict[str, Any]:
+    """The routing part of a call's origin row."""
+    return {
+        "call_sid": call_sid,
+        "user_id": info.user_id,
+        "pincer_user_id": info.pincer_user_id,
+        "channel": info.channel,
+        "session_key": info.session_key,
+        "language": info.language,
+        "target_number": info.target_number,
+        "target_name": info.target_name,
+        "purpose": info.purpose,
+        "instructions": info.instructions,
+        "first_call_sid": info.first_call_sid,
+        "created_at": created_at,
+    }
 
 
 async def track_outbound_call(call_sid: str, user_id: str, **fields: Any) -> None:
@@ -182,21 +207,7 @@ async def track_outbound_call(call_sid: str, user_id: str, **fields: Any) -> Non
     if info is None or service is None:
         return
     try:
-        await service.save_call_origin(
-            {
-                "call_sid": call_sid,
-                "user_id": info.user_id,
-                "pincer_user_id": info.pincer_user_id,
-                "channel": info.channel,
-                "session_key": info.session_key,
-                "language": info.language,
-                "target_number": info.target_number,
-                "target_name": info.target_name,
-                "purpose": info.purpose,
-                "instructions": info.instructions,
-                "created_at": info.placed_at,
-            }
-        )
+        await service.save_call_origin(_origin_values(call_sid, info, info.placed_at))
     except Exception:
         logger.warning("Call origin not saved [%s] — its report will not survive a restart", call_sid, exc_info=True)
 
@@ -358,6 +369,63 @@ def final_outcome_code(completed: bool, end_code: str = "", provider_status: str
     return OUTCOME_COMPLETED if completed else OUTCOME_FAILED
 
 
+async def set_redial_at(call_sid: str, redial_at: datetime) -> None:
+    """Store when a call is dialled again, whatever becomes of its report: the
+    report may still be coming, be on its way, or be out already.
+
+    Args:
+        call_sid: The call nobody answered.
+        redial_at: When the next attempt is due.
+    """
+    value = redial_at.astimezone(UTC).isoformat()
+    info = await ensure_tracked(call_sid)
+    if info is not None:
+        info.redial_at = value  # for an origin row that is only written with the report
+    service = await _store()
+    if service is None:
+        return
+    try:
+        await service.set_redial_at(call_sid, value)
+    except Exception:
+        logger.warning("Redial time not stored [%s]", call_sid, exc_info=True)
+
+
+def expected_redial_at(redial_at: str | None, max_call_duration_s: int) -> str | None:
+    """A stored `redial_at` while its report can still come, else None.
+
+    Pending redials live in memory, so a restart drops them and nothing clears
+    the stored time. Once the attempt would have rung and talked its longest,
+    no report is coming any more.
+    """
+    due = _utc(redial_at)
+    if due is None or datetime.now(UTC) > due + _longest_call(max_call_duration_s):
+        return None
+    return redial_at
+
+
+def _longest_call(max_call_duration_s: int) -> timedelta:
+    """From the dial to the end of the longest call, ringing included."""
+    return timedelta(seconds=max_call_duration_s + RINGING_ALLOWANCE_S)
+
+
+async def add_report_note(call_sid: str, text: str) -> bool:
+    """End the call's coming final report with a note, so it reaches everyone the report does.
+
+    Args:
+        call_sid: The call whose report is still to come.
+        text: The note.
+
+    Returns:
+        False when no report is coming (the call is not tracked, or its report is
+        already on its way): the caller then sends the text itself.
+    """
+    info = await ensure_tracked(call_sid)
+    if info is None or call_sid in _finalizing or STAGE_ENDED in info.notified_stages:
+        return False
+    info.report_note = f"{info.report_note}\n{text}" if info.report_note else text
+    return True
+
+
 async def finalize_report(call_sid: str, text: str, outcome: str = "") -> bool:
     """Deliver a call's final report, once, everywhere it belongs.
 
@@ -376,6 +444,8 @@ async def finalize_report(call_sid: str, text: str, outcome: str = "") -> bool:
         info = _outbound_calls.get(call_sid) or await _load_info(call_sid)
         if info is None or STAGE_ENDED in info.notified_stages:
             return False
+        if info.report_note:
+            text = f"{text}\n{info.report_note}"
         if not await _claim_report(call_sid, info, outcome, text):
             logger.info("Report for %s was already delivered — not sending it again", call_sid)
             return False
@@ -471,7 +541,7 @@ async def _claim_report(call_sid: str, info: _OutboundCallInfo, outcome: str, te
         return True
     now = datetime.now(UTC).isoformat()
     try:
-        if await service.complete_call_report(call_sid, outcome, text, now):
+        if await service.complete_call_report(call_sid, outcome, text, now, info.redial_at or None):
             return True
         row = await service.get_call_origin(call_sid)
         if row is not None:
@@ -479,24 +549,15 @@ async def _claim_report(call_sid: str, info: _OutboundCallInfo, outcome: str, te
                 return False
             # The dial-time insert landed between the UPDATE and this read (a
             # call over before `make_phone_call` returned): claim it now.
-            await service.complete_call_report(call_sid, outcome, text, now)
+            await service.complete_call_report(call_sid, outcome, text, now, info.redial_at or None)
             return True
         await service.save_call_origin(
             {
-                "call_sid": call_sid,
-                "user_id": info.user_id,
-                "pincer_user_id": info.pincer_user_id,
-                "channel": info.channel,
-                "session_key": info.session_key,
-                "language": info.language,
-                "target_number": info.target_number,
-                "target_name": info.target_name,
-                "purpose": info.purpose,
-                "instructions": info.instructions,
-                "created_at": now,
+                **_origin_values(call_sid, info, now),
                 "report_outcome": outcome,
                 "report_text": text,
                 "reported_at": now,
+                "redial_at": info.redial_at or None,
             }
         )
     except Exception:
@@ -515,6 +576,7 @@ def _info_from_row(row: dict[str, Any]) -> _OutboundCallInfo:
         instructions=str(row.get("instructions") or ""),
         pincer_user_id=str(row.get("pincer_user_id") or ""),
         session_key=str(row.get("session_key") or ""),
+        first_call_sid=str(row.get("first_call_sid") or ""),
         restored=True,
         placed_at=str(row.get("created_at") or ""),
     )
@@ -553,7 +615,7 @@ async def hydrate(max_call_duration_s: int) -> list[str]:
     service = await _store()
     if service is None:
         return []
-    cutoff = datetime.now(UTC) - timedelta(seconds=max_call_duration_s + RINGING_ALLOWANCE_S)
+    cutoff = datetime.now(UTC) - _longest_call(max_call_duration_s)
     try:
         rows = await service.list_unreported_since(cutoff.isoformat())
     except Exception:

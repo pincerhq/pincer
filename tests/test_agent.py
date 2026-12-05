@@ -434,38 +434,44 @@ async def test_tool_context_carries_the_users_identity_timezone(settings, mock_l
 
 @pytest.mark.parametrize(
     ("name", "is_error", "sid"),
-    [("make_phone_call", False, "CA9"), ("make_phone_call", True, ""), ("whoami", False, "")],
+    [
+        ("make_phone_call", False, "CA9"),
+        ("make_phone_call", True, ""),
+        ("schedule_appointment_call", False, "CA9"),
+        ("schedule_appointment_call", True, ""),
+        ("whoami", False, ""),
+    ],
 )
-def test_only_a_make_phone_call_result_names_a_placed_call(name, is_error, sid):
+def test_only_a_dialling_tools_result_names_a_placed_call(name, is_error, sid):
     # The result format itself is tested against the real dial paths (test_voice_briefing.py).
     result = ToolResult(tool_call_id="tc1", content=_DIAL_RESULTS[1], is_error=is_error)
     assert _placed_call_sid(name, result) == sid
 
 
-def _dialing_registry(results: list[str]) -> ToolRegistry:
-    """A registry whose make_phone_call returns `results` in turn."""
+def _dialing_registry(results: list[str], name: str = "make_phone_call") -> ToolRegistry:
+    """A registry whose dialling tool returns `results` in turn."""
     registry = ToolRegistry()
     pending = iter(results)
 
-    async def make_phone_call(context: dict | None = None) -> str:
+    async def dial(context: dict | None = None) -> str:
         return next(pending)
 
     registry.register(
-        name="make_phone_call",
+        name=name,
         description="Places a call",
-        handler=make_phone_call,
+        handler=dial,
         parameters={"type": "object", "properties": {}},
     )
     return registry
 
 
-def _two_dials_then_text() -> list[LLMResponse]:
+def _two_dials_then_text(name: str = "make_phone_call") -> list[LLMResponse]:
     return [
         LLMResponse(
             content="",
             tool_calls=[
-                ToolCall(id="tc1", name="make_phone_call", arguments={}),
-                ToolCall(id="tc2", name="make_phone_call", arguments={}),
+                ToolCall(id="tc1", name=name, arguments={}),
+                ToolCall(id="tc2", name=name, arguments={}),
             ],
             model="test",
             input_tokens=50,
@@ -482,10 +488,14 @@ _DIAL_RESULTS = [
 ]
 
 
+_dialling_tool = pytest.mark.parametrize("tool", ["make_phone_call", "schedule_appointment_call"])
+
+
+@_dialling_tool
 @pytest.mark.asyncio
-async def test_a_turn_returns_the_calls_it_placed(settings, mock_llm, session_manager, cost_tracker):
-    mock_llm.complete.side_effect = _two_dials_then_text()
-    agent = Agent(settings, mock_llm, session_manager, cost_tracker, _dialing_registry(_DIAL_RESULTS))
+async def test_a_turn_returns_the_calls_it_placed(settings, mock_llm, session_manager, cost_tracker, tool):
+    mock_llm.complete.side_effect = _two_dials_then_text(tool)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, _dialing_registry(_DIAL_RESULTS, tool))
 
     result = await agent.handle_message("user1", "test", "call them")
 
@@ -1941,9 +1951,10 @@ async def test_unrepairable_tool_pair_error_clears_the_session_without_retrying(
     assert "earlier" not in [m.content for m in session.messages]
 
 
+@_dialling_tool
 @pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
 async def test_a_session_cleared_after_a_dial_reports_the_call_instead_of_asking_for_a_resend(
-    settings, mock_llm, session_manager, cost_tracker, streaming
+    settings, mock_llm, session_manager, cost_tracker, streaming, tool
 ):
     """Clearing the session hides the earlier dial, so a resend would dial again (issue #354); the turn
     instead reports the placed call, and that reply is what the cleared session keeps."""
@@ -1952,8 +1963,8 @@ async def test_a_session_cleared_after_a_dial_reports_the_call_instead_of_asking
         LLMMessage(role=MessageRole.USER, content="earlier"),
         LLMMessage(role=MessageRole.ASSISTANT, content="earlier reply"),
     ]
-    mock_llm.complete.side_effect = [_two_dials_then_text()[0], LLMError(_ANTHROPIC_NO_TOOLS)]
-    agent = Agent(settings, mock_llm, session_manager, cost_tracker, _dialing_registry(_DIAL_RESULTS))
+    mock_llm.complete.side_effect = [_two_dials_then_text(tool)[0], LLMError(_ANTHROPIC_NO_TOOLS)]
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, _dialing_registry(_DIAL_RESULTS, tool))
 
     if streaming:
         mock_llm.stream_turn = _steps_from(mock_llm.complete)

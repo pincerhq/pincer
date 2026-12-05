@@ -210,6 +210,47 @@ async def test_retry_inherits_thread(dialer, manager, settings):
     assert len(await manager.list_threads()) == 1
 
 
+async def test_a_missed_booking_and_its_redial_report_to_the_chat_that_asked(dialer, manager, settings, monkeypatch):
+    """Issue #303, through the real make_phone_call: both calls' reports belong to
+    the asking session, and the redial's names the first dial."""
+    from pincer.services.voice import CallsService
+    from pincer.voice import status_notify
+    from pincer.voice.outbound import CallRouting
+
+    status_notify._reset_for_tests()
+    scheduling._reset_for_tests()
+    status_notify.set_report_store(settings.db_path)
+    monkeypatch.setattr(scheduling, "_schedule_redial", lambda *_a, **_kw: None)
+    task = scheduling.AppointmentTask(
+        task_id="t3",
+        user_id="alice",
+        channel="web",
+        target_number=TARGET,
+        contact_name="Dr. Müller",
+        topic="Kontrolltermin",
+        timeframe="next_week",
+        duration_minutes=30,
+        language="de",
+        routing=CallRouting(pincer_user_id="alice", session_key="web:alice"),
+    )
+    try:
+        await scheduling._place_call(task, settings)
+        assert await scheduling.handle_call_not_connected("CA_1", "no-answer", settings)
+        await status_notify.finalize_report("CA_1", "Nicht erreicht.", "no-answer")
+        await scheduling._place_call(task, settings)
+        await status_notify.finalize_report("CA_2", "Termin vereinbart.", "completed")
+
+        service = await CallsService.for_path(settings.db_path)
+        missed, answered = await service.list_call_reports("alice", "web:alice")
+    finally:
+        status_notify._reset_for_tests()
+        scheduling._reset_for_tests()
+    assert (missed["call_sid"], missed["first_call_sid"]) == ("CA_1", "")
+    assert "neuer Versuch in 30 Min" in missed["report_text"] and missed["redial_at"]
+    assert (answered["call_sid"], answered["first_call_sid"], answered["redial_at"]) == ("CA_2", "CA_1", None)
+    assert answered["report_text"] == "Termin vereinbart."
+
+
 async def test_appointment_can_continue_an_existing_thread(dialer, manager, settings):
     existing = await manager.create("Bestehendes Anliegen", primary_number=TARGET)
     task = scheduling.AppointmentTask(

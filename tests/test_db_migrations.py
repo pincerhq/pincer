@@ -635,6 +635,39 @@ def test_0037_adds_the_thread_owner_and_keeps_existing_threads(tmp_path: Path) -
     assert "owner_user_id" not in cols
 
 
+def test_0038_links_redials_and_keeps_existing_origins(tmp_path: Path) -> None:
+    """Issue #303: a call from before the columns is a first dial with no redial due."""
+    db_path = tmp_path / "pincer.db"
+    cfg = build_config(db_path)
+    command.upgrade(cfg, "0037")
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "INSERT INTO pincer_call_origins (id, call_sid, user_id, created_at) "
+            "VALUES (?, 'CA1', 'u', '2026-11-01T00:00:00+00:00')",
+            (str(uuid.uuid4()),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    command.upgrade(cfg, "0038")
+    con = sqlite3.connect(str(db_path))
+    try:
+        assert con.execute("SELECT first_call_sid, redial_at FROM pincer_call_origins").fetchall() == [("", None)]
+    finally:
+        con.close()
+
+    command.downgrade(cfg, "0037")
+    con = sqlite3.connect(str(db_path))
+    try:
+        cols = {row[1] for row in con.execute("PRAGMA table_info(pincer_call_origins)").fetchall()}
+        assert con.execute("SELECT call_sid FROM pincer_call_origins").fetchall() == [("CA1",)]
+    finally:
+        con.close()
+    assert not {"first_call_sid", "redial_at"} & cols
+
+
 def test_voice_briefing_schema_is_alembic_managed(tmp_path: Path) -> None:
     db_path = tmp_path / "pincer.db"
     cfg = build_config(db_path)
@@ -2762,6 +2795,45 @@ def test_a_failed_sqlite_downgrade_rolls_back_whole_and_can_be_retried(migration
 
     monkeypatch.setattr(helpers, "unswap_primary_key", unswap)
     command.downgrade(cfg, "0033")
+
+
+@pytest.mark.parametrize(
+    ("step", "start", "target"), [("add_column", "0037", "0038"), ("drop_column", "0038", "0037")], ids=["up", "down"]
+)
+def test_a_failed_sqlite_0038_rolls_back_whole_and_can_be_retried(
+    migration_url, tmp_path, monkeypatch, step, start, target
+):
+    """Both directions change two columns: a failure on the second must not keep the first."""
+    if not migration_url.startswith("sqlite"):
+        pytest.skip("Postgres DDL is transactional")
+    from alembic import op
+
+    cfg = _config(migration_url, tmp_path)
+    command.upgrade(cfg, start)
+    move = command.upgrade if target > start else command.downgrade
+
+    def columns() -> set[str]:
+        with _connect(migration_url) as conn:
+            return {row[1] for row in conn.execute(sa.text("PRAGMA table_info(pincer_call_origins)"))}
+
+    before = columns()
+    real, calls = getattr(op, step), 0
+
+    def fail_second(*args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("fails part-way")
+        real(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(op, step, fail_second)
+        with pytest.raises(RuntimeError, match="part-way"):
+            move(cfg, target)
+    assert columns() == before
+
+    move(cfg, target)
+    assert columns() != before
 
 
 def test_0034_downgrade_drops_and_logs_photos_whose_session_is_gone(migration_url, tmp_path, caplog):

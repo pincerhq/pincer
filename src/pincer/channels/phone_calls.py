@@ -368,6 +368,7 @@ class VoiceChannel(BaseChannel):
         """
         from pincer.voice import status_notify
         from pincer.voice.tool_policy import (
+            CALL_KIND_GENERIC,
             META_OWNER_CHANNEL,
             META_OWNER_GRANTS,
             META_OWNER_PINCER_ID,
@@ -384,7 +385,7 @@ class VoiceChannel(BaseChannel):
         principal = PRINCIPAL_REMOTE
         grants: frozenset[str] = frozenset()
         owner_identity = ""
-        if kind == "generic" and state.direction == CallDirection.OUTBOUND:
+        if kind == CALL_KIND_GENERIC and state.direction == CallDirection.OUTBOUND:
             info = status_notify.get_call_info(call_sid)
             pending_owner = str(state.metadata.get(META_OWNER_USER) or "")
             # A real identity is required: a synthetic initiator (website
@@ -678,6 +679,10 @@ class VoiceChannel(BaseChannel):
         from pincer.voice import scheduling, status_notify
         from pincer.voice.in_call_tools import InCallToolGate
         from pincer.voice.tool_policy import (
+            CALL_KIND_APPOINTMENT,
+            CALL_KIND_GENERIC,
+            CALL_KIND_RECEPTIONIST,
+            META_CALL_KIND,
             META_OWNER_CHANNEL,
             META_OWNER_USER,
             META_REMOTE_IS_OWNER,
@@ -688,11 +693,14 @@ class VoiceChannel(BaseChannel):
         )
 
         if self._receptionist_call(state):
-            kind = "receptionist"  # Sprint 12 §9: the public line's exact, minimal tool set
-        elif scheduling.get_appointment(call_sid) is not None:
-            kind = "appointment"
+            kind = CALL_KIND_RECEPTIONIST  # Sprint 12 §9: the public line's exact, minimal tool set
+        elif (
+            scheduling.get_appointment(call_sid) is not None
+            or state.metadata.get(META_CALL_KIND) == CALL_KIND_APPOINTMENT
+        ):
+            kind = CALL_KIND_APPOINTMENT
         else:
-            kind = "generic"
+            kind = CALL_KIND_GENERIC
         caller = caller_class_of(state)
         principal = self._resolve_principal(call_sid, state, kind)
         allowed = allowed_tools_for_call(

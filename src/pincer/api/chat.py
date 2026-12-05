@@ -117,6 +117,16 @@ class CallReportOut(BaseModel):
     text: str
     created_at: str
     reported_at: str
+    first_call_sid: str = Field(
+        description="The first dial this call belongs to: its own SID, or on an automatic redial the first call's"
+    )
+    redial_at: str | None = Field(
+        default=None,
+        description=(
+            "When the next attempt is due: another report with this `first_call_sid` should follow. Best effort: "
+            "a restart drops the attempt, and the field turns null once its report can no longer come"
+        ),
+    )
 
 
 class ConversationOut(BaseModel):
@@ -412,6 +422,10 @@ async def get_call_reports(
     """Final reports of the calls placed from this conversation (or the main
     web chat), oldest first. Web chat has no push path, so the browser polls
     this after a call is placed and once when a conversation is opened."""
+    from pincer.config import get_settings_relaxed
+    from pincer.voice.status_notify import expected_redial_at
+
+    max_call_s = get_settings_relaxed().voice_max_call_duration
     conversation = None if conversation_id is None else canonical_conversation_id(conversation_id)
     session_key = _conversation_session_key(user_id, conversation) or channel_session_key(user_id, _CHANNEL)
     # Stored timestamps are UTC ISO text, compared as such on SQLite.
@@ -426,6 +440,8 @@ async def get_call_reports(
             text=str(row.get("report_text") or ""),
             created_at=str(row.get("created_at") or ""),
             reported_at=str(row.get("reported_at") or ""),
+            first_call_sid=str(row.get("first_call_sid") or row["call_sid"]),
+            redial_at=expected_redial_at(row.get("redial_at"), max_call_s),
         )
         for row in rows
     ]

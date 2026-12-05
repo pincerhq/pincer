@@ -1185,6 +1185,18 @@ agent's history ended at "now ringing".
   the usual report, and one that was connected when Pincer stopped gets an
   "interrupted" report (its transcript is lost). A "Connected" status message
   may repeat after a restart.
+- Appointment calls (`schedule_appointment_call`) report the same way: into the
+  chat session that asked, and to web chat, which learns their `call_sid` too.
+  Their notes and thread now belong to the identity that asked. A turn that
+  placed one never asks the user to resend it.
+- An unanswered appointment call says in its report when it is retried, or that
+  Pincer gave up, instead of in a second message. Every redial is linked to the
+  first dial: `/api/chat/call-reports` returns `first_call_sid` and `redial_at`
+  (migration `0038`). `redial_at` is best effort: it turns `null` once the redial's
+  report can no longer come. A redial that failed before it became a call is
+  reported too, and counts as an unreachable booking.
+- A placed call whose cooldown entry cannot be written is no longer reported as
+  "Error placing call" while the phone rings.
 
 #### Google OAuth token from `PINCER_GOOGLE_TOKEN_JSON` (#268)
 

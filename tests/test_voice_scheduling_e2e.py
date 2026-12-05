@@ -19,6 +19,7 @@ from pincer.integrations.google.calendar_conflicts import UNCHECKED_MARKER
 from pincer.tools.registry import ToolRegistry
 from pincer.voice import scheduling
 from pincer.voice.engine import CallDirection
+from pincer.voice.outbound import CallRouting
 from pincer.voice.postcall import PostCallProcessor
 from pincer.voice.scheduling import AppointmentTask, schedule_appointment_call
 
@@ -197,18 +198,31 @@ class TestScheduleTool:
             attendees="user@example.com",
             user_id="u1",
             channel="telegram",
+            routing=CallRouting(pincer_user_id="alice", session_key="unified:alice"),
         )
         assert not result.startswith("Error")
         assert "Terminvorschläge" in result  # German report for a German call
         assert len(calls["freebusy"]) == 1
         assert dialed[0]["language"] == "de"
-        assert dialed[0]["context"] == {"user_id": "u1", "channel": "telegram"}
+        assert dialed[0]["context"] == {
+            "user_id": "u1",
+            "channel": "telegram",
+            "pincer_user_id": "alice",
+            "session_key": "unified:alice",
+            "first_call_sid": "",
+            "call_kind": "appointment",
+        }
 
         task = scheduling.get_appointment("CA_appt_1")
         assert task is not None
         assert task.attempts == 1
         assert len(task.candidates) == 3
         assert task.topic == "Zahnreinigung"
+
+        # A redial reports to the same chat and names the first dial.
+        assert task.routing.first_call_sid == "CA_appt_1"
+        await scheduling._place_call(task, _settings())
+        assert dialed[1]["context"] == {**dialed[0]["context"], "first_call_sid": "CA_appt_1"}
 
 
 # ── T6.3: bounded in-call negotiation (channel level) ────────────────
@@ -334,6 +348,146 @@ class TestRetryPolicy:
         final = notifications[-1][2]
         assert "3" in final
         assert "Dienstag, 25.08.2026 um 14:00 Uhr" in final  # discussed slots reported
+
+
+class TestRedialReports:
+    """Issue #303: every attempt reports to the chat that asked, linked to the first dial."""
+
+    @pytest.fixture
+    async def reports(self, tmp_path, notifications):
+        from pincer.services.voice import CallsService
+        from pincer.voice import status_notify
+
+        status_notify._reset_for_tests()
+        status_notify.set_report_store(tmp_path / "pincer.db")
+        service = await CallsService.for_path(tmp_path / "pincer.db")
+
+        async def stored():
+            return await service.list_call_reports("alice", "web:alice")
+
+        yield stored
+        status_notify._reset_for_tests()
+
+    @staticmethod
+    def _web_task(first_call_sid: str = "", **overrides) -> AppointmentTask:
+        routing = CallRouting(pincer_user_id="alice", session_key="web:alice", first_call_sid=first_call_sid)
+        return _task(user_id="alice", channel="web", routing=routing, language="en", **overrides)
+
+    @staticmethod
+    async def _track(call_sid: str, first_call_sid: str = "") -> None:
+        from pincer.voice import status_notify
+
+        await status_notify.track_outbound_call(
+            call_sid,
+            "alice",
+            channel="web",
+            pincer_user_id="alice",
+            session_key="web:alice",
+            first_call_sid=first_call_sid,
+        )
+
+    async def test_a_missed_attempt_says_in_its_report_when_it_is_retried(self, reports, notifications, monkeypatch):
+        from datetime import UTC, datetime, timedelta
+
+        from pincer.voice import status_notify
+
+        monkeypatch.setattr(scheduling, "_schedule_redial", lambda *a, **kw: None)
+        await self._track("CA1")
+        scheduling.register_appointment("CA1", self._web_task(attempts=1))
+
+        before = datetime.now(UTC)
+        assert await scheduling.handle_call_not_connected("CA1", "no-answer", _settings())
+        await status_notify.finalize_report("CA1", "Couldn't reach them.", "no-answer")
+
+        (row,) = await reports()
+        assert "retrying in 30 min (attempt 2/3)" in row["report_text"]
+        assert datetime.fromisoformat(row["redial_at"]) - before >= timedelta(minutes=30)
+        assert notifications == [], "the notice is in the report, not a second message"
+
+    async def test_the_redial_time_is_stored_when_the_report_is_already_out(self, reports, notifications, monkeypatch):
+        from pincer.voice import status_notify
+
+        monkeypatch.setattr(scheduling, "_schedule_redial", lambda *a, **kw: None)
+        await self._track("CA1")
+        scheduling.register_appointment("CA1", self._web_task(attempts=1))
+        await status_notify.finalize_report("CA1", "Couldn't reach them.", "no-answer")
+
+        await scheduling.handle_call_not_connected("CA1", "no-answer", _settings())
+
+        (row,) = await reports()
+        assert row["redial_at"], "a redial is scheduled, so a further report is announced"
+        assert "retrying in 30 min" in notifications[-1][2]
+
+    async def test_the_last_attempt_announces_no_redial(self, reports, notifications):
+        from pincer.voice import status_notify
+
+        await self._track("CA3", first_call_sid="CA1")
+        scheduling.register_appointment("CA3", self._web_task(attempts=3, first_call_sid="CA1"))
+        await scheduling.handle_call_not_connected("CA3", "busy", _settings())
+        await status_notify.finalize_report("CA3", "Busy.", "busy")
+
+        (row,) = await reports()
+        assert "after 3 attempt(s)" in row["report_text"]
+        assert (row["first_call_sid"], row["redial_at"]) == ("CA1", None)
+
+    @pytest.mark.parametrize(
+        ("result", "reason"),
+        [("Error: quiet hours", "quiet hours"), (RuntimeError("database is locked"), "internal error")],
+        ids=["refused", "raised"],
+    )
+    async def test_a_failed_redial_is_reported_once_and_ends_the_wait(
+        self, reports, monkeypatch, tmp_path, result, reason
+    ):
+        from pincer.observability.bookings import booking_breakdown
+
+        async def unplaced(_task, _settings):
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        monkeypatch.setattr(scheduling, "_place_call", unplaced)
+        settings = _settings(db_path=str(tmp_path / "pincer.db"))
+        scheduling._schedule_redial(self._web_task(attempts=1, first_call_sid="CA1"), settings, delay_s=0)
+        await asyncio.gather(*scheduling._retry_tasks)
+
+        (row,) = await reports()
+        assert (row["report_outcome"], row["first_call_sid"], row["redial_at"]) == ("failed", "CA1", None)
+        assert reason in row["report_text"] and "Error" not in row["report_text"]
+        assert "database is locked" not in row["report_text"]
+        assert (await booking_breakdown(settings)).get("unreachable") == 1
+
+    async def test_a_ukrainian_call_is_given_up_on_in_ukrainian(self, notifications):
+        scheduling.register_appointment("CA_uk", _task(attempts=3, language="uk"))
+        await scheduling.handle_call_not_connected("CA_uk", "busy", _settings())
+        text = notifications[-1][2]
+        assert "Не вдалося додзвонитися до Dr. Müller, спроб: 3" in text
+        assert "вівторок, 25 серпня о 14:00" in text
+
+
+async def test_a_callee_answering_before_the_appointment_is_registered_gets_its_scope():
+    """The relay setup can beat make_phone_call's return: the pre-dial kind keeps
+    the call from being taken for a generic one with the owner's authority."""
+    from voice_harness.fake_engine import FakeVoiceEngine
+
+    from pincer.voice import status_notify
+    from pincer.voice.tool_policy import APPOINTMENT_CALL_TOOLS, META_CALL_KIND, META_PRINCIPAL, PRINCIPAL_REMOTE
+
+    status_notify._reset_for_tests()
+    status_notify.register_outbound_call("CA_fast", "u1", channel="telegram", pincer_user_id="alice")
+    settings = _settings()
+    engine = FakeVoiceEngine(settings)
+    channel = VoiceChannel(settings)
+    channel.set_engine(engine)
+    await channel.start(ScriptedHandler([]))
+    state = await engine.on_call_start("CA_fast", "+4930123456", CallDirection.OUTBOUND, language="de")
+    state.metadata[META_CALL_KIND] = "appointment"
+
+    gate = channel._create_tool_gate("CA_fast", state, channel._state_machines["CA_fast"])
+
+    assert state.metadata[META_PRINCIPAL] == PRINCIPAL_REMOTE
+    assert gate.allowed_tools == APPOINTMENT_CALL_TOOLS
+    await channel.stop()
+    status_notify._reset_for_tests()
 
 
 # ── T6.4: post-call executor ─────────────────────────────────────────

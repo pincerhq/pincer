@@ -57,7 +57,7 @@ class Rig:
         app.include_router(twilio_router)
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
-    async def dial(self, call_sid: str, *, language: str = "en") -> CallState:
+    async def dial(self, call_sid: str, *, language: str = "en", session_key: str = "") -> CallState:
         """Pre-register and promote, as `make_phone_call` does around the REST dial."""
 
         async def notifier(_user_id: str, _channel: str, text: str) -> bool:
@@ -66,7 +66,12 @@ class Rig:
 
         status_notify.set_status_notifier(notifier)
         status_notify.register_outbound_call(
-            call_sid, "user1", channel="telegram", target_number=TARGET, language=language
+            call_sid,
+            "user1",
+            channel="telegram",
+            target_number=TARGET,
+            language=language,
+            session_key=session_key,
         )
         briefing = CallBriefing(task="Ask whether the order shipped", language=language)
         pre_state = await self.engine.register_pending_outbound(briefing, TARGET, language=language)
@@ -857,3 +862,52 @@ async def test_the_channel_fallback_stores_the_same_outcome_as_the_pipeline(rig,
     row = await (await CallsService.for_path(rig.settings.db_path)).get_call_origin("CA_fb")
     assert row is not None
     assert row["report_outcome"] == outcome
+
+
+@pytest.mark.parametrize(
+    ("path", "fields", "reason"),
+    [
+        ("status", {"CallStatus": "no-answer"}, "no-answer"),
+        ("amd", {"AnsweredBy": "machine_end_beep"}, "voicemail"),
+    ],
+)
+async def test_a_missed_appointment_call_sends_one_report_with_the_retry(rig, monkeypatch, path, fields, reason):
+    """Issue #303: the retry notice is part of the attempt's report, on both webhooks."""
+    from pincer.voice import scheduling
+
+    scheduling._reset_for_tests()
+    rig.settings.voice_retry_attempts = 2
+    rig.settings.voice_retry_delay_min = 30
+    redials: list[Any] = []
+    monkeypatch.setattr(scheduling, "_schedule_redial", lambda task, *_a, **_kw: redials.append(task))
+    noted: list[tuple[str, str]] = []
+
+    async def reporter(_user: str, _channel: str, session_key: str, text: str) -> None:
+        noted.append((session_key, text))
+
+    status_notify.set_session_reporter(reporter)
+    rig.with_post_call()
+    await rig.dial("CA_appt", session_key="telegram:user1")
+    task = scheduling.AppointmentTask(
+        task_id="t1",
+        user_id="user1",
+        channel="telegram",
+        target_number=TARGET,
+        contact_name="Dr. Schmidt",
+        topic="checkup",
+        timeframe="",
+        duration_minutes=30,
+        language="en",
+        attempts=1,
+    )
+    scheduling.register_appointment("CA_appt", task)
+
+    await rig.post(path, CallSid="CA_appt", **fields)
+    await rig.settle()
+    await status_notify.drain()
+
+    assert len(rig.sent) == 1, rig.sent
+    ((session_key, note),) = noted
+    assert session_key == "telegram:user1" and note.endswith(rig.sent[0])
+    assert f"{reason} — retrying in 30 min (attempt 2/3)" in rig.sent[0]
+    assert redials == [task]

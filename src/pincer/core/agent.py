@@ -65,8 +65,8 @@ from pincer.tools.builtin.language_pref import TOOL_NAME as LANGUAGE_TOOL_NAME
 from pincer.tools.path_sandbox import SandboxDenied
 from pincer.utils.shield import shielded
 from pincer.voice.localtime import get_voice_timezone
+from pincer.voice.outbound import APPOINTMENT_TOOL_NAME, placed_call_sid
 from pincer.voice.outbound import TOOL_NAME as CALL_TOOL_NAME
-from pincer.voice.outbound import placed_call_sid
 from pincer.voice.truncation import TruncationAction, decide_voice_truncation
 
 # Signature: (tool_name, arguments, user_id, channel) -> outcome.
@@ -130,6 +130,8 @@ _RECENT_TOOL_MESSAGES = 20
 _SELECTION_EXTRA_CHARS = 500
 _LOAD_SKILL_TOOL = "load_skill"
 _CALL_TOOL = CALL_TOOL_NAME
+# The tools whose result names a call they placed
+_DIALING_TOOLS = frozenset({_CALL_TOOL, APPOINTMENT_TOOL_NAME})
 _MAX_SANITIZE_ATTEMPTS = 2
 # How many times a turn cuts its history in half and retries when the endpoint says it is too long
 _MAX_SHRINK_ATTEMPTS = 4
@@ -548,7 +550,7 @@ def _loaded_skill(tool_call: ToolCall, result: ToolResult) -> str | None:
 
 def _placed_call_sid(tool_name: str, result: ToolResult) -> str:
     """The SID of the call this tool result placed, or "" when none was."""
-    if tool_name != _CALL_TOOL or result.is_error:
+    if tool_name not in _DIALING_TOOLS or result.is_error:
         return ""
     return placed_call_sid(result.content)
 

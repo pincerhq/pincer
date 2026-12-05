@@ -211,6 +211,19 @@ for audit; extraction failure never blocks the report (basic summary fallback).
 - **Transcript on demand**: the `get_call_transcript` tool ("show me the transcript of the
   last call", `/transcript CAxxx`) returns the persisted transcript, PII-masked.
 
+The report also goes into the chat session that asked for the call, for `make_phone_call` and
+`schedule_appointment_call` alike, and web chat reads it from `GET /api/chat/call-reports`.
+An appointment call nobody answers is redialled (`PINCER_VOICE_RETRY_ATTEMPTS`,
+`PINCER_VOICE_RETRY_DELAY_MIN`), and every redial is a new call with its own report:
+
+- `first_call_sid` is the first dial's SID, the same on every report of the booking.
+- `redial_at` is when the next attempt is due; `null` means no further report is expected. It is best
+  effort: pending redials are kept in memory, so a restart drops them. The field turns `null` once the
+  attempt could no longer be ringing or talking (`PINCER_VOICE_MAX_CALL_DURATION` plus 10 minutes).
+- A redial that failed before it became a call (quiet hours, daily limit, a Twilio error) is reported
+  under an id of its own instead of a Twilio SID, and counts as an unreachable booking. Its outcome is
+  `failed`, or Twilio's status (`busy`, `no-answer`) for a call that was over before Twilio confirmed it.
+
 ### Live-PSTN release checklist (5 manual calls)
 
 CI runs the simulated 10-scenario suite in `tests/voice_harness/`. Before a

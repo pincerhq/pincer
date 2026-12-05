@@ -229,15 +229,35 @@ class CallOriginRepository(BaseRepository[CallOrigin, str]):
             )
         )
 
-    async def complete(self, call_sid: str, outcome: str, text: str, reported_at: str) -> int:
-        """Write the final report, only if none was written yet: 1 when this
-        call wrote it, 0 when it was already reported (or no row exists)."""
+    async def complete(
+        self, call_sid: str, outcome: str, text: str, reported_at: str, redial_at: str | None = None
+    ) -> int:
+        """Write the final report, only if none was written yet.
+
+        Args:
+            call_sid: The call.
+            outcome: The short outcome code.
+            text: The report as sent.
+            reported_at: Now, ISO.
+            redial_at: When the call is dialled again, ISO; None keeps what `set_redial_at` stored.
+
+        Returns:
+            1 when this call wrote it, 0 when it was already reported (or no row exists).
+        """
         stmt = (
             update(CallOrigin)
             .where(col(CallOrigin.call_sid) == call_sid, col(CallOrigin.reported_at).is_(None))
             .values(report_outcome=outcome, report_text=text, reported_at=reported_at)
         )
+        if redial_at:
+            stmt = stmt.values(redial_at=redial_at)
         return int((await self.session.exec(stmt)).rowcount)
+
+    async def set_redial_at(self, call_sid: str, redial_at: str) -> None:
+        """Store when the call is dialled again, whether or not its report is written yet."""
+        await self.session.exec(
+            update(CallOrigin).where(col(CallOrigin.call_sid) == call_sid).values(redial_at=redial_at)
+        )
 
     async def unreported_since(self, cutoff: str) -> Sequence[CallOrigin]:
         return await self.list(
