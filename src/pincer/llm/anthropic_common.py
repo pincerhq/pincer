@@ -16,11 +16,10 @@ from anthropic import AsyncAnthropic
 
 from pincer.exceptions import LLMError, LLMRateLimitError
 from pincer.llm.base import (
-    BaseLLMProvider,
     LLMMessage,
     LLMResponse,
     MessageRole,
-    RequestClients,
+    SDKClientProvider,
     StreamTurnEvent,
     ThinkingDrop,
     TokenCounts,
@@ -64,7 +63,7 @@ _COMPACTION_PARAMETER = {"compaction": {"type": "summarize"}}
 _TRANSIENT_ERROR_TYPES = frozenset({"overloaded_error", "api_error", "rate_limit_error"})
 
 
-class AnthropicCompatibleProvider(BaseLLMProvider):
+class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
     """Provider for any Anthropic-wire endpoint.
 
     `provider == "anthropic"` uses the well-known API (key + SDK default
@@ -87,8 +86,7 @@ class AnthropicCompatibleProvider(BaseLLMProvider):
             base_url = settings.anthropic_compatible_base_url
             model = settings.anthropic_compatible_model or settings.default_model
 
-        self._client = AsyncAnthropic(api_key=api_key, base_url=base_url, max_retries=2)
-        self._request_clients = RequestClients[AsyncAnthropic]()
+        self._set_client(AsyncAnthropic(api_key=api_key, base_url=base_url, max_retries=2))
         self._default_model = model
         self._default_max_tokens = settings.max_tokens
         self._default_temperature = settings.temperature
@@ -303,14 +301,11 @@ class AnthropicCompatibleProvider(BaseLLMProvider):
             result.output_tokens = billed["output_tokens"]
         return result
 
-    async def close(self) -> None:
-        await self._client.close()
-
     # ── Internal ─────────────────────────────────────────
 
     def _messages_api(self, kwargs: dict[str, Any]) -> Any:
         """The SDK's Messages namespace for a request: the beta one when it carries betas."""
-        client = self._request_clients.pick(self._client)
+        client = self._request_client()
         return client.beta.messages if "betas" in kwargs else client.messages
 
     async def _call_with_retry(self, kwargs: dict[str, Any]) -> Message:

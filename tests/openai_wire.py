@@ -32,6 +32,8 @@ from pincer.llm.base import (
 from pincer.llm.openai_common import OpenAICompatibleProvider
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pincer.config import Settings
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -47,6 +49,19 @@ PNG_1X1 = base64.b64decode(
 
 
 # ── Scripted replies ─────────────────────────────────────────────────────────
+
+
+def serve_openai(
+    provider: OpenAICompatibleProvider,
+    handle: Callable[[httpx.Request], httpx.Response] | httpx.MockTransport,
+    **options: Any,
+) -> None:
+    """Send ``provider``'s requests to ``handle`` from now on: a new SDK client over a mock
+    transport, with ``options`` (``api_key`` "sk-test" unless given). The provider's previous
+    client is not closed: close it first if it was used."""
+    transport = handle if isinstance(handle, httpx.MockTransport) else httpx.MockTransport(handle)
+    options.setdefault("api_key", "sk-test")
+    provider._set_client(AsyncOpenAI(http_client=httpx.AsyncClient(transport=transport), **options))
 
 
 def reasoning_item(item_id: str = "rs_1", encrypted: str = "ENC-1") -> dict[str, Any]:
@@ -465,12 +480,7 @@ class ScriptedOpenAI:
         self.provider = OpenAICompatibleProvider(settings, provider)
         url = base_url if base_url is not None else str(self.provider._client.base_url)
         # No SDK retries: a test sees the provider's own handling of a 429
-        self.provider._client = AsyncOpenAI(
-            api_key=self.provider._client.api_key,
-            base_url=url,
-            max_retries=0,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._serve)),
-        )
+        serve_openai(self.provider, self._serve, api_key=self.provider._client.api_key, base_url=url, max_retries=0)
 
     async def _serve(self, request: httpx.Request) -> httpx.Response:
         """`_handle`, then a held `Compaction` reply waits for its gate."""
@@ -647,11 +657,7 @@ async def golden_chat_request(
         return httpx.Response(200, json=completion_body("ok", model=spec["model"]))
 
     llm = OpenAICompatibleProvider(pinned, provider)
-    llm._client = AsyncOpenAI(
-        api_key="sk-test",
-        base_url="http://127.0.0.1:8000/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
-    )
+    serve_openai(llm, handle, base_url="http://127.0.0.1:8000/v1")
     with prompt_cache_session(lambda: GOLDEN_CACHE_KEY):
         if stream:
             [e async for e in llm.stream_turn(golden_messages(), tools=GOLDEN_TOOLS, system="You are Pincer.")]

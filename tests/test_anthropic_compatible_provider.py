@@ -312,7 +312,6 @@ async def test_complete_accepts_max_tokens_the_sdk_refuses_to_send_unstreamed(an
     import json
 
     import httpx
-    from anthropic import AsyncAnthropic
 
     from pincer.llm.anthropic_common import AnthropicCompatibleProvider
 
@@ -349,9 +348,7 @@ async def test_complete_accepts_max_tokens_the_sdk_refuses_to_send_unstreamed(an
 
     provider = AnthropicCompatibleProvider(anthropic_settings, "anthropic")
     await provider._client.close()
-    provider._client = AsyncAnthropic(
-        api_key="sk-ant-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    )
+    sse.serve_anthropic(provider, handler)
 
     result = await provider.complete([LLMMessage(role=MessageRole.USER, content="hi")], max_tokens=32768)
     await provider.close()
@@ -586,7 +583,7 @@ class TestTemperatureByModel:
         stream_cm.__aenter__ = AsyncMock(return_value=stream)
         stream_cm.__aexit__ = AsyncMock(return_value=False)
 
-        provider._client = MagicMock()
+        provider._set_client(MagicMock())
         provider._client.messages.stream = MagicMock(return_value=stream_cm)
         provider._client.beta.messages.stream = provider._client.messages.stream  # a thinking model goes beta
         return provider

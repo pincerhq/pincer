@@ -159,14 +159,16 @@ its user message included.
 | Normal turn | `200 {reply, cost_usd, model, call_sids}` | `chunk`… then `done {text, cost_usd}` |
 | Budget reached | `402`, `detail` = the warning | one `error {message, cost_usd}` |
 | Budget can't be read, before or during the turn | `503`, `detail` = the warning | one `error {message, cost_usd}` |
-| Stopped by either, after the turn placed a call | `200 {reply, budget_warning, cost_usd, model, call_sids}` | `done {text, cost_usd, budget_warning}` |
+| Stopped by either, after the turn placed a call | `200 {reply, budget_warning?, cost_usd, model, call_sids}` | `done {text, cost_usd, budget_warning?}` |
 
 - `cost_usd` is the turn's recorded LLM spend, in dollars.
 - A turn that placed a call still answers `200` / `done`, so the client keeps
   waiting for the call's report. In that case:
-  - `reply` / `text` is what the model wrote in that turn, or the warning when
-    it wrote nothing;
-  - `budget_warning` always holds the warning.
+  - when the model wrote something in that turn, `reply` / `text` is that text
+    and `budget_warning` holds the warning;
+  - when it wrote nothing (blank text counts as nothing), `reply` / `text` is
+    the warning and `budget_warning` is absent, so the warning shows once.
+    No other field marks this reply as a budget stop.
 - `budget_warning` is absent on a normal turn.
 
 ---

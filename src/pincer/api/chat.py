@@ -253,6 +253,16 @@ def _clipped(text: str) -> str:
     return line if len(line) <= _TITLE_CHARS else line[: _TITLE_CHARS - 1].rstrip() + "…"
 
 
+def _budget_stop_reply(key: str, turn_text: str, warning: str) -> dict[str, str]:
+    """The reply of a turn the budget stopped after it placed a call, under ``key``: the turn's own
+    words with the warning beside them in ``budget_warning``. A turn that wrote nothing (blank
+    counts as nothing: it only dialled) replies with the warning alone, so a client shows it once
+    and never an empty bubble."""
+    if turn_text.strip():
+        return {key: turn_text, "budget_warning": warning}
+    return {key: warning}
+
+
 def _get_agent(request: Request) -> Agent:
     agent: Agent | None = getattr(request.app.state, "agent", None)
     if agent is None:
@@ -294,11 +304,9 @@ async def post_message(
         # waiting for that call's report.
         raise HTTPException(503 if resp.budget_check_failed else 402, resp.text)
     if resp.budget_reached or resp.budget_check_failed:
-        # As the stream's `done`: the reply is the model's own text, the warning beside it. A
-        # turn that wrote nothing (it only dialled) replies with the warning: never an empty bubble.
+        # The same reply as the stream's `done`: the turn's words and the warning, apart
         return {
-            "reply": resp.turn_text or resp.text,
-            "budget_warning": resp.text,
+            **_budget_stop_reply("reply", resp.turn_text, resp.text),
             "cost_usd": resp.cost_usd,
             "model": resp.model,
             "call_sids": resp.call_sids,
@@ -359,10 +367,8 @@ async def post_stream(
                                 # 200, so the client keeps waiting for that call's report.
                                 await queue.put(("error", {"message": chunk.content, "cost_usd": chunk.cost_usd}))
                             elif chunk.budget_reached or chunk.budget_check_failed:
-                                # `text` stays what was streamed, so a client that shows it keeps
-                                # the turn's words; the warning comes beside it
-                                stopped = {"text": chunk.turn_text or chunk.content, "cost_usd": chunk.cost_usd}
-                                await queue.put(("done", {**stopped, "budget_warning": chunk.content}))
+                                stopped = _budget_stop_reply("text", chunk.turn_text, chunk.content)
+                                await queue.put(("done", {**stopped, "cost_usd": chunk.cost_usd}))
                             else:
                                 await queue.put(("done", {"text": chunk.content, "cost_usd": chunk.cost_usd}))
             except BudgetCheckFailedError as e:

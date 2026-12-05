@@ -335,12 +335,9 @@ async def test_a_chat_message_that_placed_a_call_before_the_budget_stop_answers_
 
     assert response.status_code == 200
     body = response.json()
-    # The model wrote nothing, so the reply falls back to the warning, which also has its own field
-    assert (body["reply"], body["budget_warning"], body["call_sids"]) == (
-        _budget_text(0.01),
-        _budget_text(0.01),
-        ["CA9"],
-    )
+    # The model wrote nothing, so the reply is the warning, given once
+    assert "budget_warning" not in body
+    assert (body["reply"], body["call_sids"]) == (_budget_text(0.01), ["CA9"])
 
 
 async def test_a_web_chat_turn_with_spend_at_the_budget_makes_no_llm_call(  # type: ignore[no-untyped-def]
@@ -936,11 +933,8 @@ async def test_a_web_chat_turn_that_placed_a_call_before_the_budget_stop_ends_wi
         ("tool", {"phase": "done", "name": "make_phone_call", "call_sid": "CA9"}),
         (
             "done",
-            {
-                "text": _budget_text(_CALL_COST),  # nothing was streamed: the warning, not an empty message
-                "cost_usd": pytest.approx(_CALL_COST),
-                "budget_warning": _budget_text(_CALL_COST),
-            },
+            # Nothing was streamed: the warning, given once, not an empty message
+            {"text": _budget_text(_CALL_COST), "cost_usd": pytest.approx(_CALL_COST)},
         ),
     ]
     assert len(llm.streams) == 1
@@ -1028,7 +1022,7 @@ async def test_a_web_chat_turn_that_loses_the_budget_after_a_dial_ends_with_done
         ("tool", {"phase": "done", "name": "make_phone_call", "call_sid": "CA9"}),
         (
             "done",
-            {"text": _CHECK_FAILED_TEXT, "cost_usd": pytest.approx(_CALL_COST), "budget_warning": _CHECK_FAILED_TEXT},
+            {"text": _CHECK_FAILED_TEXT, "cost_usd": pytest.approx(_CALL_COST)},
         ),
     ]
     assert len(llm.streams) == 1
@@ -1108,14 +1102,28 @@ async def test_a_headless_run_that_loses_the_budget_mid_way_stops_before_its_nex
 
 
 @pytest.mark.parametrize("endpoint", ["message", "stream"])
-async def test_a_budget_stop_after_a_call_returns_the_turn_s_text_and_the_warning_apart(  # type: ignore[no-untyped-def]
-    endpoint, tmp_path, budgeted, session_manager
+@pytest.mark.parametrize(
+    ("wrote", "reply"),
+    [
+        pytest.param(
+            "Calling Bob now.",
+            {"text": "Calling Bob now.", "budget_warning": _budget_text(_CALL_COST)},
+            id="text",
+        ),
+        # Blank text is no reply: the warning stands in for it, with no `budget_warning` repeating it
+        pytest.param("\n\n", {"text": _budget_text(_CALL_COST)}, id="blank"),
+    ],
+)
+async def test_a_budget_stop_after_a_call_shows_the_warning_once(  # type: ignore[no-untyped-def]
+    endpoint, wrote, reply, tmp_path, budgeted, session_manager
 ) -> None:
     """A client that shows `done.text` (or `reply`) keeps "Calling Bob now.", and gets the warning
-    beside it, the same on both endpoints (PR #366 review)."""
+    beside it, the same on both endpoints (PR #366 review); a turn that wrote only blank text gets
+    the warning as its text, given once (issue #372). `POST /message` drops a blank step's text
+    before it gets here; the stream carries it."""
     settings, tracker = await budgeted(_CALL_COST)  # the dialling request crosses it
     calling = LLMResponse(
-        content="Calling Bob now.",
+        content=wrote,
         tool_calls=_dial_call(),
         request_model=_MODEL,
         stop_reason="tool_use",
@@ -1128,21 +1136,12 @@ async def test_a_budget_stop_after_a_call_returns_the_turn_s_text_and_the_warnin
         response = await _post_message(agent, "call Bob")
         assert response.status_code == 200
         body = response.json()
-        assert (body["reply"], body["budget_warning"], body["call_sids"]) == (
-            "Calling Bob now.",
-            _budget_text(_CALL_COST),
-            ["CA9"],
-        )
+        assert body.pop("call_sids") == ["CA9"]
+        del body["cost_usd"], body["model"]
+        assert body == {("reply" if key == "text" else key): value for key, value in reply.items()}
     else:
         events = await _web_chat(agent, "call Bob")
-        assert events[-1] == (
-            "done",
-            {
-                "text": "Calling Bob now.",
-                "cost_usd": pytest.approx(_CALL_COST),
-                "budget_warning": _budget_text(_CALL_COST),
-            },
-        )
+        assert events[-1] == ("done", {**reply, "cost_usd": pytest.approx(_CALL_COST)})
 
 
 class _RecordingSelector:
