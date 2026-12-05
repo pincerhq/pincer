@@ -134,7 +134,8 @@ class LLMSettings(BaseModel):
     )
     anthropic_compatible_base_url: str = Field(default="", description="Anthropic-wire compatible endpoint base URL")
     anthropic_compatible_api_key: SecretStr = Field(
-        default=SecretStr(""), description="Anthropic-wire compatible endpoint API key (optional)"
+        default=SecretStr(""),
+        description="Anthropic-wire compatible endpoint API key (optional), sent as `Authorization: Bearer`",
     )
     anthropic_compatible_model: str = Field(
         default="", description="Model for the Anthropic-wire compatible endpoint (defaults to default_model)"
@@ -180,7 +181,13 @@ class LLMSettings(BaseModel):
         "1 hour, the conversation automatically for 5 minutes (issue #357). False sends no cache breakpoint.",
     )
     max_tokens: int = Field(default=8192, ge=1, le=128000)
-    temperature: float = Field(default=0.5, ge=0.0, le=2.0)
+    temperature: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=2.0,
+        description="Sampling temperature for OpenAI-wire models that take one. Never sent to Claude: the Anthropic "
+        "API rejects it on every model",
+    )
     reasoning_effort: ReasoningEffort = Field(
         default="",
         description="Effort for every request ('' = the model's default). Translated per model: stepped down "

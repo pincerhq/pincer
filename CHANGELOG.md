@@ -182,6 +182,29 @@ Always on, without setting anything:
   without Telegram, WhatsApp or Teams, tools that need approval ran without
   asking.
 
+#### BREAKING: `anthropic` 2.x SDK: no temperature on Claude, keys sent as a bearer token
+
+- Pincer now runs on `anthropic` 2.17 (was 0.97). Its HTTP layer is `httpx2` and it
+  sends API version `2026-10-21`; no setting changes.
+- `PINCER_TEMPERATURE` no longer applies to Claude, on any model, for the built-in
+  `anthropic` provider and for an Anthropic-compatible endpoint alike: the new API
+  version answers 400 to a request that carries one. Callers that pass a temperature
+  (the history summary, voice) are unchanged; the Anthropic provider drops it. The
+  setting still applies to OpenAI-wire models, under the same per-model rules.
+  Summaries by `claude-haiku-4-5` were written at 0.3 and now use the model's default.
+- API keys go out as `Authorization: Bearer <key>`, not `X-Api-Key`. This covers
+  `PINCER_ANTHROPIC_API_KEY` and `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` (an endpoint with no
+  key set gets the placeholder `none` as its bearer token). A compatible endpoint or gateway that reads
+  only `X-Api-Key` rejects Pincer's requests; pass one live request to each Anthropic-compatible
+  endpoint after upgrading.
+- Requests that use an Anthropic beta (thinking binding, server compaction) no longer carry `?beta=true` in
+  the URL: the 2.x SDK sends the `anthropic-beta` header alone. Three tests that asserted the
+  parameter absent (a request without a beta) now check the header only.
+- Pincer keeps the SDK's own OpenTelemetry tracing off, so enabling the `telemetry` extra
+  does not add SDK spans or a `traceparent` header to Anthropic requests (today's behaviour).
+  Turning it on is a later opt-in.
+- Not yet verified against the live API; the live smoke check runs before this release is merged.
+
 #### One definition of the session key format (#277)
 
 Internal only: stored keys and the API do not change.

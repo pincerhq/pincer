@@ -746,7 +746,7 @@ All variables use `PINCER_` prefix.
 | `PINCER_PROMPT_CACHE_KEY_PROVIDERS` | `openai,azure,azure-openai` | Comma-separated OpenAI-wire providers sent a per-conversation `prompt_cache_key`; other endpoints may reject the unknown field. A keyless endpoint never gets one |
 | `PINCER_ANTHROPIC_COMPATIBLE_PROVIDER` | | Name for an Anthropic-wire endpoint |
 | `PINCER_ANTHROPIC_COMPATIBLE_BASE_URL` | | Base URL for that endpoint |
-| `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` | | Optional key for that endpoint |
+| `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` | | Optional key for that endpoint, sent as `Authorization: Bearer` (not `X-Api-Key`) |
 | `PINCER_ANTHROPIC_COMPATIBLE_MODEL` | | Model for that endpoint |
 | `PINCER_SUMMARY_PROVIDER` | primary | Pool provider that writes history compaction summaries |
 

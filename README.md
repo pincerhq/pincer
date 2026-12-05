@@ -505,7 +505,7 @@ PINCER_OPENAI_COMPATIBLE_PROVIDER=grok
 PINCER_OPENAI_COMPATIBLE_BASE_URL=https://api.x.ai/v1
 PINCER_OPENAI_COMPATIBLE_API_KEY=xai-...
 PINCER_OPENAI_COMPATIBLE_MODEL=grok-3
-# Anthropic-wire compatible failover (proxy/gateway)
+# Anthropic-wire compatible failover (proxy/gateway); the key is sent as `Authorization: Bearer`
 PINCER_ANTHROPIC_COMPATIBLE_PROVIDER=my-claude
 PINCER_ANTHROPIC_COMPATIBLE_BASE_URL=https://your-proxy/v1
 PINCER_ANTHROPIC_COMPATIBLE_API_KEY=...
