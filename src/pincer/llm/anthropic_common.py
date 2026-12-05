@@ -42,7 +42,7 @@ from pincer.llm.model_params import ReasoningWire, resolve_and_warn, takes_tool_
 from pincer.llm.replay import replayable_raw, wire_tag
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterable
 
     import httpx2
     from anthropic.types import Message, Usage
@@ -69,6 +69,10 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 _COMPACTION_PARAMETER = {"compaction": {"type": "summarize"}}
 # Error types worth asking again whatever the HTTP status they arrive with (issue #371)
 _TRANSIENT_ERROR_TYPES = frozenset({"overloaded_error", "api_error", "rate_limit_error"})
+# A converted message's private tag in deferred mode: the tools its source message surfaced. It rides through the
+# validator (a dropped message takes it along, a merge unions it) and `_place_additions` turns it into a system
+# message after the merged run; it never reaches a request body.
+_SURFACED = "_surfaced"
 
 
 def _origin(url: str) -> tuple[str, str, int | None]:
@@ -410,19 +414,18 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         was produced by this provider and model (see `llm.replay`); any other is rebuilt from its
         text and tool calls.
 
-        In deferred mode (`deferrable` is the set of tools declared deferred) the tools a message surfaced
-        (`LLMMessage.tool_additions`) follow it as one system-role message of `tool_addition` blocks, in
-        place on every request. In list mode (`None`) the records are not sent.
+        In deferred mode (`deferrable` is the set of tools declared deferred) the tools the messages surfaced
+        (`LLMMessage.tool_additions`) follow the run of user messages that holds them as one system-role message
+        of `tool_addition` blocks, in place on every request: after the merged run, so a system message is only
+        ever followed by an assistant message or by nothing (see `_place_additions`). In list mode (`None`) the
+        records are not sent.
         """
         wire = wire_tag(self._provider_name, model)
         result: list[dict[str, Any]] = []
-        pending: dict[str, Any] | None = None  # the addition of the message converted last
+        carried: list[str] = []  # the tools the message converted last surfaced
         for msg in messages:
-            if pending is not None:
-                result.append(pending)
-                pending = None
-            if deferrable is not None:
-                pending = _addition_message(msg, deferrable)
+            _tag_last(result, carried)
+            carried = list(msg.tool_additions) if deferrable is not None else []
             if msg.role == MessageRole.SYSTEM:
                 # A server compaction's block goes back as the API returned it, as an assistant message of
                 # its own, while this wire produced it, and only as the first message of the request: the
@@ -495,9 +498,8 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             else:
                 result.append({"role": msg.role.value, "content": msg.content})
 
-        if pending is not None:
-            result.append(pending)
-        return self._validate_api_messages(result)
+        _tag_last(result, carried)
+        return _place_additions(self._validate_api_messages(result), deferrable)
 
     @staticmethod
     def _validate_api_messages(
@@ -586,6 +588,8 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                     merged[-1] = {**prev, "content": [{"type": "text", "text": prev_content}] + cur_content}
                 elif isinstance(prev_content, list) and isinstance(cur_content, str):
                     merged[-1] = {**prev, "content": prev_content + [{"type": "text", "text": cur_content}]}
+                if surfaced := [*prev.get(_SURFACED, []), *msg.get(_SURFACED, [])]:
+                    merged[-1] = {**merged[-1], _SURFACED: surfaced}
             else:
                 merged.append(msg)
 
@@ -641,14 +645,39 @@ def _declared(plan: ToolPlan) -> list[dict[str, Any]]:
     return [tool if tool["name"] in plan.core else {**tool, "defer_loading": True} for tool in plan.registry]
 
 
-def _addition_message(message: LLMMessage, deferrable: frozenset[str]) -> dict[str, Any] | None:
-    """The system message that surfaces the tools `message` records, or None when none of them can be: a tool
-    appears once, in the record's order, and only if it is declared deferred in this request (a core tool is
-    already in front of the model, and the API answers 400 to a reference to a tool it was not given)."""
-    names = [name for name in dict.fromkeys(message.tool_additions) if name in deferrable]
-    if not names:
+def _tag_last(converted: list[dict[str, Any]], surfaced: list[str]) -> None:
+    """Tag the message converted last with the tools its source message surfaced (each message converts to
+    exactly one dict)."""
+    if surfaced and converted:
+        converted[-1] = {**converted[-1], _SURFACED: surfaced}
+
+
+def _place_additions(messages: list[dict[str, Any]], deferrable: frozenset[str] | None) -> list[dict[str, Any]]:
+    """The validated messages without their tags, each run of user messages followed by one system message that
+    surfaces what the run's messages recorded (`_addition_message`).
+
+    The validator has merged every run by now, so a system message lands only where an assistant message or
+    the end of the request comes next, which is the one place the API takes it. A tag on a message that goes
+    out as an assistant (a compaction block) is dropped: a system message after it would face a user turn."""
+    placed: list[dict[str, Any]] = []
+    for message in messages:
+        names = message.get(_SURFACED, [])
+        if _SURFACED in message:
+            message = {key: value for key, value in message.items() if key != _SURFACED}
+        placed.append(message)
+        if deferrable is not None and message["role"] == "user" and (surfaced := _addition_message(names, deferrable)):
+            placed.append(surfaced)
+    return placed
+
+
+def _addition_message(names: Iterable[str], deferrable: frozenset[str]) -> dict[str, Any] | None:
+    """The system message that surfaces `names`, or None when none of them can be: a tool appears once, in
+    the order given, and only if it is declared deferred in this request (a core tool is already in front of
+    the model, and the API answers 400 to a reference to a tool it was not given)."""
+    declared = [name for name in dict.fromkeys(names) if name in deferrable]
+    if not declared:
         return None
-    blocks = [{"type": "tool_addition", "tool": {"type": "tool_reference", "name": name}} for name in names]
+    blocks = [{"type": "tool_addition", "tool": {"type": "tool_reference", "name": name}} for name in declared]
     return {"role": "system", "content": blocks}
 
 

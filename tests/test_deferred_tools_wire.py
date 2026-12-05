@@ -15,7 +15,16 @@ import pytest
 from anthropic_sse import ScriptedAnthropic, text
 from openai_wire import ScriptedOpenAI, chat_completions_settings
 
-from pincer.llm.base import BaseLLMProvider, LLMMessage, LLMResponse, MessageRole, StreamTurnEvent, ToolPlan
+from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+from pincer.llm.base import (
+    BaseLLMProvider,
+    LLMMessage,
+    LLMResponse,
+    MessageRole,
+    StreamTurnEvent,
+    ToolCall,
+    ToolPlan,
+)
 
 SONNET = "claude-sonnet-5-5"
 DEFAULT_TOOL = "t0"
@@ -313,3 +322,170 @@ async def test_the_router_answers_for_its_primary_and_hands_the_plan_to_whoever_
     # a provider that never heard of plans is not given the keyword
     assert "tool_plan" not in complete_without
     assert "tool_plan" not in stream_without
+
+
+# ── Placement: a system message follows a whole run of user messages (slice 7b) ─────────────────────────────
+#
+# The API takes a mid-conversation system message only as the last entry or before an assistant turn. The
+# converter merges consecutive same-role messages, so a record is rendered after the MERGED run, never after
+# the message that carries it.
+
+
+async def test_an_unanswered_user_message_is_merged_with_the_next_and_the_addition_follows_both(settings):
+    llm = await ask(settings, [user("first, never answered", "t5"), user("second")])
+
+    [request] = llm.requests
+    assert request["messages"] == [
+        {"role": "user", "content": "first, never answered\nsecond"},
+        addition("t5"),
+    ]
+
+
+async def test_every_record_of_a_run_is_surfaced_by_one_message_after_the_run(settings):
+    llm = await ask(settings, [user("a", "t5"), user("b", "t6", "t5"), user("c")])
+
+    [request] = llm.requests
+    assert request["messages"] == [{"role": "user", "content": "a\nb\nc"}, addition("t5", "t6")]
+
+
+async def test_a_request_that_ends_in_a_user_run_gets_the_addition_last(settings):
+    reply = LLMMessage(role=MessageRole.ASSISTANT, content="Reply 1")
+    llm = await ask(settings, [user("alpha", "t5"), reply, user("beta", "t8"), user("gamma")])
+
+    [request] = llm.requests
+    assert roles(request) == ["user", "system", "assistant", "user", "system"]
+    assert request["messages"][-1] == addition("t8")
+
+
+def _call(*ids: str) -> LLMMessage:
+    return LLMMessage(
+        role=MessageRole.ASSISTANT, content="", tool_calls=[ToolCall(id=i, name="t1", arguments={}) for i in ids]
+    )
+
+
+def _result(call_id: str, *surfaced: str) -> LLMMessage:
+    return LLMMessage(
+        role=MessageRole.TOOL_RESULT, content=f"result {call_id}", tool_call_id=call_id, tool_additions=list(surfaced)
+    )
+
+
+@pytest.mark.parametrize("carrier", [0, 1, 2], ids=["first result", "middle result", "last result"])
+async def test_parallel_tool_results_are_followed_by_one_addition_whichever_carries_the_record(settings, carrier):
+    records = [["t5"] if i == carrier else [] for i in range(3)]
+    results = [_result(f"c{i}", *records[i]) for i in range(3)]
+    llm = await ask(settings, [user("alpha"), _call("c0", "c1", "c2"), *results])
+
+    [request] = llm.requests
+    assert roles(request) == ["user", "assistant", "user", "system"]
+    assert [b["tool_use_id"] for b in request["messages"][2]["content"]] == ["c0", "c1", "c2"]  # one merged message
+    assert request["messages"][-1] == addition("t5")
+
+
+async def test_a_record_of_a_message_the_validator_strips_goes_with_it(settings):
+    """An orphan tool result (no call before it) is stripped; the survivor's record stays, the orphan's is gone."""
+    reply = LLMMessage(role=MessageRole.ASSISTANT, content="hi")
+    llm = await ask(settings, [user("alpha", "t5"), _result("zz", "t6"), reply, user("beta")])
+
+    [request] = llm.requests
+    assert roles(request) == ["user", "system", "assistant", "user"]
+    assert request["messages"][1] == addition("t5")  # t6 sat on the stripped result and is not named
+
+
+async def test_an_unanswered_call_the_validator_drops_leaves_the_addition_after_the_merged_run(settings):
+    llm = await ask(settings, [user("alpha", "t5"), _call("c0"), user("beta")])
+
+    [request] = llm.requests
+    assert request["messages"] == [{"role": "user", "content": "alpha\nbeta"}, addition("t5")]
+
+
+async def test_a_record_on_a_compaction_block_is_not_rendered(settings):
+    block = LLMMessage(
+        role=MessageRole.SYSTEM,
+        content="summary",
+        raw=[{"type": "compaction", "content": "summary"}],
+        wire=f"anthropic:{SONNET}",
+        tool_additions=["t6"],
+    )
+    llm = await ask(settings, [block, user("alpha", "t5")])
+
+    [request] = llm.requests
+    assert request["messages"][0]["role"] == "assistant"  # precondition: the block went out as the first message
+    assert roles(request) == ["assistant", "user", "system"]
+    assert request["messages"][-1] == addition("t5")
+
+
+def _reply(words: str = "ok") -> LLMMessage:
+    return LLMMessage(role=MessageRole.ASSISTANT, content=words)
+
+
+def _compaction_block() -> LLMMessage:
+    return LLMMessage(
+        role=MessageRole.SYSTEM,
+        content="summary",
+        raw=[{"type": "compaction", "content": "s"}],
+        wire=f"anthropic:{SONNET}",
+    )
+
+
+# (label, history, the roles of the request): every shape a history can take around a record
+SHAPES = [
+    ("unanswered user then user", [user("a", "t5"), user("b")], ["user", "system"]),
+    ("healthy turns", [user("a", "t5"), _reply(), user("b")], ["user", "system", "assistant", "user"]),
+    ("ends in a user run", [user("a"), _reply(), user("b", "t5")], ["user", "assistant", "user", "system"]),
+    (
+        "compaction block first",
+        [_compaction_block(), user("a", "t5"), _reply(), user("b")],
+        ["assistant", "user", "system", "assistant", "user"],
+    ),
+    ("unanswered call dropped", [user("a", "t5"), _call("c0"), user("b")], ["user", "system"]),
+    (
+        "parallel results",
+        [user("a"), _call("c0", "c1"), _result("c0", "t5"), _result("c1")],
+        ["user", "assistant", "user", "system"],
+    ),
+    (
+        "orphan result",
+        [user("a", "t5"), _result("zz", "t6"), _reply(), user("b")],
+        ["user", "system", "assistant", "user"],
+    ),
+    (
+        "tool step, reply, next user",
+        [user("a"), _call("c0"), _result("c0", "t5"), _reply(), user("b")],
+        ["user", "assistant", "user", "system", "assistant", "user"],
+    ),
+    (
+        "tool step, cancelled, next user",
+        [user("a"), _call("c0"), _result("c0", "t5"), user("b")],
+        ["user", "assistant", "user", "system"],
+    ),
+    ("view cut to start at an assistant", [_reply("x"), user("b", "t5")], ["user", "assistant", "user", "system"]),
+]
+
+
+@pytest.mark.parametrize(("history", "expected"), [pytest.param(h, r, id=label) for label, h, r in SHAPES])
+def test_a_system_message_is_only_ever_followed_by_an_assistant_or_nothing(settings, history, expected):
+    provider = AnthropicCompatibleProvider(settings, "anthropic")
+    deferrable = frozenset(n for n in NAMES if n not in CORE)
+
+    out = provider._convert_messages(history, SONNET, deferrable)
+
+    assert [m["role"] for m in out] == expected
+    followers = [out[i + 1]["role"] for i, m in enumerate(out[:-1]) if m["role"] == "system"]
+    assert all(role == "assistant" for role in followers)  # the API rule, whatever the shape
+    surfaced = [b["tool"]["name"] for m in out if m["role"] == "system" for b in m["content"]]
+    assert surfaced == ["t5"]  # the carrier's tool, once; never the stripped orphan's t6
+    assert "_surfaced" not in json.dumps(out)
+
+
+@pytest.mark.parametrize("deferrable", [frozenset({"t5"}), None], ids=["deferred", "list mode"])
+def test_no_caller_of_the_converter_ever_sees_the_private_tag(settings, deferrable):
+    provider = AnthropicCompatibleProvider(settings, "anthropic")
+    history = [user("a", "t5"), user("b", "t5"), _call("c0"), _result("c0", "t5"), user("c")]
+
+    assert "_surfaced" not in json.dumps(provider._convert_messages(history, SONNET, deferrable))
+    # the request bodies of complete, stream_turn and compact all come from `_build_kwargs`
+    plan = PLAN if deferrable is not None else None
+    for tool_plan in (plan, None):
+        body = provider._build_kwargs(history, KEPT, SONNET, None, "sys", tool_plan=tool_plan)
+        assert "_surfaced" not in json.dumps(body)
+    assert "_surfaced" not in json.dumps(provider._validate_api_messages([{"role": "user", "content": "x"}]))
