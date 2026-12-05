@@ -184,7 +184,7 @@ class ToolSelector:
             self._last_fallback = None
         else:
             self._log_fallback(fallback, [s["name"] for s in schemas if s["name"] not in chosen], len(schemas))
-        previous = {n for n in kept if n in registered}
+        previous = set(kept)
         return Selection(selected, [s["name"] for s in selected if s["name"] not in previous])
 
     # ── Selection ─────────────────────────────────────────
