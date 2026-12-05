@@ -13,9 +13,8 @@ from typing import Any
 
 import httpx
 import pytest
-from anthropic import AsyncAnthropic
-from anthropic_sse import ScriptedAnthropic, text, thinking, tool_use
-from openai import AsyncOpenAI
+from anthropic_sse import ScriptedAnthropic, serve_anthropic, text, thinking, tool_use
+from openai_wire import serve_openai
 
 from pincer.config import Settings
 from pincer.llm.openai_common import OpenAICompatibleProvider
@@ -92,9 +91,7 @@ class ScriptedOpenAI:
         self.requests: list[dict[str, Any]] = []
         field = "openai_model" if name == "openai" else "openai_compatible_model"
         self.provider = OpenAICompatibleProvider(settings.model_copy(update={field: model}), name)
-        self.provider._set_client(
-            AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._handle)))
-        )
+        serve_openai(self.provider, self._handle)
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(json.loads(request.content))
@@ -118,14 +115,10 @@ class FakeBuild:
         if provider in ("openai", settings.openai_compatible_provider):
             openai_fake = ScriptedOpenAI(settings, provider, model, self._scripts.get(key, []))
             self.fakes[key] = openai_fake
-            openai_fake.provider._set_client(
-                AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=self._ordered(openai_fake)))
-            )
+            serve_openai(openai_fake.provider, self._ordered(openai_fake))
             return openai_fake.provider
         fake = ScriptedAnthropic(settings, self._scripts.get(key, []))
-        fake.provider._set_client(
-            AsyncAnthropic(api_key="sk-ant-test", http_client=httpx.AsyncClient(transport=self._ordered(fake)))
-        )
+        serve_anthropic(fake.provider, self._ordered(fake))
         self.fakes[key] = fake
         return fake.provider
 

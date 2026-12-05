@@ -1102,14 +1102,25 @@ async def test_a_headless_run_that_loses_the_budget_mid_way_stops_before_its_nex
 
 
 @pytest.mark.parametrize("endpoint", ["message", "stream"])
-@pytest.mark.parametrize("wrote", ["Calling Bob now.", "\n\n"], ids=["text", "blank"])
-async def test_a_budget_stop_after_a_call_returns_the_turn_s_text_and_the_warning_apart(  # type: ignore[no-untyped-def]
-    endpoint, wrote, tmp_path, budgeted, session_manager
+@pytest.mark.parametrize(
+    ("wrote", "reply"),
+    [
+        pytest.param(
+            "Calling Bob now.",
+            {"text": "Calling Bob now.", "budget_warning": _budget_text(_CALL_COST)},
+            id="text",
+        ),
+        # Blank text is no reply: the warning stands in for it, with no `budget_warning` repeating it
+        pytest.param("\n\n", {"text": _budget_text(_CALL_COST)}, id="blank"),
+    ],
+)
+async def test_a_budget_stop_after_a_call_shows_the_warning_once(  # type: ignore[no-untyped-def]
+    endpoint, wrote, reply, tmp_path, budgeted, session_manager
 ) -> None:
     """A client that shows `done.text` (or `reply`) keeps "Calling Bob now.", and gets the warning
-    beside it, the same on both endpoints (PR #366 review). Blank text is no reply: the warning
-    stands in for it, given once (issue #372). `POST /message` drops a blank step's text before it
-    gets here; the stream carries it."""
+    beside it, the same on both endpoints (PR #366 review); a turn that wrote only blank text gets
+    the warning as its text, given once (issue #372). `POST /message` drops a blank step's text
+    before it gets here; the stream carries it."""
     settings, tracker = await budgeted(_CALL_COST)  # the dialling request crosses it
     calling = LLMResponse(
         content=wrote,
@@ -1120,23 +1131,17 @@ async def test_a_budget_stop_after_a_call_returns_the_turn_s_text_and_the_warnin
     )
     llm = _scripted_llm(calling, _response())
     agent = Agent(settings, llm, session_manager, tracker, _dial_registry())
-    warning = _budget_text(_CALL_COST)
-    # The turn's words with the warning apart, or the warning alone
-    shown = {"budget_warning": warning} if wrote.strip() else {}
-    text = wrote if wrote.strip() else warning
 
     if endpoint == "message":
         response = await _post_message(agent, "call Bob")
         assert response.status_code == 200
         body = response.json()
-        assert (body["reply"], body.get("budget_warning"), body["call_sids"]) == (
-            text,
-            shown.get("budget_warning"),
-            ["CA9"],
-        )
+        assert body.pop("call_sids") == ["CA9"]
+        del body["cost_usd"], body["model"]
+        assert body == {("reply" if key == "text" else key): value for key, value in reply.items()}
     else:
         events = await _web_chat(agent, "call Bob")
-        assert events[-1] == ("done", {"text": text, **shown, "cost_usd": pytest.approx(_CALL_COST)})
+        assert events[-1] == ("done", {**reply, "cost_usd": pytest.approx(_CALL_COST)})
 
 
 class _RecordingSelector:

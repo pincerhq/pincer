@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai as _openai
 import pytest
+from openai_wire import serve_openai
 
 from pincer.config.pricing import TokenUsage
 from pincer.llm.base import LLMMessage, MessageRole
@@ -729,7 +730,6 @@ async def _sent_body(settings, method: str = "complete", **call_kwargs) -> dict:
     import json
 
     import httpx
-    from openai import AsyncOpenAI
 
     from pincer.llm.openai_common import OpenAICompatibleProvider
 
@@ -745,9 +745,7 @@ async def _sent_body(settings, method: str = "complete", **call_kwargs) -> dict:
 
     provider = OpenAICompatibleProvider(settings, "openai")
     await provider._client.close()
-    provider._set_client(
-        AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
-    )
+    serve_openai(provider, handle)
     try:
         if method == "complete":
             await provider.complete(_HI, **call_kwargs)
@@ -826,7 +824,6 @@ async def _usage_of(method: str, usage: dict) -> TokenUsage:
     import json
 
     import httpx
-    from openai import AsyncOpenAI
 
     from pincer.llm.openai_common import OpenAICompatibleProvider
 
@@ -839,9 +836,7 @@ async def _usage_of(method: str, usage: dict) -> TokenUsage:
 
     provider = OpenAICompatibleProvider(_reasoning_settings("gpt-5.4-mini"), "openai")
     await provider._client.close()
-    provider._set_client(
-        AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
-    )
+    serve_openai(provider, handle)
     try:
         if method == "complete":
             response = await provider.complete(_HI)
@@ -940,7 +935,6 @@ class TestGpt6Family:
         import json
 
         import httpx
-        from openai import AsyncOpenAI
         from pydantic import SecretStr
 
         from pincer.config.llm import call_effort, call_thinking
@@ -971,9 +965,7 @@ class TestGpt6Family:
 
         provider = OpenAICompatibleProvider(settings, "openai")
         await provider._client.close()
-        provider._set_client(
-            AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)))
-        )
+        serve_openai(provider, handle)
         costs = AsyncMock()
         costs.budget_reached.return_value = False
         compactor = Compactor(

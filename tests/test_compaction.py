@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 from anthropic_sse import ScriptedAnthropic, text
-from openai import AsyncOpenAI
+from openai_wire import serve_openai
 from pydantic import SecretStr
 
 from pincer.core.agent import Agent, StreamEventType, _sanitize_tool_pairs
@@ -137,9 +137,7 @@ class _ScriptedOpenAI:
             ),
             "openai",
         )
-        self.provider._set_client(
-            AsyncOpenAI(api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._handle)))
-        )
+        serve_openai(self.provider, self._handle)
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(json.loads(request.content))

@@ -416,7 +416,8 @@ class SDKClientProvider[C: _SDKClient](BaseLLMProvider):
 
     def _set_client(self, client: C) -> None:
         """Send through ``client`` from now on. The no-retry copy shares its HTTP connection pool,
-        so closing the client closes both."""
+        so closing the client closes both. The previous client is not closed: a caller that
+        replaces a client it has used closes it first."""
         self._client = client
         self._no_retry_client = client.with_options(max_retries=0)
 

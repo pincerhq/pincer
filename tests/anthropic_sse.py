@@ -17,6 +17,8 @@ from anthropic import AsyncAnthropic
 from pincer.llm.anthropic_common import AnthropicCompatibleProvider
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from pincer.config import Settings
 
 
@@ -48,6 +50,16 @@ Scripted = (
     | StreamError
     | Exception
 )
+
+
+def serve_anthropic(
+    provider: AnthropicCompatibleProvider,
+    handle: Callable[[httpx.Request], Awaitable[httpx.Response] | httpx.Response] | httpx.MockTransport,
+) -> None:
+    """Send ``provider``'s requests to ``handle`` from now on: a new SDK client over a mock
+    transport. The provider's previous client is not closed: close it first if it was used."""
+    transport = handle if isinstance(handle, httpx.MockTransport) else httpx.MockTransport(handle)
+    provider._set_client(AsyncAnthropic(api_key="sk-ant-test", http_client=httpx.AsyncClient(transport=transport)))
 
 
 def thinking(text: str, signature: str) -> dict[str, Any]:
@@ -151,11 +163,7 @@ class ScriptedAnthropic:
 
     async def __aenter__(self) -> ScriptedAnthropic:
         await self.provider._client.close()
-        self.provider._set_client(
-            AsyncAnthropic(
-                api_key="sk-ant-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._serve))
-            )
-        )
+        serve_anthropic(self.provider, self._serve)
         return self
 
     async def __aexit__(self, *exc: object) -> None:

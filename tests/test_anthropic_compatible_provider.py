@@ -312,7 +312,6 @@ async def test_complete_accepts_max_tokens_the_sdk_refuses_to_send_unstreamed(an
     import json
 
     import httpx
-    from anthropic import AsyncAnthropic
 
     from pincer.llm.anthropic_common import AnthropicCompatibleProvider
 
@@ -349,9 +348,7 @@ async def test_complete_accepts_max_tokens_the_sdk_refuses_to_send_unstreamed(an
 
     provider = AnthropicCompatibleProvider(anthropic_settings, "anthropic")
     await provider._client.close()
-    provider._set_client(
-        AsyncAnthropic(api_key="sk-ant-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    )
+    sse.serve_anthropic(provider, handler)
 
     result = await provider.complete([LLMMessage(role=MessageRole.USER, content="hi")], max_tokens=32768)
     await provider.close()

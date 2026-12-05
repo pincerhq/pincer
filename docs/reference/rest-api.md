@@ -168,6 +168,7 @@ its user message included.
     and `budget_warning` holds the warning;
   - when it wrote nothing (blank text counts as nothing), `reply` / `text` is
     the warning and `budget_warning` is absent, so the warning shows once.
+    No other field marks this reply as a budget stop.
 - `budget_warning` is absent on a normal turn.
 
 ---
