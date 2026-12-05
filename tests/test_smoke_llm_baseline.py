@@ -389,25 +389,22 @@ async def test_the_census_counts_tools_servers_and_the_always_included_set(smoke
         "schedule_create",
         "send_file",
     ]
-    # 7 tools is above the cap of 3, and an Anthropic-only deployment still sends them all
-    assert census.selection_applies is False
+    # 7 tools is above the cap of 3, and selection applies on every provider (this one is Anthropic-only)
+    assert settings.default_provider == "anthropic"
+    assert settings.fallback_providers == []
+    assert census.selection_applies is True
 
 
-async def test_the_census_sees_selection_apply_once_an_openai_wire_provider_is_reachable(smoke):
+async def test_the_census_says_selection_does_not_apply_to_a_registry_within_the_cap(smoke):
     from pincer.tools.selection import ToolSelector
 
-    settings = _settings(
-        memory_mcp_server="memory",
-        tool_selection_max=3,
-        tool_selection_headroom=1,
-        fallback_providers=["openai"],
-        openai_api_key="sk-x",
-    )
     registry = _census_registry()
+    settings = _settings(memory_mcp_server="memory", tool_selection_max=7, tool_selection_headroom=1)
 
     census = await smoke.registry_census(registry, None, ToolSelector(None, settings))
 
-    assert census.selection_applies is True  # control: the instrument can say True
+    assert census.tool_count == 7  # precondition: exactly the cap
+    assert census.selection_applies is False  # control: the instrument can say False
 
 
 async def test_the_census_reports_a_memory_server_that_is_not_connected_without_failing(smoke):

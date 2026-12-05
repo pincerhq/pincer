@@ -61,25 +61,30 @@ class ToolSettings(BaseModel):
     tool_selection_enabled: bool = Field(
         default=True,
         description=(
-            "With an OpenAI-wire default or failover provider and more than tool_selection_max tools, send "
-            "each chat turn only: the tool_selection_default tools, every tool of memory_mcp_server, tools "
-            "used earlier in the conversation, and the best semantic matches for the request (ranked on "
-            "memory_mcp_server). Anthropic-only setups always get every tool"
+            "With more than tool_selection_max tools, send each chat turn only: the tool_selection_default tools, "
+            "every tool of memory_mcp_server, tools used earlier in the conversation, and the best semantic "
+            "matches for the request (ranked on memory_mcp_server). Applies on every provider. Ranking and the "
+            "memory tools need memory_mcp_server; without it (standalone 'pincer serve') selection only trims by "
+            "registry order, so that server builds a selector only when an OpenAI-wire provider is reachable"
         ),
     )
     tool_selection_max: int = Field(
-        default=127,
+        default=50,
         ge=1,
         le=127,
-        description="Most tools sent per chat turn (OpenAI rejects more than 128; 127 keeps a margin)",
+        description=(
+            "Most tools sent per chat turn, on every provider. 127 is the upper bound that keeps OpenAI's "
+            "128-tool limit out of reach on any wire, including after a failover"
+        ),
     )
     tool_selection_headroom: int = Field(
-        default=27,
+        default=15,
         ge=0,
         description=(
             "Room a conversation's tool list keeps for later turns: a fresh selection sends "
             "tool_selection_max - headroom tools, and each later turn appends the new tools it needs at the end "
-            "(the cached prefix stays); only past tool_selection_max is the list selected afresh"
+            "(the cached prefix stays); only past tool_selection_max is the list selected afresh. Must be below "
+            "tool_selection_max"
         ),
     )
     tool_selection_timeout: float = Field(

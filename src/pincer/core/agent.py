@@ -69,6 +69,7 @@ from pincer.services.onboarding import FailedReadsRule
 from pincer.tools.approval import asks_for_consent, consent_flags_set
 from pincer.tools.builtin.language_pref import TOOL_NAME as LANGUAGE_TOOL_NAME
 from pincer.tools.path_sandbox import SandboxDenied
+from pincer.tools.selection import Selection
 from pincer.utils.shield import shielded
 from pincer.voice.localtime import get_voice_timezone
 from pincer.voice.outbound import APPOINTMENT_TOOL_NAME, placed_call_sid
@@ -1240,7 +1241,7 @@ class Agent:
         elif call_gate is not None:
             tool_schemas = call_gate.filter_schemas(self._tools.get_schemas()) or None
         else:
-            tool_schemas = await self._turn_tools(session, self._tools.get_schemas(), text)
+            tool_schemas = (await self._turn_tools(session, self._tools.get_schemas(), text)).tools
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -1389,9 +1390,11 @@ class Agent:
                     break
 
                 if skills_loaded and call_gate is None:
-                    reselected = await self._reselect_after_skills(
-                        self._tools.get_schemas(), text, session.messages, skills_loaded, session
-                    )
+                    reselected = (
+                        await self._reselect_after_skills(
+                            self._tools.get_schemas(), text, session.messages, skills_loaded, session
+                        )
+                    ).tools
                     if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
                         # New tools or system prompt: the next request still sends the turn's thinking,
                         # and the API drops what no longer fits it (drop_block)
@@ -1492,7 +1495,7 @@ class Agent:
         candidates = self._tools.get_schemas() if self._tools.has_tools else None
         if candidates is not None and allowed_tools is not None:
             candidates = [s for s in candidates if s.get("name") in allowed_tools] or None
-        tool_schemas = await self._select_tools(candidates, prompt) if candidates is not None else None
+        tool_schemas = (await self._select_tools(candidates, prompt)).tools if candidates is not None else None
         turn = await self._begin_turn(user_id)
         # No session, so no cache to keep: the time stays in this run's own prompt
         time_block = current_time_block(self._settings, turn.timezone)
@@ -1556,7 +1559,7 @@ class Agent:
 
                 if skills_loaded and candidates is not None:
                     # From the allowed_tools subset only, like the first selection.
-                    reselected = await self._reselect_after_skills(candidates, prompt, messages, skills_loaded)
+                    reselected = (await self._reselect_after_skills(candidates, prompt, messages, skills_loaded)).tools
                     if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
                         # New tools or system prompt: the next request still sends the run's thinking,
                         # and the API drops what no longer fits it (drop_block)
@@ -1745,7 +1748,7 @@ class Agent:
 
         extra_system = ONBOARDING_FOLLOWUP_INSTRUCTION if onboarding.followup else None
         tool_schemas = (
-            await self._turn_tools(session, self._tools.get_schemas(), text) if self._tools.has_tools else None
+            (await self._turn_tools(session, self._tools.get_schemas(), text)).tools if self._tools.has_tools else None
         )
         logger.debug(
             "Tools available (%d): %s",
@@ -1874,9 +1877,11 @@ class Agent:
                     elif (skill := _loaded_skill(tool_call, result)) is not None:
                         skills_loaded.append(skill)
                 if skills_loaded:
-                    reselected = await self._reselect_after_skills(
-                        self._tools.get_schemas(), text, session.messages, skills_loaded, session
-                    )
+                    reselected = (
+                        await self._reselect_after_skills(
+                            self._tools.get_schemas(), text, session.messages, skills_loaded, session
+                        )
+                    ).tools
                     if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
                         # New tools or system prompt: the next request still sends the turn's thinking,
                         # and the API drops what no longer fits it (drop_block)
@@ -2366,7 +2371,7 @@ class Agent:
         *,
         query: str | None = None,
         kept: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> Selection:
         """Trim a chat turn's tools to tool_selection_max via the tool selector (see tools/selection.py).
 
         ``history`` (the session's messages, or run_headless' own) supplies the
@@ -2374,7 +2379,7 @@ class Agent:
         plus the assistant message it answers (see ``_selection_query``).
         """
         if self.tool_selector is None or not schemas:
-            return schemas
+            return Selection(schemas, [])
         recent = [tc.name for msg in (history or [])[-_RECENT_TOOL_MESSAGES:] for tc in msg.tool_calls]
         if query is None:
             query = _selection_query(text, history)
@@ -2384,14 +2389,14 @@ class Agent:
 
     async def _turn_tools(
         self, session: Session, schemas: list[dict[str, Any]], text: str, *, query: str | None = None
-    ) -> list[dict[str, Any]]:
+    ) -> Selection:
         """The tools a conversation's turn sends: with selection on, its kept list (session metadata)
         with this turn's new tools appended, so the tools sent before stay a cached prefix (#357, Q21)."""
         if self.tool_selector is None or not self.tool_selector.applies(schemas):
             return await self._select_tools(schemas, text, session.messages, query=query)
         kept = json.loads(session.metadata.get(TOOL_LIST_KEY, "[]"))
         selected = await self._select_tools(schemas, text, session.messages, query=query, kept=kept)
-        session.metadata[TOOL_LIST_KEY] = json.dumps(_schema_names(selected))
+        session.metadata[TOOL_LIST_KEY] = json.dumps(_schema_names(selected.tools))
         return selected
 
     async def _reselect_after_skills(
@@ -2401,7 +2406,7 @@ class Agent:
         history: list[LLMMessage],
         skills: list[str],
         session: Session | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> Selection:
         """Select a turn's tools again from ``candidates`` once skills loaded mid-turn, ranking on their text first.
 
         A skill usually needs tools the user's message didn't rank (e.g. a

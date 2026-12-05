@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import json
 import uuid
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from openai_wire import CALL as _CALL
 from openai_wire import ScriptedOpenAI
 from pydantic import SecretStr
+from tool_index_fakes import TOOLS as _TOOLS
+from tool_index_fakes import Manager as _Manager
 
 from pincer.core.agent import Agent
 from pincer.core.compaction import Compactor
@@ -200,39 +201,6 @@ async def test_the_cache_key_survives_a_reload(openai_settings, session_manager,
 
 # ── The conversation's tool list ─────────────────────────────────────────────
 
-_TOOLS = [f"t{i}" for i in range(10)]
-# What the tool index ranks first for each turn's words
-_RANKING = {"alpha": ["t5", "t6"], "beta": ["t8", "t2"], "gamma": ["t9", "t3"]}
-
-
-class _Index:
-    """The memory server's tool index (tool_index_sync / tool_index_search), ranking by the turn's words."""
-
-    def __init__(self) -> None:
-        self.tools = [SimpleNamespace(name=n) for n in ("tool_index_sync", "tool_index_search")]
-        self.version = ""
-
-    async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
-        if name == "tool_index_sync":
-            self.version = args["version"]
-            data: dict[str, Any] = {"version": self.version, "added": len(args["tools"])}
-        else:
-            found = [(args["query"].find(word), r) for word, r in _RANKING.items() if word in args["query"]]
-            ranking = min(found)[1] if found else []  # the word that comes first in the query
-            data = {"stale": False, "results": [{"name": n, "distance": 0.1} for n in ranking]}
-        return SimpleNamespace(structured_content=data, is_error=False, content=[])
-
-
-class _Manager:
-    def __init__(self) -> None:
-        self.index = _Index()
-
-    async def get_session(self, name: str) -> _Index:
-        return self.index
-
-    def tool_names(self, name: str) -> list[str]:
-        return []
-
 
 @pytest.fixture
 def capped_settings(openai_settings):
@@ -321,16 +289,9 @@ async def test_a_skill_loaded_mid_turn_appends_its_tools_to_the_list(
     assert json.loads(session.metadata["tool_list"]) == after
 
 
-@pytest.mark.parametrize(
-    "update",
-    [{"tool_selection_max": 127, "tool_selection_headroom": 27}, {"default_provider": "anthropic"}],
-    ids=["under-the-cap", "anthropic-only"],
-)
-async def test_without_selection_every_tool_is_sent_and_no_list_is_kept(
-    capped_settings, session_manager, cost_tracker, update
-):
+async def test_under_the_cap_every_tool_is_sent_and_no_list_is_kept(capped_settings, session_manager, cost_tracker):
     await _onboarded(session_manager)
-    settings = capped_settings.model_copy(update=update)
+    settings = capped_settings.model_copy(update={"tool_selection_max": 127, "tool_selection_headroom": 27})
     agent, llm = _capped_agent(settings, session_manager, cost_tracker, ["Reply 1", "Reply 2"])
     await agent.handle_message("user1", "test", "alpha", memory=False)
     await agent.handle_message("user1", "test", "beta", memory=False)

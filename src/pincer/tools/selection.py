@@ -1,10 +1,11 @@
 """
-ToolSelector — keeps each chat turn under the provider's tool cap (tool RAG).
+ToolSelector — keeps each chat turn under ``tool_selection_max`` tools (tool RAG).
 
-OpenAI-wire providers reject a request with more than 128 tools; Anthropic has
-no cap and caches the tools block as a static prefix, so selection only applies
-when the default or a failover provider is OpenAI-wire. Then, when the registry
-holds more than ``tool_selection_max`` tools, a turn gets, without duplicates:
+Selection applies on every provider. OpenAI-wire providers reject a request with
+more than 128 tools (``tool_selection_max`` is capped at 127 for every wire, so a
+conversation's list stays valid after a failover), and on every wire a long tool
+list is a large part of each request. When the registry holds more than
+``tool_selection_max`` tools, a turn gets, without duplicates:
 
 1. the ``tool_selection_default`` tools (names or fnmatch patterns),
 2. every LLM-visible tool of the memory MCP server (``memory_mcp_server``),
@@ -12,12 +13,19 @@ holds more than ``tool_selection_max`` tools, a turn gets, without duplicates:
 4. the tools that best match the request, ranked by the tool index on the
    memory server (``tool_index_sync``/``tool_index_search``).
 
-A fresh selection fills ``tool_selection_max - tool_selection_headroom`` slots
-and is sent in registry order, so the same set is always the same prefix. A
-conversation keeps its list: later turns append the tools they need at the
-end (the head tools above that are missing, then the top ``headroom`` ranked
-matches), so the tools already sent stay a cached prefix. Only a list that
-would pass the max is selected afresh (issue #357, Q21).
+1-3 are the head. A fresh selection is ``min(max, max(max - headroom, len(head)))``
+tools in registry order, so the same set is always the same prefix: the head, then
+the ranked matches, then the registry in order, up to ``max - headroom``. A head
+past that is sent whole (fewer than ``headroom`` slots stay free, so ranked matches
+enter only when they fit) and said once; a head past ``max`` loses its tail (recent
+tools first, then memory tools from the end, then default tools) and says which
+once per distinct set. A conversation keeps its list: later turns append the tools
+they need at the end (the head tools above that are missing, then the top
+``headroom`` ranked matches), so the tools already sent stay a cached prefix. Only
+a list that would pass the max is selected afresh (issue #357, Q21).
+
+``select`` returns a ``Selection``: the turn's whole list and the names in it that
+the conversation's kept list did not have.
 
 The index syncs in the background, so a cold start (model download, first
 embedding of every tool) never blocks a turn: until it is ready, and whenever
@@ -31,6 +39,7 @@ import asyncio
 import fnmatch
 import hashlib
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pincer.mcp.results import raise_on_error, result_json
@@ -74,11 +83,13 @@ def _index_version(schemas: list[dict[str, Any]]) -> str:
     return digest.hexdigest()
 
 
-def _has_tool_cap(settings: Settings) -> bool:
-    """Whether any provider a turn may reach (default or failover) is OpenAI-wire, i.e. capped at 128 tools."""
-    from pincer.llm.router import is_openai_wire
+@dataclass(frozen=True)
+class Selection:
+    """A turn's tools: the whole list in sent order, and the names in it that were not in the `kept` list
+    the turn started from (all of them for a fresh list, only the appended tail for an append)."""
 
-    return any(is_openai_wire(settings, name) for name in (settings.default_provider, *settings.fallback_providers))
+    tools: list[dict[str, Any]]
+    added: list[str]
 
 
 def _grown(
@@ -101,23 +112,24 @@ class ToolSelector:
         self._mcp_manager = mcp_manager
         self._settings = settings
         self._server = settings.memory_mcp_server
-        self._applies = _has_tool_cap(settings)
         self._synced_version: str | None = None
         self._sync_task: asyncio.Task[None] | None = None
         self._sync_task_version: str | None = None
         # Causes repeat on every turn until fixed; each is logged once, then at debug.
         self._last_sync_error: str | None = None
         self._last_fallback: str | None = None
+        # What the last head said about itself (see _fit_head): said again only when it changes.
+        self._last_head_episode: tuple[str, ...] | None = None
 
     # ── Public API ────────────────────────────────────────
 
     def applies(self, schemas: list[dict[str, Any]]) -> bool:
-        """Whether `select` trims these schemas (an OpenAI-wire provider and more than the cap)."""
-        return self._applies and len(schemas) > self._settings.tool_selection_max
+        """Whether `select` trims these schemas (more than the cap, on any provider)."""
+        return len(schemas) > self._settings.tool_selection_max
 
     def start_sync(self, schemas: list[dict[str, Any]]) -> None:
         """Warm the index up in the background (no-op when selection doesn't apply or without a server)."""
-        if self._applies and self._mcp_manager is not None and len(schemas) > self._settings.tool_selection_max:
+        if self._mcp_manager is not None and len(schemas) > self._settings.tool_selection_max:
             self._ensure_sync_task(_index_version(schemas), schemas)
 
     async def select(
@@ -126,25 +138,17 @@ class ToolSelector:
         query: str,
         recent_tool_names: Iterable[str] = (),
         kept: Sequence[str] = (),
-    ) -> list[dict[str, Any]]:
+    ) -> Selection:
         """The turn's tools. `kept` is the conversation's list so far: the turn's new tools (missing
         head tools, then the top `tool_selection_headroom` ranked ones) are appended after it, so the
         tools already sent stay a cached prefix. Past `tool_selection_max`, or with no list yet, the
         tools are selected fresh, filling to max - headroom in registry order (issue #357, Q21)."""
         limit = self._settings.tool_selection_max
         if not self.applies(schemas):
-            return schemas
+            return Selection(schemas, [])
 
         registered = {s["name"] for s in schemas}
-        head = self._head(schemas, recent_tool_names)
-        if len(head) > limit:
-            logger.warning(
-                "Default, memory and recent tools (%d) exceed tool_selection_max=%d — dropping: %s",
-                len(head),
-                limit,
-                ", ".join(head[limit:]),
-            )
-            head = head[:limit]
+        head = self._fit_head(self._head(schemas, recent_tool_names))
 
         fallback: _Unranked | None = None
         ranked: list[str] = []
@@ -180,7 +184,8 @@ class ToolSelector:
             self._last_fallback = None
         else:
             self._log_fallback(fallback, [s["name"] for s in schemas if s["name"] not in chosen], len(schemas))
-        return selected
+        previous = {n for n in kept if n in registered}
+        return Selection(selected, [s["name"] for s in selected if s["name"] not in previous])
 
     # ── Selection ─────────────────────────────────────────
 
@@ -194,6 +199,33 @@ class ToolSelector:
             head.extend(n for n in self._mcp_manager.tool_names(self._server) if n in registered_set)
         head.extend(n for n in recent_tool_names if n in registered_set)
         return list(dict.fromkeys(head))
+
+    def _fit_head(self, head: list[str]) -> list[str]:
+        """The head as sent: whole, unless it passes `tool_selection_max`, which drops its tail (recent tools
+        first, then memory tools from the end, then default tools). Never silent: a head past the fresh fill
+        is said once per episode, and a head past the max once per distinct set of dropped tools."""
+        limit = self._settings.tool_selection_max
+        headroom = self._settings.tool_selection_headroom
+        fill = limit - headroom
+        episode: tuple[str, ...] | None = None  # None: the head fits the fresh fill
+        if len(head) > limit:
+            episode = ("dropped", *head[limit:])
+            message = (
+                f"Default, memory and recent tools ({len(head)}) exceed tool_selection_max={limit} — "
+                f"dropping: {', '.join(head[limit:])}; raise tool_selection_max or shorten tool_selection_default"
+            )
+        elif len(head) > fill:
+            episode = ("over_fill",)
+            message = (
+                f"Default, memory and recent tools ({len(head)}) are more than a fresh tool list fills "
+                f"(tool_selection_max {limit} - tool_selection_headroom {headroom} = {fill}): all are sent, "
+                f"leaving {limit - len(head)} free slots (fewer than the headroom), so ranked matches enter "
+                "only when they fit; raise tool_selection_max or shorten tool_selection_default"
+            )
+        if episode is not None:
+            logger.log(logging.WARNING if episode != self._last_head_episode else logging.DEBUG, "%s", message)
+        self._last_head_episode = episode
+        return head[:limit]
 
     async def _ranked(self, schemas: list[dict[str, Any]], query: str, k: int) -> list[str]:
         await self._index_session()  # not connected / no index: no sync task, no index call

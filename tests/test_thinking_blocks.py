@@ -29,7 +29,7 @@ from pincer.llm.base import (
 )
 from pincer.llm.router import LLMRouter
 from pincer.tools.registry import ToolRegistry
-from pincer.tools.selection import ToolSelector
+from pincer.tools.selection import Selection, ToolSelector
 
 # Sentinels: none of these may ever leave the model round-trip
 _THOUGHT = "SECRET-THOUGHT-7f3a"
@@ -615,7 +615,8 @@ class _Selector(ToolSelector):
     async def select(self, schemas, query, recent_tool_names=()):
         self.calls += 1
         keep = self.keeps[min(self.calls, len(self.keeps)) - 1]
-        return [s for s in schemas if s["name"] in keep]
+        tools = [s for s in schemas if s["name"] in keep]
+        return Selection(tools, [s["name"] for s in tools])
 
 
 def _skill_tools() -> _Tools:

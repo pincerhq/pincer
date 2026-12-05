@@ -100,41 +100,50 @@ def _fallback_logs(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.getMessage().startswith("Tool selection without ranking")]
 
 
-@pytest.fixture
-def openai_settings(settings: Settings) -> Settings:
-    """The shared settings with an OpenAI-wire (128-tool capped) default provider; no headroom, so a
-    selection fills the whole cap (the headroom has its own tests)."""
-    return settings.model_copy(update={"default_provider": "openai", "tool_selection_headroom": 0})
+@pytest.fixture(params=["anthropic", "openai"])
+def selection_settings(settings: Settings, request: pytest.FixtureRequest) -> Settings:
+    """The shared settings on each wire (selection is the same on both), with the cap at its upper bound and
+    no headroom, so a selection fills the whole cap (the headroom has its own tests)."""
+    return settings.model_copy(
+        update={"default_provider": request.param, "tool_selection_max": 127, "tool_selection_headroom": 0}
+    )
 
 
-async def test_at_or_below_limit_returns_schemas_unchanged(openai_settings: Settings) -> None:
+async def test_at_or_below_limit_returns_schemas_unchanged(selection_settings: Settings) -> None:
     session = FakeIndexSession()
     schemas = _schemas([f"t{i}" for i in range(127)])
-    assert await _selector(FakeManager(session), openai_settings).select(schemas, "hello") is schemas
+    assert (await _selector(FakeManager(session), selection_settings).select(schemas, "hello")).tools is schemas
     assert session.calls == []
 
 
-async def test_uncapped_providers_get_every_tool(settings: Settings) -> None:
-    """Anthropic has no tool cap and caches the tools block as a static prefix: no selection."""
+async def test_start_sync_warms_the_index_on_an_anthropic_only_deployment(settings: Settings) -> None:
     session = FakeIndexSession(["filler_150"])
     selector = _selector(FakeManager(session), settings)
     schemas = _schemas(_registry_names())
+    assert settings.default_provider == "anthropic"
+    assert settings.fallback_providers == []  # precondition: no OpenAI-wire provider anywhere
+
     selector.start_sync(schemas)
-
-    assert await selector.select(schemas, "Ruf mich an") is schemas
     await asyncio.sleep(0)
-    assert session.calls == []
+
+    assert session.count("tool_index_sync") == 1
 
 
-async def test_an_openai_failover_turns_selection_on(settings: Settings) -> None:
-    settings = settings.model_copy(update={"fallback_providers": ["openai"]})
-    selected = await _selector(FakeManager(FakeIndexSession(["filler_150"])), settings).select(
-        _schemas(_registry_names()), "x"
-    )
-    assert len(selected) == 127 - 27  # the default headroom
+async def test_an_openai_failover_selects_what_an_anthropic_only_deployment_selects(settings: Settings) -> None:
+    settings = settings.model_copy(update={"tool_selection_max": 127, "tool_selection_headroom": 27})
+    failover = settings.model_copy(update={"fallback_providers": ["openai"]})
+    schemas = _schemas(_registry_names())
+
+    only = (await _selector(FakeManager(FakeIndexSession(["filler_150"])), settings).select(schemas, "x")).tools
+    with_failover = (
+        await _selector(FakeManager(FakeIndexSession(["filler_150"])), failover).select(schemas, "x")
+    ).tools
+
+    assert len(only) == 127 - 27  # precondition: Anthropic-only selects, down to cap minus headroom
+    assert _names(with_failover) == _names(only)
 
 
-async def test_selection_tiers_budget_and_registry_order(openai_settings: Settings) -> None:
+async def test_selection_tiers_budget_and_registry_order(selection_settings: Settings) -> None:
     names = _registry_names()
     ranking = ["filler_150", "make_phone_call", "filler_007", "slack__unknown"] + [
         f"filler_{i:03d}" for i in range(180)
@@ -142,7 +151,11 @@ async def test_selection_tiers_budget_and_registry_order(openai_settings: Settin
     session = FakeIndexSession(ranking)
 
     selected = _names(
-        await _selector(FakeManager(session), openai_settings).select(_schemas(names), "Ruf mich an", ["filler_100"])
+        (
+            await _selector(FakeManager(session), selection_settings).select(
+                _schemas(names), "Ruf mich an", ["filler_100"]
+            )
+        ).tools
     )
 
     assert len(selected) == 127
@@ -157,12 +170,12 @@ async def test_selection_tiers_budget_and_registry_order(openai_settings: Settin
     assert search_args["k"] == 127
 
 
-async def test_default_list_override_replaces_head(openai_settings: Settings) -> None:
-    settings = openai_settings.model_copy(update={"tool_selection_default": ["filler_00*"]})
+async def test_default_list_override_replaces_head(selection_settings: Settings) -> None:
+    settings = selection_settings.model_copy(update={"tool_selection_default": ["filler_00*"]})
     # The ranking only names tools past the budget, so everything else comes from the head.
     selector = _selector(FakeManager(FakeIndexSession(["filler_150"]), memory_tools=[]), settings)
 
-    selected = _names(await selector.select(_schemas(_registry_names()), "x"))
+    selected = _names((await selector.select(_schemas(_registry_names()), "x")).tools)
 
     assert [n for n in selected if n.startswith("filler_00")] == [f"filler_00{i}" for i in range(10)]
     assert "filler_150" in selected
@@ -177,9 +190,9 @@ def test_default_list_parses_comma_separated_env(monkeypatch: pytest.MonkeyPatch
     assert s.tool_selection_default == ["send_file", "schedule_*"]
 
 
-async def test_index_synced_once_per_registry_version(openai_settings: Settings) -> None:
+async def test_index_synced_once_per_registry_version(selection_settings: Settings) -> None:
     session = FakeIndexSession(["filler_150"])
-    selector = _selector(FakeManager(session), openai_settings)
+    selector = _selector(FakeManager(session), selection_settings)
     schemas = _schemas(_registry_names())
 
     await selector.select(schemas, "a")
@@ -190,14 +203,14 @@ async def test_index_synced_once_per_registry_version(openai_settings: Settings)
     assert session.count("tool_index_sync") == 2
 
 
-async def test_stale_search_resyncs_and_retries(openai_settings: Settings) -> None:
+async def test_stale_search_resyncs_and_retries(selection_settings: Settings) -> None:
     session = FakeIndexSession(["filler_150"])
-    selector = _selector(FakeManager(session), openai_settings)
+    selector = _selector(FakeManager(session), selection_settings)
     schemas = _schemas(_registry_names())
     await selector.select(schemas, "a")
 
     session.version = ""  # memory server restarted and lost its in-memory index
-    selected = _names(await selector.select(schemas, "b"))
+    selected = _names((await selector.select(schemas, "b")).tools)
 
     assert session.count("tool_index_sync") == 2
     assert "filler_150" in selected
@@ -205,19 +218,21 @@ async def test_stale_search_resyncs_and_retries(openai_settings: Settings) -> No
 
 @pytest.mark.parametrize("failure", ["error", "timeout"])
 async def test_failure_falls_back_to_head_then_registry_order(
-    openai_settings: Settings, failure: str, caplog: pytest.LogCaptureFixture
+    selection_settings: Settings, failure: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     session = FakeIndexSession(["filler_150"])
-    settings = openai_settings
+    settings = selection_settings
     if failure == "error":
         session.fail = RuntimeError("no such table: tool_index")
     else:
         session.search_delay = 1.0
-        settings = openai_settings.model_copy(update={"tool_selection_timeout": 0.05})
+        settings = selection_settings.model_copy(update={"tool_selection_timeout": 0.05})
     names = _registry_names()
 
     with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
-        selected = _names(await _selector(FakeManager(session), settings).select(_schemas(names), "Ruf mich an"))
+        selected = _names(
+            (await _selector(FakeManager(session), settings).select(_schemas(names), "Ruf mich an")).tools
+        )
 
     rest = [n for n in names if n not in HEAD][: 127 - len(HEAD)]
     assert set(selected) == set(HEAD) | set(rest)
@@ -227,11 +242,11 @@ async def test_failure_falls_back_to_head_then_registry_order(
 
 
 async def test_same_cause_is_logged_once_then_at_debug(
-    openai_settings: Settings, caplog: pytest.LogCaptureFixture
+    selection_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
     session = FakeIndexSession(["filler_150"])
     session.fail = RuntimeError("no such table: tool_index")
-    selector = _selector(FakeManager(session), openai_settings)
+    selector = _selector(FakeManager(session), selection_settings)
     schemas = _schemas(_registry_names())
 
     with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
@@ -251,20 +266,20 @@ async def test_same_cause_is_logged_once_then_at_debug(
 
 
 async def test_disconnected_server_is_quiet_after_one_warning(
-    openai_settings: Settings, caplog: pytest.LogCaptureFixture
+    selection_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A configured but missing memory server: one warning, no per-turn sync tasks or warnings."""
     session = FakeIndexSession(["filler_150"])
     manager = FakeManager(session)
     manager.connected = False
-    selector = _selector(manager, openai_settings)
+    selector = _selector(manager, selection_settings)
     schemas = _schemas(_registry_names())
     selector.start_sync(schemas)
     await asyncio.sleep(0)
 
     with caplog.at_level(logging.INFO, logger="pincer.tools.selection"):
         for _ in range(3):
-            selected = _names(await selector.select(schemas, "x"))
+            selected = _names((await selector.select(schemas, "x")).tools)
         await asyncio.sleep(0)
 
     assert len(selected) == 127
@@ -275,34 +290,34 @@ async def test_disconnected_server_is_quiet_after_one_warning(
     assert "not connected" in warnings[0]
 
 
-async def test_ranking_starts_once_server_connects(openai_settings: Settings) -> None:
+async def test_ranking_starts_once_server_connects(selection_settings: Settings) -> None:
     """Whether the index is available is checked per turn, not fixed at startup."""
     session = FakeIndexSession(["filler_150"])
     manager = FakeManager(session)
     manager.connected = False
-    selector = _selector(manager, openai_settings)
+    selector = _selector(manager, selection_settings)
     schemas = _schemas(_registry_names())
 
-    first = _names(await selector.select(schemas, "x"))
+    first = _names((await selector.select(schemas, "x")).tools)
     manager.connected = True
-    second = _names(await selector.select(schemas, "x"))
+    second = _names((await selector.select(schemas, "x")).tools)
 
     assert "filler_150" not in first
     assert "filler_150" in second
 
 
 async def test_old_server_names_dropped_tools_once_at_info(
-    openai_settings: Settings, caplog: pytest.LogCaptureFixture
+    selection_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An older memory server image (no tool_index_*): no index calls, no warnings, one info line."""
     session = FakeIndexSession(["filler_150"], has_index=False)
-    selector = _selector(FakeManager(session), openai_settings)
+    selector = _selector(FakeManager(session), selection_settings)
     schemas = _schemas(_registry_names())
     selector.start_sync(schemas)
 
     with caplog.at_level(logging.INFO, logger="pincer.tools.selection"):
         await asyncio.sleep(0)
-        selected = _names(await selector.select(schemas, "x"))
+        selected = _names((await selector.select(schemas, "x")).tools)
         await selector.select(schemas, "y")
 
     assert len(selected) == 127
@@ -314,12 +329,12 @@ async def test_old_server_names_dropped_tools_once_at_info(
 
 
 async def test_sync_still_running_falls_back_without_waiting(
-    openai_settings: Settings, caplog: pytest.LogCaptureFixture
+    selection_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A long first build (model download) must not hold each turn up to the timeout."""
     session = FakeIndexSession(["filler_150"])
     session.sync_gate = asyncio.Event()
-    selector = _selector(FakeManager(session), openai_settings)
+    selector = _selector(FakeManager(session), selection_settings)
     schemas = _schemas(_registry_names())
     selector.start_sync(schemas)
     await asyncio.sleep(0)
@@ -327,7 +342,7 @@ async def test_sync_still_running_falls_back_without_waiting(
     with caplog.at_level(logging.INFO, logger="pincer.tools.selection"):
         loop = asyncio.get_running_loop()
         started = loop.time()
-        first = _names(await selector.select(schemas, "x"))
+        first = _names((await selector.select(schemas, "x")).tools)
         assert loop.time() - started < 0.5  # well under the 3 s timeout
 
     assert "filler_150" not in first
@@ -335,26 +350,30 @@ async def test_sync_still_running_falls_back_without_waiting(
 
     session.sync_gate.set()
     await asyncio.sleep(0)
-    second = _names(await selector.select(schemas, "x"))
+    second = _names((await selector.select(schemas, "x")).tools)
     assert "filler_150" in second
     assert session.count("tool_index_sync") == 1
 
 
-async def test_empty_query_skips_ranking_quietly(openai_settings: Settings, caplog: pytest.LogCaptureFixture) -> None:
+async def test_empty_query_skips_ranking_quietly(
+    selection_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
     session = FakeIndexSession(["filler_150"])
     with caplog.at_level(logging.INFO, logger="pincer.tools.selection"):
-        selected = await _selector(FakeManager(session), openai_settings).select(_schemas(_registry_names()), "  ")
+        selected = (
+            await _selector(FakeManager(session), selection_settings).select(_schemas(_registry_names()), "  ")
+        ).tools
     assert len(selected) == 127
     assert session.count("tool_index_search") == 0
     assert not caplog.records
 
 
 async def test_background_sync_failure_warns_once_per_cause(
-    openai_settings: Settings, caplog: pytest.LogCaptureFixture
+    selection_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
     session = FakeIndexSession(["filler_150"])
     session.fail = RuntimeError("Dimension mismatch for inserted vector")
-    selector = _selector(FakeManager(session), openai_settings)
+    selector = _selector(FakeManager(session), selection_settings)
     schemas = _schemas(_registry_names())
 
     with caplog.at_level(logging.WARNING, logger="pincer.tools.selection"):
@@ -374,23 +393,33 @@ def test_env_example_lists_the_default_tools(settings: Settings) -> None:
     assert line.split("=", 1)[1].split(",") == settings.tool_selection_default
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_serve_agent_gets_a_selector_without_mcp(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch, enabled: bool
+@pytest.mark.parametrize(
+    ("enabled", "fallback", "builds"),
+    [
+        (True, [], False),  # Anthropic only: no memory server to rank on, so nothing to trim by
+        (True, ["openai"], True),  # an OpenAI-wire provider is reachable: the 128-tool limit can bite
+        (False, ["openai"], False),
+        (False, [], False),
+    ],
+    ids=["anthropic-only", "openai-fallback", "disabled-openai-fallback", "disabled-anthropic-only"],
+)
+async def test_serve_agent_gets_a_selector_without_mcp_only_when_an_openai_wire_provider_is_reachable(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, enabled: bool, fallback: list[str], builds: bool
 ) -> None:
-    """`pincer serve` builds its own agent (no MCP): default and recent tools still lead when it outgrows the cap."""
+    """`pincer serve` builds its own agent (no MCP, so no ranking): it keeps the default and recent tools
+    first when it outgrows the cap for an OpenAI-wire provider, and sends every tool otherwise."""
     from unittest.mock import MagicMock
 
     from pincer.api import _deps
 
-    settings = settings.model_copy(update={"tool_selection_enabled": enabled})
+    settings = settings.model_copy(update={"tool_selection_enabled": enabled, "fallback_providers": fallback})
     monkeypatch.setattr("pincer.config.get_settings_relaxed", lambda: settings)
     monkeypatch.setattr("pincer.llm.router.LLMRouter", MagicMock())
 
     agent = await _deps.build_agent_from_settings()
     try:
-        assert isinstance(agent.tool_selector, ToolSelector) is enabled
-        if enabled:
+        assert isinstance(agent.tool_selector, ToolSelector) is builds
+        if builds:
             assert agent.tool_selector._mcp_manager is None
     finally:
         await agent._sessions.close()
@@ -403,33 +432,279 @@ def test_headroom_must_leave_room_below_the_tool_cap() -> None:
     from pincer.config.tools import ToolSettings
 
     defaults = ToolSettings()
-    assert (defaults.tool_selection_max, defaults.tool_selection_headroom) == (127, 27)
+    assert (defaults.tool_selection_max, defaults.tool_selection_headroom) == (50, 15)
     assert ToolSettings(tool_selection_headroom=0).tool_selection_headroom == 0
     with pytest.raises(
-        ValidationError, match=r"tool_selection_headroom \(127\) must be below tool_selection_max \(127\)"
+        ValidationError, match=r"tool_selection_headroom \(50\) must be below tool_selection_max \(50\)"
     ):
-        ToolSettings(tool_selection_headroom=127)
+        ToolSettings(tool_selection_headroom=50)  # an explicit headroom at the new default cap fails at startup
+    with pytest.raises(
+        ValidationError, match=r"tool_selection_headroom \(60\) must be below tool_selection_max \(60\)"
+    ):
+        ToolSettings(tool_selection_max=60, tool_selection_headroom=60)
     with pytest.raises(ValidationError, match="greater than or equal to 0"):
         ToolSettings(tool_selection_headroom=-1)
 
 
-async def test_a_fresh_selection_leaves_the_headroom_free(openai_settings: Settings) -> None:
+def test_the_cap_cannot_be_set_above_127() -> None:
+    """OpenAI rejects more than 128 tools, and the cap is one number for every wire."""
+    from pydantic import ValidationError
+
+    from pincer.config.tools import ToolSettings
+
+    assert ToolSettings(tool_selection_max=127).tool_selection_max == 127
+    with pytest.raises(ValidationError, match="less than or equal to 127"):
+        ToolSettings(tool_selection_max=128)
+
+
+def test_env_example_lists_the_default_cap_and_headroom() -> None:
+    from pincer.config.tools import ToolSettings
+
+    env_example = (Path(__file__).resolve().parents[1] / ".env.example").read_text()
+    defaults = ToolSettings()
+    assert f"# PINCER_TOOL_SELECTION_MAX={defaults.tool_selection_max}" in env_example.splitlines()
+    assert f"# PINCER_TOOL_SELECTION_HEADROOM={defaults.tool_selection_headroom}" in env_example.splitlines()
+
+
+async def test_a_fresh_selection_leaves_the_headroom_free(selection_settings: Settings) -> None:
     ranking = [f"filler_{i:03d}" for i in range(180)]
-    settings = openai_settings.model_copy(update={"tool_selection_headroom": 27})
+    settings = selection_settings.model_copy(update={"tool_selection_headroom": 27})
     selector = _selector(FakeManager(FakeIndexSession(ranking)), settings)
 
-    selected = _names(await selector.select(_schemas(_registry_names()), "hello"))
+    selected = _names((await selector.select(_schemas(_registry_names()), "hello")).tools)
 
     assert len(selected) == 127 - 27
     assert set(HEAD) <= set(selected)
 
 
-async def test_a_kept_tool_no_longer_registered_leaves_the_list(openai_settings: Settings) -> None:
+async def test_a_kept_tool_no_longer_registered_leaves_the_list(selection_settings: Settings) -> None:
     """An MCP server that went away takes its tools out; the rest keep their order, new tools follow."""
-    settings = openai_settings.model_copy(update={"tool_selection_headroom": 27})
+    settings = selection_settings.model_copy(update={"tool_selection_headroom": 27})
     selector = _selector(FakeManager(FakeIndexSession(["filler_150", "filler_005"])), settings)
     kept = ["filler_005", "slack__gone", "filler_001"]
 
-    selected = _names(await selector.select(_schemas(_registry_names()), "hello", kept=kept))
+    selected = _names((await selector.select(_schemas(_registry_names()), "hello", kept=kept)).tools)
 
     assert selected == ["filler_005", "filler_001", *HEAD, "filler_150"]
+
+
+# ── What a turn adds ─────────────────────────────────────────────────────────
+
+REGISTRY = [f"t{i}" for i in range(12)]
+
+
+@pytest.fixture
+def capped(settings: Settings) -> Settings:
+    """Anthropic only, seven tools at most, three of them kept free: a fresh selection sends four."""
+    return settings.model_copy(
+        update={"tool_selection_max": 7, "tool_selection_headroom": 3, "tool_selection_default": []}
+    )
+
+
+async def test_a_fresh_list_adds_every_tool_in_it(capped: Settings) -> None:
+    selector = _selector(FakeManager(FakeIndexSession(["t9", "t5"]), memory_tools=[]), capped)
+
+    selection = await selector.select(_schemas(REGISTRY), "hello")
+
+    assert _names(selection.tools) == ["t0", "t1", "t5", "t9"]  # precondition: a fresh list of 7 - 3
+    assert selection.added == ["t0", "t1", "t5", "t9"]
+
+
+async def test_an_append_adds_only_the_appended_tail(capped: Settings) -> None:
+    selector = _selector(FakeManager(FakeIndexSession(["t9", "t5"]), memory_tools=[]), capped)
+    kept = ["t0", "t1", "t5", "t9"]
+
+    selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
+
+    assert _names(selection.tools) == kept  # precondition: everything ranked is already in the list
+    assert selection.added == []
+    selector = _selector(FakeManager(FakeIndexSession(["t9", "t7"]), memory_tools=[]), capped)
+
+    selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
+
+    assert _names(selection.tools) == [*kept, "t7"]
+    assert selection.added == ["t7"]
+
+
+async def test_a_registry_at_the_cap_adds_nothing(capped: Settings) -> None:
+    selector = _selector(FakeManager(FakeIndexSession(["t5"]), memory_tools=[]), capped)
+    schemas = _schemas(REGISTRY[:7])
+
+    selection = await selector.select(schemas, "hello")
+
+    assert selection.tools is schemas  # precondition: not applying
+    assert selection.added == []
+
+
+async def test_a_reselect_past_the_cap_adds_what_the_kept_list_lacked(capped: Settings) -> None:
+    selector = _selector(FakeManager(FakeIndexSession(["t9", "t10", "t11"]), memory_tools=[]), capped)
+    kept = ["t0", "t1", "t2", "t3", "t4", "t5"]  # six kept, three more would make nine, past seven
+
+    selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
+
+    assert _names(selection.tools) == ["t0", "t9", "t10", "t11"]  # precondition: selected afresh, not appended
+    assert selection.added == ["t9", "t10", "t11"]  # t0 was kept; t1-t5 are dropped and listed nowhere
+
+
+async def test_kept_tools_that_are_gone_are_neither_kept_nor_added(capped: Settings) -> None:
+    selector = _selector(FakeManager(FakeIndexSession(["t9"]), memory_tools=[]), capped)
+
+    selection = await selector.select(_schemas(REGISTRY), "hello", kept=["t3", "slack__gone"])
+
+    assert _names(selection.tools) == ["t3", "t9"]
+    assert selection.added == ["t9"]
+    fresh = await selector.select(_schemas(REGISTRY), "hello", kept=["slack__gone"])  # nothing left: fresh
+    assert fresh.added == _names(fresh.tools)
+    assert "slack__gone" not in fresh.added
+
+
+# ── The head: default, memory and recent tools ───────────────────────────────
+
+REGISTRY_20 = [f"t{i}" for i in range(20)]
+
+
+@pytest.fixture
+def head_settings(settings: Settings) -> Settings:
+    """Ten tools at most, four of them kept free: a fresh list fills six."""
+    return settings.model_copy(update={"tool_selection_max": 10, "tool_selection_headroom": 4})
+
+
+def _head_logs(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage().startswith("Default, memory and recent tools")]
+
+
+def _head_selector(
+    settings: Settings,
+    default: list[str],
+    memory: list[str] | None = None,
+    ranking: list[str] | None = None,
+) -> ToolSelector:
+    settings = settings.model_copy(update={"tool_selection_default": default})
+    return _selector(FakeManager(FakeIndexSession(ranking or ["t0", "t1"]), memory_tools=memory or []), settings)
+
+
+async def test_a_head_past_the_fresh_fill_is_sent_whole_with_one_warning(
+    head_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Eight head tools against a fill of six: all eight go out (never above the cap of ten), only two slots
+    stay free for ranked matches, and the operator is told once what to change."""
+    selector = _head_selector(head_settings, [f"t{i}" for i in range(10, 18)])
+
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        first = await selector.select(_schemas(REGISTRY_20), "hello")
+        second = await selector.select(_schemas(REGISTRY_20), "hello again")
+
+    assert _names(first.tools) == [f"t{i}" for i in range(10, 18)]  # exactly the head: ranked t0/t1 do not fit
+    assert _names(second.tools) == _names(first.tools)
+    logs = _head_logs(caplog)
+    assert [r.levelno for r in logs] == [logging.WARNING, logging.DEBUG]
+    message = logs[0].getMessage()
+    for fact in ("(8)", "tool_selection_max 10", "tool_selection_headroom 4", "2 free", "raise tool_selection_max"):
+        assert fact in message
+    assert "dropping" not in message
+
+
+def _t(*numbers: int) -> list[str]:
+    return [f"t{n}" for n in numbers]
+
+
+@pytest.mark.parametrize(
+    ("default", "memory", "recent", "dropped"),
+    [
+        (_t(10, 11, 12, 13, 14, 15), _t(16, 17, 18), _t(1, 2, 3), _t(2, 3)),  # recent tools go first
+        (_t(8, 9, 10, 11, 12, 13, 14, 15), _t(16, 17, 18, 19), [], _t(18, 19)),  # then memory tools, from the tail
+        (_t(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19), [], [], _t(18, 19)),  # default tools last
+    ],
+    ids=["recent-first", "then-memory", "defaults-last"],
+)
+async def test_a_head_past_the_cap_is_cut_from_the_tail_and_the_warning_names_what_went(
+    head_settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+    default: list[str],
+    memory: list[str],
+    recent: list[str],
+    dropped: list[str],
+) -> None:
+    selector = _head_selector(head_settings, default, memory)
+    head = [*default, *memory, *recent]
+
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        selection = await selector.select(_schemas(REGISTRY_20), "hello", recent)
+
+    assert len(head) == 12  # precondition: two more than the cap
+    assert _names(selection.tools) == sorted(head[:10], key=REGISTRY_20.index)  # the cap, registry order
+    [log] = _head_logs(caplog)
+    assert log.levelno == logging.WARNING
+    assert log.getMessage().endswith(
+        f"dropping: {', '.join(dropped)}; raise tool_selection_max or shorten tool_selection_default"
+    )
+    assert "(12)" in log.getMessage()
+
+
+async def test_the_cut_head_warns_again_only_when_what_is_dropped_changes_or_after_it_fit_again(
+    head_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = head_settings.model_copy(update={"tool_selection_default": _t(10, 11, 12, 13, 14, 15)})
+    manager = FakeManager(FakeIndexSession(["t0"]), memory_tools=_t(16, 17, 18))
+    selector = _selector(manager, settings)
+    schemas = _schemas(REGISTRY_20)
+    # (memory tools, recent tools, what the turn says about dropping)
+    turns: list[tuple[list[str], list[str], int | None]] = [
+        (_t(16, 17, 18), _t(1, 2, 3), logging.WARNING),  # drops t2, t3
+        (_t(16, 17, 18), _t(1, 2, 3), logging.DEBUG),  # the same set
+        (_t(16, 17, 18), _t(1, 2, 4), logging.WARNING),  # drops t2, t4: a different set
+        (_t(16, 17, 18), _t(1, 2, 4), logging.DEBUG),
+        ([], [], None),  # six head tools: the fresh fill, nothing to say
+        (_t(16, 17, 18), _t(1, 2, 4), logging.WARNING),  # the same set as two turns ago, after the head fit again
+    ]
+
+    seen: list[int | None] = []
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        for memory, recent, _ in turns:
+            manager.memory_tools = memory
+            before = len(_head_logs(caplog))
+            await selector.select(schemas, "hello", recent)
+            new = _head_logs(caplog)[before:]
+            seen.append(new[0].levelno if new else None)
+
+    assert seen == [level for *_, level in turns]
+
+
+async def test_a_head_under_the_fresh_fill_is_topped_up_with_ranked_matches_and_says_nothing(
+    head_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    selector = _head_selector(head_settings, _t(10, 11), ranking=_t(15, 16, 17, 18))
+
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        selection = await selector.select(_schemas(REGISTRY_20), "hello")
+
+    assert _names(selection.tools) == _t(10, 11, 15, 16, 17, 18)  # the head, then ranked, to the fill of six
+    assert _head_logs(caplog) == []
+
+
+async def test_a_head_exactly_the_fresh_fill_leaves_the_headroom_free_and_says_nothing(
+    head_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    selector = _head_selector(head_settings, _t(10, 11, 12, 13, 14, 15), ranking=_t(1, 2))
+
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        selection = await selector.select(_schemas(REGISTRY_20), "hello")
+
+    assert _names(selection.tools) == _t(10, 11, 12, 13, 14, 15)  # no ranked match fits
+    assert _head_logs(caplog) == []
+
+
+async def test_a_head_exactly_the_cap_is_sent_whole_with_the_over_fill_warning(
+    head_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    selector = _head_selector(head_settings, _t(10, 11, 12, 13, 14, 15, 16, 17, 18, 19), ranking=_t(1, 2))
+
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        selection = await selector.select(_schemas(REGISTRY_20), "hello")
+
+    assert _names(selection.tools) == _t(10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
+    [log] = _head_logs(caplog)
+    assert log.levelno == logging.WARNING
+    assert "(10)" in log.getMessage()
+    assert "0 free" in log.getMessage()
+    assert "dropping" not in log.getMessage()

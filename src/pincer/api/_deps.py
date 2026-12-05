@@ -16,6 +16,7 @@ no skills, no rate limiter — those stay in the CLI.
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 from pincer.api.approvals import request_web_approval
 from pincer.core.agent import Agent
@@ -24,7 +25,17 @@ from pincer.llm.cost_tracker import CostTracker
 from pincer.tools.bootstrap import register_default_tools
 from pincer.tools.registry import ToolRegistry
 
+if TYPE_CHECKING:
+    from pincer.config import Settings
+
 logger = logging.getLogger(__name__)
+
+
+def _openai_wire_reachable(settings: Settings) -> bool:
+    """Whether the default or a failover provider is OpenAI-wire, i.e. capped at 128 tools."""
+    from pincer.llm.router import is_openai_wire
+
+    return any(is_openai_wire(settings, name) for name in (settings.default_provider, *settings.fallback_providers))
 
 
 async def build_agent_from_settings() -> Agent:
@@ -57,10 +68,11 @@ async def build_agent_from_settings() -> Agent:
         approval_callback=request_web_approval,
         compactor=build_compactor(settings, router, cost_tracker, session_mgr, None),
     )
-    if settings.tool_selection_enabled:
+    if settings.tool_selection_enabled and _openai_wire_reachable(settings):
         from pincer.tools.selection import ToolSelector
 
-        # No MCP here: no ranking, but default and recent tools lead if the registry
-        # ever outgrows tool_selection_max, instead of the first 128 in registry order.
+        # No MCP here: no ranking and no memory tools, so selection only keeps the default and recent
+        # tools first when the registry outgrows the cap, instead of the first 128 in registry order.
+        # Without an OpenAI-wire provider nothing forces a trim, and the agent sends every tool.
         agent.tool_selector = ToolSelector(None, settings)
     return agent

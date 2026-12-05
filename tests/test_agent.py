@@ -32,7 +32,7 @@ from pincer.exceptions import LLMError, LLMOutputTruncatedError, ToolReportedErr
 from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, StreamTurnEvent, ToolCall, ToolResult
 from pincer.tools.builtin import files
 from pincer.tools.registry import ToolRegistry
-from pincer.tools.selection import ToolSelector
+from pincer.tools.selection import Selection, ToolSelector
 
 _DONE = LLMResponse(content="done", model="test", input_tokens=10, output_tokens=5, stop_reason="end_turn")
 _OPENAI_UNPAIRED = (
@@ -2132,10 +2132,11 @@ class _RecordingSelector(ToolSelector):
 
     async def select(
         self, schemas: list[dict[str, Any]], query: str, recent_tool_names: Iterable[str] = ()
-    ) -> list[dict[str, Any]]:
+    ) -> Selection:
         self.calls.append((query, list(recent_tool_names)))
         keep = self.keeps[min(len(self.calls), len(self.keeps)) - 1]
-        return [s for s in schemas if s["name"] in keep]
+        tools = [s for s in schemas if s["name"] in keep]
+        return Selection(tools, [s["name"] for s in tools])
 
 
 def _phone_and_google_registry(skill_text: str = "skill") -> ToolRegistry:
