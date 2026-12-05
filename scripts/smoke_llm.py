@@ -174,20 +174,21 @@ PROBE_ADDED_PREFIX = "openweathermap__"
 # Turn one has to make the model think (a thinking block must exist to be kept or dropped) and call no tool
 PROBE_TURN1 = (
     "Plan a day in Lviv with three stops. A opens at 9. B closes at 12. C is open 11 to 15. Walking: A to B 20 "
-    "minutes, B to C 40, A to C 15. Think about the order, then give it with arrival times in three short "
-    "lines. No tools are needed."
+    "minutes, B to C 40, A to C 15. Think it through step by step before you answer: check every order against "
+    "the opening hours, then give the best one with arrival times in three short lines. No tools are needed."
 )
+# Every paid request asks for this effort, on B and on the control alike. A deliberate deviation from the
+# deployment's own setting (medium skipped thinking on turn one in the first paid run): what is under test, the
+# cache and the thinking blocks across a tool addition, does not depend on how hard the model thinks.
+PROBE_EFFORT = "high"
 PROBE_TURN2 = "Different topic: what is the weather in Kyiv right now?"
 PROBE_CANNED_RESULT = json.dumps({"city": "Kyiv", "temp_c": 4, "conditions": "light rain", "wind_ms": 3})
 # A stand-in for turn one's reply in the free counts of a turn-two body (the real reply does not exist yet)
 PROBE_STUB_REPLY = "A at 9:00, then C at 11:00, then B is closed; so A, B at 9:20, C at 11:00."
 # A tool no request declares: an addition naming it must be refused (the free shape check's own control)
 PROBE_UNDECLARED_TOOL = "probe__never_declared"
-# The user turn of the deferred-breakpoint arm's second request: new text, and no tool is needed
-PROBE_TURN3 = "Thanks. One more thing: suggest a name for a small coffee shop in Lviv, in one line."
-# The labels of the seven paid requests (B: deferred, one conversation; C: the control; D: the same tools with a
-# deferred one moved last, so the breakpoint sits on it) and the nine free counts
-PROBE_PAID_LABELS = ("b1", "b2", "b3", "c1", "c2", "d1", "d2")
+# The labels of the five paid requests (B: deferred, one conversation; C: the control) and the nine free counts
+PROBE_PAID_LABELS = ("b1", "b2", "b3", "c1", "c2")
 PROBE_COUNT_LABELS = (
     "a",
     "b",
@@ -1723,10 +1724,19 @@ def _turn_three_check(b2: ProbeStep | None, b3: ProbeStep | None) -> Check:
     return Check("turn three", b3.reads >= needed and b3.writes <= PROBE_B3_WRITE_CEILING, detail)
 
 
-def _layout_check(b1: ProbeStep | None, b2: ProbeStep | None, d1: ProbeStep | None, d2: ProbeStep | None) -> Check:
-    """Is the tools breakpoint accepted and cached, on the tool registry order gives it (B) and on a deferred tool
-    (the arm D, the same tools with a deferred one last)? Each is read back when the next request reads the
-    previous prompt."""
+def _deferred_breakpoint_finding(counts: list[ProbeCount]) -> tuple[bool | None, str]:
+    """What the free count of B with a deferred tool moved last says about a breakpoint on a deferred tool: True
+    when the API rejected it (with its message), False when it was accepted, None when there is no such count."""
+    counted = next((c for c in counts if c.label == "b-reordered"), None)
+    if counted is None:
+        return None, ""
+    return (counted.tokens is None), counted.error
+
+
+def _layout_check(b1: ProbeStep | None, b2: ProbeStep | None, counts: list[ProbeCount]) -> Check:
+    """Is the tools breakpoint, where registry order puts it (B), accepted and read back by the next request? Said
+    along with it: whether a breakpoint on a deferred tool is possible at all (the free count of B with a
+    deferred tool last), because slice 7 has to know where the breakpoint may sit."""
     if b1 is None or b2 is None:
         return Check("layout", None, "B1 or B2 was not sent")
     kind = "deferred" if b1.cache_control_deferred else "core"
@@ -1736,20 +1746,15 @@ def _layout_check(b1: ProbeStep | None, b2: ProbeStep | None, d1: ProbeStep | No
     )
     if not (b1.writes > 0 and _prefix_read(b1, b2)):
         return Check("layout", False, f"{main}: not read back")
-    if d1 is None or d2 is None:
-        return Check("layout", None, f"{main}, read back; the deferred-breakpoint arm was not run")
-    if not d1.cache_control_deferred:
-        return Check(
-            "layout",
-            None,
-            f"{main}, read back; the arm's breakpoint was on {d1.cache_control_on}, not on a deferred tool",
+    rejected, error = _deferred_breakpoint_finding(counts)
+    if rejected:
+        finding = (
+            f"a breakpoint on a deferred tool is rejected: {error}; the tools breakpoint has to sit on the "
+            "last NON-deferred tool"
         )
-    arm = f"D1 wrote {d1.writes} with the breakpoint on the deferred tool {d1.cache_control_on}, D2 read {d2.reads}"
-    if not (d1.writes > 0 and _prefix_read(d1, d2)):
-        return Check("layout", False, f"{main}, read back; a breakpoint on a deferred tool does not cache ({arm})")
-    return Check(
-        "layout", True, f"{main}, read back; a breakpoint on a deferred tool is accepted and read back ({arm})"
-    )
+    else:
+        finding = "a breakpoint on a deferred tool was not exercised by any request"
+    return Check("layout", True, f"{main}, read back; {finding}")
 
 
 def _control_check(c1: ProbeStep | None, c2: ProbeStep | None) -> Check:
@@ -1763,7 +1768,9 @@ def _control_check(c1: ProbeStep | None, c2: ProbeStep | None) -> Check:
 
 
 def _drop_channel_check(c2: ProbeStep | None) -> Check:
-    dropped = c2.record.thinking_dropped if c2 is not None else 0
+    if c2 is None:
+        return Check("drop channel", None, "the control was not sent", decisive=False)
+    dropped = c2.record.thinking_dropped
     detail = f"the control reported {dropped} dropped thinking block(s) through the streamed reply"
     return Check("drop channel", dropped > 0, detail, decisive=False)
 
@@ -1779,7 +1786,9 @@ def _deferral_count_check(counts: list[ProbeCount], b1: ProbeStep | None) -> Che
 def _reordering_check(counts: list[ProbeCount]) -> Check:
     name, plain, moved = "reordering", _tokens(counts, "b"), _tokens(counts, "b-reordered")
     if plain is None or moved is None:
-        return Check(name, None, "the free count of B or of B reordered is missing", decisive=False)
+        return Check(
+            name, None, "nothing to compare: the free count of B or of B reordered gave no number", decisive=False
+        )
     return Check(name, plain == moved, f"count(B) {plain}, with a deferred tool moved last {moved}", decisive=False)
 
 
@@ -1792,7 +1801,7 @@ def evaluate(counts: list[ProbeCount], steps: list[ProbeStep], added_name: str) 
         _drops_check(s.get("b2"), s.get("b3"), s.get("c2")),
         _tool_check(s.get("b2"), added_name),
         _turn_three_check(s.get("b2"), s.get("b3")),
-        _layout_check(s.get("b1"), s.get("b2"), s.get("d1"), s.get("d2")),
+        _layout_check(s.get("b1"), s.get("b2"), counts),
         _control_check(s.get("c1"), s.get("c2")),
         _drop_channel_check(s.get("c2")),
         _deferral_count_check(counts, s.get("b1")),
@@ -1857,7 +1866,13 @@ def _probe_kwargs(
     private, but they are the one place Pincer's request is made and `complete()` would swallow the beta
     rejection the probe has to record; a test pins their signatures so a rename breaks loudly."""
     kwargs = provider._build_kwargs(
-        [LLMMessage(role=MessageRole.USER, content=PROBE_TURN1)], tools, BASELINE_MODEL, PROBE_MAX_TOKENS, None, system
+        [LLMMessage(role=MessageRole.USER, content=PROBE_TURN1)],
+        tools,
+        BASELINE_MODEL,
+        PROBE_MAX_TOKENS,
+        None,
+        system,
+        reasoning_effort=PROBE_EFFORT,
     )
     kwargs["messages"] = history
     # drops are what the probe reads, so the API must report them (a strict-binding setting would answer 400)
@@ -1910,11 +1925,7 @@ def _tool_shape(tool: dict[str, Any]) -> dict[str, Any]:
 
 
 def _shapes(
-    provider: AnthropicCompatibleProvider,
-    system: str,
-    tools_b: list[dict[str, Any]],
-    tools_d: list[dict[str, Any]],
-    added_name: str,
+    provider: AnthropicCompatibleProvider, system: str, tools_b: list[dict[str, Any]], added_name: str
 ) -> dict[str, Any]:
     """The exact block shapes of the deferred conversation (B1), recorded so slice 7 builds the same ones."""
     sent = _probe_kwargs(provider, [_user_turn(PROBE_TURN1)], tools_b, system, (PROBE_BETA,))
@@ -1924,11 +1935,6 @@ def _shapes(
         "deferred_tool": _tool_shape(first_deferred) if first_deferred else None,
         "tool_with_breakpoint": _tool_shape(marked) if marked else None,
         "tool_addition_message": tool_addition([added_name]),
-        "deferred_last": {
-            "tool": tools_d[-1]["name"],
-            "was_at": [t["name"] for t in tools_b].index(tools_d[-1]["name"]) + 1,
-            "now_at": len(tools_d),
-        },
         "system_block": {k: v for k, v in sent["system"][-1].items() if k != "text"},
         "top_level_cache_control": sent.get("cache_control"),
         "thinking": sent["thinking"],
@@ -1962,10 +1968,10 @@ class _StopProbe(Exception):
     """The probe cannot go on; `Probe` says why."""
 
 
-def _step_problem(step: ProbeStep, *, starts: bool, thinking_required: bool = True) -> str:
-    """Why a request voids the run, or "". `starts` marks the first request of an arm (B1, C1, D1), which has to be
-    a cold write for its numbers to mean anything; B1 and C1 also need a thinking block to keep or drop (D1 does
-    not: whether a prefix is read does not depend on it)."""
+def _step_problem(step: ProbeStep, *, starts: bool) -> str:
+    """Why a request voids the run, or "". `starts` marks the first request of an arm (B1, C1), which has to be a
+    cold write for its numbers to mean anything and to return a thinking block for the next request to keep or
+    drop."""
     if step.record.stop_reason == STOP_REASON_MAX_TOKENS:
         return (
             f"{step.label} hit max_tokens ({PROBE_MAX_TOKENS}): a truncated reply says nothing about "
@@ -1973,7 +1979,7 @@ def _step_problem(step: ProbeStep, *, starts: bool, thinking_required: bool = Tr
         )
     if starts and (step.reads != 0 or step.writes == 0):
         return f"{step.label} was not a cold start: it wrote {step.writes} tokens and read {step.reads}"
-    if starts and thinking_required and step.thinking_blocks == 0:
+    if starts and step.thinking_blocks == 0:
         return f"{step.label} returned no thinking block: there is nothing for the next request to keep or drop"
     return ""
 
@@ -2053,25 +2059,22 @@ async def run_probe(
     gate: RequestGate,
     nonce: str,
     control_nonce: str,
-    reorder_nonce: str,
     prices: PriceTable,
     emit: Callable[[str], object] = print,
     counts_only: bool = False,
     shape_gate: bool = True,
 ) -> Probe:
-    """The seven paid requests: B1-B3 one conversation with every non-core tool deferred (turn two surfaces
-    `added_name`), C1-C2 the control that edits tools[] instead, D1-D2 the same tools with a deferred one last,
-    so the breakpoint sits on it (never sent once anything above has stopped the run)."""
+    """The five paid requests: B1-B3 one conversation with every non-core tool deferred (turn two surfaces
+    `added_name`), C1-C2 the control that edits tools[] instead."""
     probe = Probe()
     core = tuple(core_names)
-    if problem := _registry_problem(schemas, core, added_name, (nonce, control_nonce, reorder_nonce)):
+    if problem := _registry_problem(schemas, core, added_name, (nonce, control_nonce)):
         probe.invalid = problem
         return probe
     tools_a = nonce_first_core(schemas, nonce, core)
     tools_b = deferred(tools_a, core)
     probe.counts = await _probe_counts(provider, system, tools_a, tools_b, core, added_name, gate)
-    tools_d = deferred_last(deferred(nonce_first_core(schemas, reorder_nonce, core), core))
-    probe.shapes = _shapes(provider, system, tools_b, tools_d, added_name)
+    probe.shapes = _shapes(provider, system, tools_b, added_name)
     probe.shape_checks = _shape_checks(probe.counts)
     shapes = {c.name: c for c in probe.shape_checks}
     if shapes["undeclared refused"].passed is False:
@@ -2100,7 +2103,6 @@ async def run_probe(
             betas: Sequence[str],
             *,
             starts: bool,
-            thinking_required: bool = True,
         ) -> Any:
             """One paid request, stopping the whole run (never retrying) when it cannot be trusted or went wrong."""
             try:
@@ -2116,7 +2118,7 @@ async def run_probe(
                 raise _StopProbe from e
             probe.steps.append(_probe_step(label, len(probe.steps) + 1, calls[-1], prices))
             emit(f"{label}: done")
-            if problem := _step_problem(probe.steps[-1], starts=starts, thinking_required=thinking_required):
+            if problem := _step_problem(probe.steps[-1], starts=starts):
                 probe.invalid = problem
                 raise _StopProbe
             return calls[-1].message
@@ -2149,9 +2151,6 @@ async def run_probe(
                     "thinking, so the probe cannot be trusted to notice a cache write or a dropped block"
                 )
                 raise _StopProbe
-            reply = await send("d1", [first], tools_d, (PROBE_BETA,), starts=True, thinking_required=False)
-            third = _user_turn(PROBE_TURN3)
-            await send("d2", [first, _replayed(provider, reply), third], tools_d, (PROBE_BETA,), starts=False)
         except _StopProbe:
             pass
     probe.checks = evaluate(probe.counts, probe.steps, added_name)
@@ -2206,12 +2205,9 @@ def render_probe(probe: Probe, meta: dict[str, Any]) -> list[str]:
             f"layout: cache_control on {first.cache_control_on} ({kind}), tool {first.cache_control_index + 1} of "
             f"{first.tools_declared} declared, {first.tools_deferred} of them deferred"
         )
-    if (arm := next((s for s in probe.steps if s.label == "d1"), None)) is not None:
-        kind = "a deferred tool" if arm.cache_control_deferred else "a core tool"
-        lines.append(
-            f"layout, deferred tool last: cache_control on {arm.cache_control_on} ({kind}), tool "
-            f"{arm.cache_control_index + 1} of {arm.tools_declared} declared"
-        )
+    rejected, error = _deferred_breakpoint_finding(probe.counts)
+    if rejected:
+        lines.append(f"finding: a breakpoint on a deferred tool is rejected: {error}")
     lines += [_check_line(c) for c in probe.checks]
     for name, reason in (
         ("INVALID", probe.invalid),
@@ -2226,6 +2222,20 @@ def render_probe(probe: Probe, meta: dict[str, Any]) -> list[str]:
     lines.append(f"paid requests: {len(probe.steps)}, total ${cost:.6f}")
     lines.append(f"verdict: {probe.verdict}")
     return lines
+
+
+def _findings(probe: Probe) -> dict[str, Any]:
+    """What the probe learned beyond its checks, for slice 7: whether a breakpoint on a deferred tool is allowed."""
+    rejected, error = _deferred_breakpoint_finding(probe.counts)
+    return {
+        "breakpoint_on_deferred_tool": {"rejected": bool(rejected), "error": error if rejected else ""},
+        "slice_7": (
+            "the tools cache breakpoint must sit on the last non-deferred tool: the API rejects cache_control on a "
+            "deferred tool, and the system prompt's breakpoint after the tools still covers tools and system together"
+            if rejected
+            else ""
+        ),
+    }
 
 
 def save_probe(probe: Probe, meta: dict[str, Any], out_dir: Path, settings: Settings) -> Path:
@@ -2260,6 +2270,7 @@ def save_probe(probe: Probe, meta: dict[str, Any], out_dir: Path, settings: Sett
         if first
         else None,
         "shapes": probe.shapes,
+        "findings": _findings(probe),
         "shape_checks": [asdict(c) for c in probe.shape_checks],
         "checks": [asdict(c) for c in probe.checks],
         "steps": [asdict(s) for s in probe.steps],
@@ -2272,7 +2283,7 @@ def save_probe(probe: Probe, meta: dict[str, Any], out_dir: Path, settings: Sett
 def probe_plan(settings: Settings, *, counts_only: bool = False) -> list[PlannedRequest]:
     """Every request a probe sends, in order: the five paid requests (none with `counts_only`), then the free counts."""
     target = f"{settings.default_provider}:{BASELINE_MODEL}"
-    effort, thinking = settings.reasoning_effort or "-", settings.thinking or "-"
+    effort, thinking = PROBE_EFFORT, settings.thinking or "-"
 
     def request(label: str, kind: str, max_tokens: int) -> PlannedRequest:
         return PlannedRequest(
@@ -2329,7 +2340,7 @@ async def _probe_live(
         print(f"  FAIL  no deferred tool starts with {PROBE_ADDED_PREFIX!r}, so turn two has nothing to add")
         return 1
     provider = build(settings, "anthropic", BASELINE_MODEL)
-    nonce, control_nonce, reorder_nonce = secrets.token_hex(8), secrets.token_hex(8), secrets.token_hex(8)
+    nonce, control_nonce = secrets.token_hex(8), secrets.token_hex(8)
     try:
         probe = await run_probe(
             provider,
@@ -2340,7 +2351,6 @@ async def _probe_live(
             gate=RequestGate(planned + PROBE_SLACK_REQUESTS, PROBE_MAX_COST_USD),
             nonce=nonce,
             control_nonce=control_nonce,
-            reorder_nonce=reorder_nonce,
             prices=load_price_table(),
             emit=lambda line: print(redact(line, settings)),
             counts_only=args.count_only,
@@ -2350,11 +2360,10 @@ async def _probe_live(
         await provider.close()
     meta = {
         "model": BASELINE_MODEL,
-        "effort": settings.reasoning_effort or "-",
+        "effort": PROBE_EFFORT,
         "thinking": settings.thinking or "-",
         "nonce": nonce,
         "control_nonce": control_nonce,
-        "reorder_nonce": reorder_nonce,
         "max_tokens": PROBE_MAX_TOKENS,
         "count_only": args.count_only,
         "added_tool": added,
