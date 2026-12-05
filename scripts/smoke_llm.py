@@ -41,16 +41,24 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
+import secrets
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pincer.config import Settings
-from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+from pincer.config.pricing import PriceTable, TokenUsage, load_price_table
+from pincer.llm.anthropic_common import AnthropicCompatibleProvider, _thinking_dropped, _usage_counts
 from pincer.llm.base import (
     STOP_REASON_MAX_TOKENS,
     BaseLLMProvider,
@@ -72,6 +80,8 @@ from pincer.llm.router import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     from openai.types.shared import ReasoningEffort as OpenAIReasoningEffort
 
     from pincer.config.llm import ReasoningEffort, ThinkingMode
@@ -88,6 +98,49 @@ _MIN_REDACTED_KEY_LENGTH = 8
 MAX_LIVE_REQUESTS = 40
 # The OpenAI-wire checks: small, as reasoning and text share it (max_completion_tokens).
 OPENAI_MAX_TOKENS = 512
+
+# ── Cost baseline (sdk-upgrade-deferred-tools, slice 1) ──
+# The model, ceilings and conversation of `--cost-baseline`. The same script is run again after the change.
+BASELINE_MODEL = "claude-sonnet-5-5"
+# Hard stops of a live baseline: priced spend, and requests beyond the planned ones (a model that loops on tools)
+BASELINE_MAX_COST_USD = 0.75
+BASELINE_SLACK_REQUESTS = 3
+# A ceiling on one reply, not a cost: tight enough to bound spend, loose enough that adaptive thinking
+# never ends in a truncation refusal. Not part of the cached prefix.
+BASELINE_MAX_TOKENS = 16000
+BASELINE_USER = "baseline-user"
+BASELINE_CHANNEL = "baseline"
+# The five user turns (text, tool-name prefix the turn is expected to call). Turn 3 changes topic to
+# something only a different tool can answer; nothing else is judged.
+BASELINE_TURNS: tuple[tuple[str, str | None], ...] = (
+    ("I'm planning a weekend trip to Lviv. Name three things worth seeing, in two sentences.", None),
+    ("We like old architecture and coffee. Which of your three suits that best? One sentence.", None),
+    ("Different topic: what is the weather in Kyiv right now?", "openweathermap__"),
+    ("And is that warm for this time of year? One sentence.", None),
+    ("Thanks. Sum up this whole conversation in one sentence.", None),
+)
+# What a stubbed tool call returns, by name prefix; no tool is ever really executed in a baseline.
+BASELINE_CANNED_RESULTS = {
+    "openweathermap__": json.dumps({"city": "Kyiv", "temp_c": 4, "conditions": "light rain", "wind_ms": 3}),
+}
+# The free token counts a baseline takes of request 1 (`count_split` takes them in this order)
+BASELINE_COUNT_LABELS = (
+    "message-alone",
+    "tools-as-sent",
+    "tools-without-nonce",
+    "system-prompt",
+    "tools-and-system-prompt",
+    "one-trivial-tool",
+    "always-included-tools",
+)
+BASELINE_COUNT_CALLS = len(BASELINE_COUNT_LABELS)
+# The smallest tool the API accepts: counting it measures the fixed overhead of declaring any tool
+BASELINE_FLOOR_TOOL = {
+    "name": "noop",
+    "description": "Do nothing.",
+    "input_schema": {"type": "object", "properties": {}},
+}
+BASELINE_DEFAULT_RESULT = json.dumps({"note": "stubbed by the cost baseline; no tool was executed"})
 
 Status = Literal["PASS", "FAIL", "SKIP"]
 BuildFn = Callable[[Settings, str, str], BaseLLMProvider]
@@ -276,6 +329,7 @@ class PlannedRequest:
     effort: str
     thinking: str
     replays_thinking: bool
+    kind: str = "messages"  # "count_tokens" for the free token counts of the cost baseline
 
 
 # The check a request belongs to, for the dry-run list
@@ -862,10 +916,571 @@ async def plan_requests(
 
 
 def _plan_line(request: PlannedRequest) -> str:
+    kind = "" if request.kind == "messages" else f" kind={request.kind}"
     return (
         f"{request.target} check={request.check} max_tokens={request.max_tokens} "
-        f"effort={request.effort} thinking={request.thinking} replay={'yes' if request.replays_thinking else 'no'}"
+        f"effort={request.effort} thinking={request.thinking} "
+        f"replay={'yes' if request.replays_thinking else 'no'}{kind}"
     )
+
+
+# ── Cost baseline: what a conversation costs today (sdk-upgrade-deferred-tools, slice 1) ──
+
+
+class LiveLimitReached(RuntimeError):
+    """A live baseline hit its request or spend ceiling; the request that would exceed it is not sent."""
+
+
+class BaselineRefused(RuntimeError):
+    """A free precondition of the baseline failed; nothing was sent."""
+
+
+class RequestGate:
+    """Every live request asks `admit` first: one past the limit, or after the spend cap is passed, is refused
+    before anything is sent."""
+
+    def __init__(self, limit: int, max_cost_usd: float) -> None:
+        self.limit = limit
+        self.max_cost_usd = max_cost_usd
+        self.sent = 0
+        self.spent = 0.0
+
+    def admit(self) -> None:
+        if self.sent >= self.limit:
+            raise LiveLimitReached(f"request limit of {self.limit} reached; nothing more was sent")
+        if self.spent >= self.max_cost_usd:
+            raise LiveLimitReached(
+                f"spend cap of ${self.max_cost_usd:.2f} reached (${self.spent:.4f}); nothing more was sent"
+            )
+        self.sent += 1
+
+    def add_cost(self, usd: float) -> None:
+        self.spent += usd
+
+
+@dataclass
+class CapturedCall:
+    """One request the provider sent: its kwargs as handed to the SDK, the client, and the SDK's final message."""
+
+    kwargs: dict[str, Any]
+    client: Any
+    message: Any = None
+
+
+@dataclass
+class BaselineCore:
+    """What a baseline runs on: the agent, its registry and MCP manager, and how to shut them down."""
+
+    agent: Any
+    tools: Any
+    mcp_manager: Any
+    close: Callable[[], Awaitable[None]]
+
+
+@dataclass
+class RequestRecord:
+    turn: int
+    usage: TokenUsage
+    cost_usd: float
+    tools_called: tuple[str, ...]
+    stop_reason: str
+    thinking_dropped: int
+    raw_usage: dict[str, Any]
+    tools_count: int
+    tools_sha256: str
+    system_sha256: str
+
+
+@dataclass
+class RegistryCensus:
+    """What the registry holds, as an Anthropic-only deployment sends it today."""
+
+    tool_count: int
+    servers: dict[str, int | None]  # enabled MCP servers: tools registered, None when not connected
+    disabled: tuple[str, ...]
+    always_included: tuple[str, ...]  # the selector's head: default tools and the memory server's tools
+    selection_applies: bool
+
+
+@dataclass
+class TokenSplit:
+    """The API's own token counts for pieces of request 1, each over the same one-message conversation."""
+
+    empty: int  # the first user message alone
+    tools_only: int  # + the declared tools as sent (with the run's nonce)
+    tools_clean: int  # + the declared tools without the nonce
+    system_only: int  # + the system prompt
+    full: int  # + both: what request 1 really carried
+    floor: int  # + one trivial tool: the fixed overhead Anthropic adds whenever tools are declared
+    always_included: int  # + only the always-included tools
+
+    @property
+    def tools_tokens(self) -> int:
+        """The declared tools, without the nonce (includes the fixed overhead, see `floor_tokens`)."""
+        return self.tools_clean - self.empty
+
+    @property
+    def nonce_tokens(self) -> int:
+        """What the run's nonce added to the tools it sent."""
+        return self.tools_only - self.tools_clean
+
+    @property
+    def system_tokens(self) -> int:
+        return self.system_only - self.empty
+
+    @property
+    def floor_tokens(self) -> int:
+        return self.floor - self.empty
+
+    @property
+    def always_tokens(self) -> int:
+        return self.always_included - self.empty
+
+
+@dataclass
+class Baseline:
+    requests: list[RequestRecord] = field(default_factory=list)
+    refused: str = ""  # why the run stopped early (a gate limit), "" when it ran to the end
+    census: RegistryCensus | None = None
+    split: TokenSplit | None = None
+
+    @property
+    def total_cost(self) -> float:
+        return sum(r.cost_usd for r in self.requests)
+
+    @property
+    def reconciliation(self) -> int | None:
+        """The counted prompt of request 1 minus the prompt it was really billed for; near 0 when the split is sound."""
+        if self.split is None or not self.requests:
+            return None
+        return self.split.full - self.requests[0].usage.prompt_tokens
+
+    @property
+    def cold(self) -> bool:
+        """Request 1 wrote the prefix to the cache and read none of it. Otherwise another run's cache was
+        warm (or caching is off) and the numbers are not a cold-cache baseline."""
+        if not self.requests:
+            return False
+        usage = self.requests[0].usage
+        return usage.cache_read_tokens == 0 and usage.cache_write_5m_tokens + usage.cache_write_1h_tokens > 0
+
+    @property
+    def turn_costs(self) -> dict[int, float]:
+        costs: dict[int, float] = {}
+        for r in self.requests:
+            costs[r.turn] = costs.get(r.turn, 0.0) + r.cost_usd
+        return costs
+
+
+@contextmanager
+def capture_requests(gate: RequestGate, provider: str, prices: PriceTable) -> Iterator[list[CapturedCall]]:
+    """Record every request an Anthropic provider sends while the block runs: its kwargs, its client and the
+    SDK's final message, each admitted by `gate` first and priced when it returns. `_call_with_retry` is the
+    one place the agent's requests pass through."""
+    calls: list[CapturedCall] = []
+    original = AnthropicCompatibleProvider._call_with_retry
+
+    async def capturing(self: AnthropicCompatibleProvider, kwargs: dict[str, Any]) -> Any:
+        gate.admit()
+        call = CapturedCall(deepcopy(kwargs), self._client)
+        calls.append(call)
+        call.message = await original(self, kwargs)
+        gate.add_cost(_cost(call, provider, prices))
+        return call.message
+
+    AnthropicCompatibleProvider._call_with_retry = capturing  # type: ignore[method-assign]
+    try:
+        yield calls
+    finally:
+        AnthropicCompatibleProvider._call_with_retry = original  # type: ignore[method-assign]
+
+
+def _sha256(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _usage(call: CapturedCall) -> TokenUsage:
+    return TokenUsage(**_usage_counts(call.message.usage))
+
+
+def _cost(call: CapturedCall, provider: str, prices: PriceTable) -> float:
+    return prices.cost(provider, call.kwargs["model"], _usage(call))
+
+
+def _record(turn: int, call: CapturedCall, provider: str, prices: PriceTable) -> RequestRecord:
+    message = call.message
+    tools = call.kwargs.get("tools") or []
+    return RequestRecord(
+        turn=turn,
+        usage=_usage(call),
+        cost_usd=_cost(call, provider, prices),
+        tools_called=tuple(b.name for b in message.content if b.type == "tool_use"),
+        stop_reason=message.stop_reason or "",
+        thinking_dropped=len(_thinking_dropped(message)),
+        raw_usage=message.usage.model_dump(mode="json"),
+        tools_count=len(tools),
+        tools_sha256=_sha256(tools),
+        system_sha256=_sha256(call.kwargs.get("system") or ""),
+    )
+
+
+async def registry_census(tools: Any, mcp_manager: Any, selector: Any) -> RegistryCensus:
+    """The registry as `pincer run` would send it. The always-included set is the selector's own head (default
+    tools, then every tool of the memory MCP server): `_head` is private, but it is the one place that rule
+    lives, and a rename in slice 6 should break this loudly."""
+    schemas = tools.get_schemas()
+    statuses = await mcp_manager.list_servers() if mcp_manager is not None else []
+    return RegistryCensus(
+        tool_count=len(schemas),
+        servers={s["name"]: s["tool_count"] if s["connected"] else None for s in statuses if s["enabled"]},
+        disabled=tuple(s["name"] for s in statuses if not s["enabled"]),
+        always_included=tuple(selector._head(schemas, ())) if selector is not None else (),
+        selection_applies=selector.applies(schemas) if selector is not None else False,
+    )
+
+
+async def count_split(first: CapturedCall, always_included: Sequence[str], nonce: str, gate: RequestGate) -> TokenSplit:
+    """Count pieces of request 1 with the API's token counter (free, and the real tokenizer): the same one
+    message alone, with the tools alone, with the system prompt alone, and with both. Tools and system are
+    never counted together except in `full`, so each piece is a difference against the message alone."""
+    messages = first.kwargs["messages"]
+    tools, system = first.kwargs["tools"], first.kwargs["system"]
+    clean = [{**tools[0], "description": tools[0]["description"].removesuffix(_nonce_suffix(nonce))}, *tools[1:]]
+    wanted = set(always_included)
+
+    async def count(**declared: Any) -> int:
+        gate.admit()
+        return int(
+            (
+                await first.client.messages.count_tokens(model=first.kwargs["model"], messages=messages, **declared)
+            ).input_tokens
+        )
+
+    return TokenSplit(
+        empty=await count(),
+        tools_only=await count(tools=tools),
+        tools_clean=await count(tools=clean),
+        system_only=await count(system=system),
+        full=await count(tools=tools, system=system),
+        floor=await count(tools=[BASELINE_FLOOR_TOOL]),
+        always_included=await count(tools=[t for t in clean if t["name"] in wanted]) if wanted else 0,
+    )
+
+
+def _nonce_suffix(nonce: str) -> str:
+    return f" [run {nonce}]"
+
+
+def with_nonce(schemas: list[dict[str, Any]], nonce: str) -> list[dict[str, Any]]:
+    """`schemas` with a per-run marker on the first tool's description. Cache entries are keyed on the whole
+    prefix and the tools come first, so this makes the run's prefix new to the cache (a cold start) while
+    the other tools and the system prompt stay exactly as the app sends them."""
+    if not schemas:
+        return schemas
+    first = {**schemas[0], "description": (schemas[0].get("description") or "") + _nonce_suffix(nonce)}
+    return [first, *schemas[1:]]
+
+
+async def _canned_execute(name: str, arguments: dict[str, Any], context: dict[str, Any] | None = None) -> str:
+    """Stands in for `ToolRegistry.execute`: the model's call gets a fixed answer and nothing runs."""
+    for prefix, result in BASELINE_CANNED_RESULTS.items():
+        if name.startswith(prefix):
+            return result
+    return BASELINE_DEFAULT_RESULT
+
+
+async def run_baseline(
+    core: BaselineCore,
+    settings: Settings,
+    *,
+    gate: RequestGate,
+    nonce: str,
+    prices: PriceTable,
+    emit: Callable[[str], object] = print,
+) -> Baseline:
+    """The five baseline turns through the real agent loop; one record per request sent."""
+    baseline = Baseline(census=await registry_census(core.tools, core.mcp_manager, core.agent.tool_selector))
+    names = core.tools.list_tools()
+    for _prompt, expected in BASELINE_TURNS:
+        if expected is not None and not any(name.startswith(expected) for name in names):
+            raise BaselineRefused(
+                f"no registered tool starts with {expected!r}, so the topic-change turn cannot be answered"
+            )
+    real_execute, real_schemas = core.tools.execute, core.tools.get_schemas
+    core.tools.execute = _canned_execute
+    core.tools.get_schemas = lambda: with_nonce(real_schemas(), nonce)
+    try:
+        with capture_requests(gate, settings.default_provider, prices) as calls:
+            for number, (prompt, _expected) in enumerate(BASELINE_TURNS, start=1):
+                start = len(calls)
+                try:
+                    await core.agent.handle_message(BASELINE_USER, BASELINE_CHANNEL, prompt, memory=False)
+                except LiveLimitReached as e:
+                    baseline.refused = str(e)
+                    break
+                finally:
+                    # the requests that went out are reported, also those of a turn that was cut off
+                    done = [c for c in calls[start:] if c.message is not None]
+                    baseline.requests += [_record(number, c, settings.default_provider, prices) for c in done]
+            if not baseline.refused and calls:
+                try:
+                    baseline.split = await count_split(calls[0], baseline.census.always_included, nonce, gate)
+                except LiveLimitReached as e:
+                    baseline.refused = str(e)
+    finally:
+        core.tools.execute, core.tools.get_schemas = real_execute, real_schemas
+    return baseline
+
+
+def baseline_plan(settings: Settings) -> list[PlannedRequest]:
+    """Every request a baseline sends, in order: the turns' paid requests, then the free token counts."""
+    target = f"{settings.default_provider}:{BASELINE_MODEL}"
+    effort, thinking = settings.reasoning_effort or "-", settings.thinking or "-"
+
+    def request(label: str, kind: str, max_tokens: int) -> PlannedRequest:
+        return PlannedRequest(
+            target, f"cost-baseline/{label}", BASELINE_MODEL, max_tokens, effort, thinking, False, kind
+        )
+
+    paid: list[PlannedRequest] = []
+    for number, (_prompt, expected) in enumerate(BASELINE_TURNS, start=1):
+        paid.append(request(f"turn-{number}", "messages", BASELINE_MAX_TOKENS))
+        if expected is not None:  # the turn calls a tool, and its result goes back in one more request
+            paid.append(request(f"turn-{number}-tool-result", "messages", BASELINE_MAX_TOKENS))
+    return [*paid, *[request(f"count-{label}", "count_tokens", 0) for label in BASELINE_COUNT_LABELS]]
+
+
+def source_state(repo: Path, base: str = "origin/dev") -> dict[str, Any]:
+    """Which commit a baseline ran on, and whether the shipped code (src, lock, dependencies, config) still equals
+    `base`: a baseline taken on a branch that only adds tooling is a baseline of `base`."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
+        ).stdout.strip()  # noqa: S603, S607
+
+    diff = git("diff", "--stat", base, "--", "src", "uv.lock", "pyproject.toml", "pincer.toml")
+    return {
+        "head": git("rev-parse", "--short", "HEAD"),
+        "base": git("rev-parse", "--short", base),
+        "src_identical": diff == "",
+        "diff_stat": diff,
+    }
+
+
+def render_baseline(baseline: Baseline, settings: Settings, meta: dict[str, Any]) -> list[str]:
+    """What a baseline prints: the run's identity, the cold-cache verdict, the registry, the token split, every
+    request, each turn's cost and the total. The system prompt text is never printed."""
+    src = meta["source"]
+    lines = [
+        f"cost baseline: {meta['model']} effort={meta['effort']} thinking={meta['thinking']} nonce={meta['nonce']}",
+        f"source: HEAD {src['head']}, base {src['base']}, src/lock/config identical to base: "
+        f"{'yes' if src['src_identical'] else 'NO'}",
+    ]
+    if baseline.census is not None:
+        lines += render_census(baseline.census)
+    if baseline.requests:
+        usage = baseline.requests[0].usage
+        written = usage.cache_write_5m_tokens + usage.cache_write_1h_tokens
+        if baseline.cold:
+            lines.append(f"cold cache: yes (request 1 wrote {written} tokens, read 0)")
+        else:
+            lines.append(
+                f"cold cache: NO, INVALID BASELINE (request 1 wrote {written} tokens and "
+                f"read {usage.cache_read_tokens})"
+            )
+    if (split := baseline.split) is not None:
+        lines += [
+            f"tools block: {split.tools_tokens} tokens (API token counting; includes ~{split.floor_tokens} of fixed "
+            f"tool-use overhead; the run's nonce, +{split.nonce_tokens}, is not counted)",
+            f"system prompt: {split.system_tokens} tokens (API token counting)",
+            f"always-included tools: {split.always_tokens} tokens",
+            f"counted vs billed (request 1): counted {split.full}, billed "
+            f"{baseline.requests[0].usage.prompt_tokens}, difference {baseline.reconciliation:+d}",
+        ]
+    for number, record in enumerate(baseline.requests, start=1):
+        u = record.usage
+        lines.append(
+            f"turn {record.turn} request {number}: input={u.input_tokens} write5m={u.cache_write_5m_tokens} "
+            f"write1h={u.cache_write_1h_tokens} read={u.cache_read_tokens} out={u.output_tokens} "
+            f"cost=${record.cost_usd:.6f} stop={record.stop_reason} dropped={record.thinking_dropped} "
+            f"tools: {', '.join(record.tools_called) or '-'}"
+        )
+    lines += [f"turn {turn} total: ${cost:.6f}" for turn, cost in baseline.turn_costs.items()]
+    lines.append(
+        f"total, {len(baseline.turn_costs)} turns / {len(baseline.requests)} requests: ${baseline.total_cost:.6f}"
+    )
+    if baseline.refused:
+        lines.append(f"REFUSED: {baseline.refused}")
+    return lines
+
+
+def save_baseline(baseline: Baseline, meta: dict[str, Any], out_dir: Path) -> Path:
+    """The run as JSON under `out_dir`, raw API usage included. No prompt text: lengths and hashes only."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"baseline-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+    split = baseline.split
+    document = {
+        "meta": meta,
+        "cold": baseline.cold,
+        "refused": baseline.refused,
+        "census": asdict(baseline.census) if baseline.census else None,
+        "split": {**asdict(split), "tools_tokens": split.tools_tokens, "nonce_tokens": split.nonce_tokens,
+                  "system_tokens": split.system_tokens, "floor_tokens": split.floor_tokens,
+                  "always_tokens": split.always_tokens, "reconciliation": baseline.reconciliation} if split else None,
+        "requests": [asdict(r) for r in baseline.requests],
+        "turn_costs": baseline.turn_costs,
+        "total_cost": baseline.total_cost,
+    }  # fmt: skip
+    path.write_text(json.dumps(document, indent=2))
+    return path
+
+
+def render_census(census: RegistryCensus) -> list[str]:
+    applies = "yes" if census.selection_applies else "no: every registered tool is sent"
+    lines = [
+        f"tools registered: {census.tool_count}",
+        f"selection applies: {applies}",
+        f"always-included: {len(census.always_included)} (default tools + every tool of the memory MCP server)",
+    ]
+    lines += [
+        f"  {name}: {f'{count} tools' if count is not None else 'NOT CONNECTED'}"
+        for name, count in census.servers.items()
+    ]
+    return [*lines, *[f"  {name}: disabled" for name in census.disabled]]
+
+
+def isolate_environment(out_dir: Path) -> None:
+    """Point everything a baseline writes at `out_dir` and bound one reply, before Settings is built: the app's
+    database becomes a scratch SQLite file (never the owner's), and max_tokens becomes the baseline's ceiling.
+    The environment wins over .env for both."""
+    os.environ["PINCER_DATABASE_URL"] = f"sqlite:///{out_dir / 'baseline.db'}"
+    os.environ["PINCER_MAX_TOKENS"] = str(BASELINE_MAX_TOKENS)
+
+
+def scratch_database_problem(settings: Settings, out_dir: Path) -> str | None:
+    """Why the app's database is not the scratch file isolation set up, if it is not. Checked on what the
+    app will really open (`get_sync_url`), not on what `isolate_environment` meant to do; the URL itself
+    is never printed (it carries the owner's credentials)."""
+    from sqlalchemy.engine import make_url
+
+    from pincer.db.engine import get_sync_url
+
+    url = make_url(get_sync_url(settings.db_path))
+    if url.get_backend_name() != "sqlite" or url.database != str(out_dir / "baseline.db"):
+        return "the app's database is not the scratch file under --out-dir; refusing to touch it"
+    return None
+
+
+async def build_real_core(settings: Settings, out_dir: Path) -> BaselineCore:
+    """The app's own core, as `pincer run` builds it: the real registry (built-ins, every enabled MCP server,
+    skills, the language tool, and send_file / send_image with no channel behind them), the real system-prompt
+    builder and the real provider. Live glue: it starts the MCP servers (local subprocesses), so it is only
+    exercised by a real run, never by the tests. `isolate_environment` has already pointed the database at a
+    scratch file. Background compaction is switched off: a request nobody planned must not leave the machine."""
+    from pincer.cli.run import _build_core, _register_channel_bound_tools
+    from pincer.db.engine import dispose_engines
+
+    core = await _build_core(settings)
+    _register_channel_bound_tools(core.tools, {})
+    core.agent._compactor = None
+
+    async def close() -> None:
+        steps = [core.mcp_manager.stop if core.mcp_manager else None]
+        steps += [core.memory_store.close if core.memory_store else None]
+        steps += [core.cost_tracker.close, core.session_mgr.close, core.llm.close, dispose_engines]
+        for step in steps:
+            if step is not None:
+                try:
+                    await step()
+                except Exception as e:  # one failing step must not leave the rest running
+                    print(f"  shutdown: {type(e).__name__}: {e}")
+
+    return BaselineCore(agent=core.agent, tools=core.tools, mcp_manager=core.mcp_manager, close=close)
+
+
+def baseline_target_problems(settings: Settings) -> list[str]:
+    """Why the configured deployment is not what a baseline measures (Anthropic direct on `BASELINE_MODEL`)."""
+    problems = []
+    if settings.default_provider != "anthropic":
+        problems.append(f"the default provider is {settings.default_provider!r}; a baseline measures Anthropic direct")
+    model = settings.anthropic_model or settings.default_model
+    if model != BASELINE_MODEL:
+        problems.append(f"the Anthropic model is {model!r}; a baseline measures {BASELINE_MODEL!r}")
+    return problems
+
+
+def _baseline_out_dir(ap: argparse.ArgumentParser, args: argparse.Namespace) -> Path | None:
+    """The scratch directory of a live baseline or census (a dry run needs none), or None."""
+    if not (args.cost_baseline or args.census):
+        return None
+    if args.census and args.dry_run:
+        ap.error("--census starts the MCP servers and sends no request: it has no dry run")
+    if args.dry_run:
+        return None
+    if not args.out_dir or not Path(args.out_dir).is_absolute():
+        ap.error("--out-dir DIR, an absolute path, is required for a live baseline or --census")
+    return Path(args.out_dir)
+
+
+def _baseline_main(args: argparse.Namespace, settings: Settings, build_core: Any, out_dir: Path | None) -> int:
+    if problems := baseline_target_problems(settings):
+        for problem in problems:
+            print(f"  FAIL  baseline target: {problem}")
+        return 1
+    planned = baseline_plan(settings)
+    footer = (
+        f"{len(planned)} requests ({BASELINE_COUNT_CALLS} free token counts; bound: {MAX_LIVE_REQUESTS} requests); "
+        f"live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests or ${BASELINE_MAX_COST_USD:.2f}"
+    )
+    if args.dry_run:
+        for request in planned:
+            print(redact(_plan_line(request), settings))
+        print(f"\n{footer}; nothing was sent")
+        return 2 if len(planned) > MAX_LIVE_REQUESTS else 0
+    if len(planned) > MAX_LIVE_REQUESTS:
+        print(f"Refusing to run: {footer}. Nothing was sent.", file=sys.stderr)
+        return 2
+    assert out_dir is not None  # `_baseline_out_dir` requires it for a live run
+    if (problem := scratch_database_problem(settings, out_dir)) is not None:
+        print(f"  FAIL  database: {problem}")
+        return 1
+    return asyncio.run(_baseline_live(args, settings, build_core, out_dir))
+
+
+async def _baseline_live(args: argparse.Namespace, settings: Settings, build_core: Any, out_dir: Path) -> int:
+    core = await build_core(settings, out_dir)
+    try:
+        if args.census:
+            census = await registry_census(core.tools, core.mcp_manager, core.agent.tool_selector)
+            for line in render_census(census):
+                print(redact(line, settings))
+            return 0
+        planned = baseline_plan(settings)
+        gate = RequestGate(len(planned) + BASELINE_SLACK_REQUESTS, BASELINE_MAX_COST_USD)
+        nonce = secrets.token_hex(8)
+        baseline = await run_baseline(
+            core,
+            settings,
+            gate=gate,
+            nonce=nonce,
+            prices=load_price_table(),
+            emit=lambda line: print(redact(line, settings)),
+        )
+    finally:
+        await core.close()
+    meta = {
+        "model": BASELINE_MODEL,
+        "effort": settings.reasoning_effort or "-",
+        "thinking": settings.thinking or "-",
+        "nonce": nonce,
+        "max_tokens": BASELINE_MAX_TOKENS,
+        "source": source_state(Path(__file__).resolve().parents[1]),
+    }
+    for line in render_baseline(baseline, settings, meta):
+        print(redact(line, settings))
+    print(f"saved: {save_baseline(baseline, meta, out_dir)}")
+    return 0 if baseline.cold and not baseline.refused else 1
 
 
 def _target_spec(ap: argparse.ArgumentParser, flag: str, spec: str) -> tuple[str, str]:
@@ -875,7 +1490,13 @@ def _target_spec(ap: argparse.ArgumentParser, flag: str, spec: str) -> tuple[str
     return provider_name, model
 
 
-def main(argv: list[str] | None = None, *, settings: Settings | None = None, build: BuildFn = make_provider) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    settings: Settings | None = None,
+    build: BuildFn = make_provider,
+    build_core: Any = None,
+) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument(
         "--model",
@@ -903,6 +1524,18 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None, bui
     )
     ap.add_argument("--dry-run", action="store_true", help="print every request a run would send, and send nothing")
     ap.add_argument(
+        "--cost-baseline",
+        action="store_true",
+        help=f"live: a 5-turn conversation through the real agent on {BASELINE_MODEL}, from a cold cache, with the "
+        "tools / system prompt token split (needs --out-dir)",
+    )
+    ap.add_argument(
+        "--census",
+        action="store_true",
+        help="with the cost baseline's setup, no API call: start the MCP servers and list what the registry holds",
+    )
+    ap.add_argument("--out-dir", metavar="DIR", help="absolute scratch directory for --cost-baseline / --census")
+    ap.add_argument(
         "--check",
         action="append",
         default=[],
@@ -912,7 +1545,12 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None, bui
     )
     args = ap.parse_args(argv)
 
+    out_dir = _baseline_out_dir(ap, args)
+    if out_dir is not None:
+        isolate_environment(out_dir)  # before Settings reads the environment
     settings = settings or Settings()  # type: ignore[call-arg]
+    if args.cost_baseline or args.census:
+        return _baseline_main(args, settings, build_core or build_real_core, out_dir)
     targets = [_target_spec(ap, "--model", spec) for spec in args.model] or default_targets(settings)
     voice: tuple[str, str] | None = (
         _target_spec(ap, "--voice-model", args.voice_model) if args.voice_model else voice_target(settings)
