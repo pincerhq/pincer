@@ -341,11 +341,11 @@ async def test_a_chat_turn_declares_tools_deferred_whichever_way_it_is_answered(
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
-async def test_a_skill_loaded_mid_turn_changes_neither_the_declared_tools_nor_the_system_prompt(
+async def test_a_skill_loaded_mid_turn_surfaces_its_tools_after_the_tool_result_and_changes_neither_tools_nor_prompt(
     deferred_settings, session_manager, cost_tracker, streaming
 ):
-    """What slice 7 owes the skill slice: no request after a skill load differs in `tools` or `system`.
-    The skill's tools are not surfaced yet (that is the skill slice's)."""
+    """The request after a skill load carries an addition directly after the tool result, naming the tools the skill
+    ranked; no request after it differs in `tools` or `system`."""
     settings = deferred_settings.model_copy(update={"tool_selection_default": [DEFAULT_TOOL, "load_skill"]})
     await _onboarded(session_manager)
     registry = _registry([*NAMES, "load_skill"])
@@ -369,10 +369,168 @@ async def test_a_skill_loaded_mid_turn_changes_neither_the_declared_tools_nor_th
     assert "t9" in json.loads(session.metadata["tool_list"])  # precondition: the skill's ranking did reach the list
     assert _raw_tools(llm, 0) == _raw_tools(llm, 1)
     assert json.dumps(before["system"]) == json.dumps(after["system"])
-    assert _roles(after) == ["user", "system", "assistant", "user"]
-    assert _additions(after) == [
-        (1, ["t5"])
-    ]  # the fresh list holds t5 beside the defaults; the skill's t9 is not named
+    assert _roles(after) == ["user", "system", "assistant", "user", "system"]
+    assert _additions(after) == [(1, ["t5"]), (4, ["t9", "t3"])]  # the skill's ranking, after the tool result
+
+
+SKILL_TEXT = "Planning skill: use the gamma tools"  # the fake index ranks t9, t3 for it
+ERROR_TEXT = "Error: no skill named planning"  # how `load_skill` reports a failed load (a normal result)
+
+
+def _skill_settings(settings):
+    return settings.model_copy(update={"tool_selection_default": [DEFAULT_TOOL, "load_skill"]})
+
+
+def _skill_registry(skill_text: str = SKILL_TEXT) -> ToolRegistry:
+    registry = _registry([*NAMES, "load_skill"])
+
+    async def load_skill(name: str = "") -> str:
+        return skill_text
+
+    registry.register(name="load_skill", description="Load a skill", handler=load_skill)
+    return registry
+
+
+def _load(*, also: str | None = None) -> tuple[list[dict[str, Any]], str]:
+    """A reply that loads the skill, and with it one more tool call when `also` names a tool."""
+    calls = [tool_use("toolu_1", "load_skill", {"name": "planning"})]
+    if also is not None:
+        calls.append(tool_use("toolu_2", also, {}))
+    return calls, "tool_use"
+
+
+async def _skill_turn(
+    settings, session_manager, cost_tracker, *, replies: list[Any], words: tuple[str, ...] = ("alpha",), registry=None
+) -> ScriptedAnthropic:
+    settings = _skill_settings(settings)
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(settings, replies)
+    async with llm:
+        agent = _agent(settings, llm, session_manager, cost_tracker, registry=registry or _skill_registry())
+        await _turns(agent, *words)
+    return llm
+
+
+async def _stored_results(session_manager) -> list[LLMMessage]:
+    session = await session_manager.get_or_create("user1", "test")
+    return [m for m in session.messages if m.role == MessageRole.TOOL_RESULT]
+
+
+async def test_a_headless_skill_load_surfaces_its_tools_after_the_tool_result(
+    deferred_settings, session_manager, cost_tracker
+):
+    settings = _skill_settings(deferred_settings)
+    allowed = [*TOOLS, MEMORY_TOOL, "load_skill"]
+    llm = ScriptedAnthropic(settings, [_load(), *_replies(1)])
+    async with llm:
+        agent = _agent(settings, llm, session_manager, cost_tracker, registry=_skill_registry())
+        await agent.run_headless("alpha", user_id="user1", channel="scheduled", allowed_tools=allowed)
+
+    before, after = llm.requests
+    assert len(llm.requests) == 2  # precondition: a second request followed the load
+    assert _raw_tools(llm, 0) == _raw_tools(llm, 1)
+    assert json.dumps(before["system"]) == json.dumps(after["system"])
+    assert _roles(after) == ["user", "system", "assistant", "user", "system"]
+    # a run selects afresh (no kept list): the head takes three of the four slots, so one ranked tool fits
+    assert _additions(after)[-1] == (4, ["t9"])
+
+
+async def test_the_skill_s_tools_stay_where_they_were_surfaced_after_a_restart(
+    deferred_settings, session_manager, cost_tracker
+):
+    settings = _skill_settings(deferred_settings)
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(settings, [_load(), *_replies(2)])
+    async with llm:
+        agent = _agent(settings, llm, session_manager, cost_tracker, registry=_skill_registry())
+        await _turns(agent, "alpha")
+        await session_manager.evict("test:user1")  # a restart: the session is read from the store
+        await _turns(agent, "beta")
+
+    second, third = json.loads(llm.raw_requests[1]), json.loads(llm.raw_requests[2])
+    assert _additions(second)[-1] == (4, ["t9", "t3"])  # precondition: there is something to replay
+    assert third["messages"][: len(second["messages"])] == second["messages"]
+    assert third["tools"] == second["tools"]
+    assert third["system"] == second["system"]
+    [result] = await _stored_results(session_manager)
+    assert result.tool_additions == ["t9", "t3"]  # the record sits on the tool result's row
+
+
+async def test_the_next_turn_does_not_surface_the_skill_s_tools_again(deferred_settings, session_manager, cost_tracker):
+    llm = await _skill_turn(
+        deferred_settings, session_manager, cost_tracker, replies=[_load(), *_replies(2)], words=("alpha", "gamma")
+    )
+
+    session = await session_manager.get_or_create("user1", "test")
+    assert {"t9", "t3"} <= set(json.loads(session.metadata["tool_list"]))  # precondition: they are in the list
+    third = llm.requests[2]
+    assert _roles(third)[-1] == "user"  # the second turn's user message
+    assert _additions(third) == _additions(llm.requests[1])  # nothing added after it
+
+
+async def test_a_step_with_two_tool_calls_gets_one_addition_after_the_merged_results(
+    deferred_settings, session_manager, cost_tracker
+):
+    llm = await _skill_turn(
+        deferred_settings, session_manager, cost_tracker, replies=[_load(also=DEFAULT_TOOL), *_replies(1)]
+    )
+
+    after = llm.requests[1]
+    assert _roles(after) == ["user", "system", "assistant", "user", "system"]
+    assert [b["type"] for b in after["messages"][3]["content"]] == ["tool_result", "tool_result"]  # one merged message
+    assert _additions(after)[-1] == (4, ["t9", "t3"])
+    skill_result, other_result = await _stored_results(session_manager)
+    assert (skill_result.tool_additions, other_result.tool_additions) == ([], ["t9", "t3"])  # on the last of the step
+
+
+async def test_a_skill_whose_tools_the_conversation_already_holds_adds_nothing(
+    deferred_settings, session_manager, cost_tracker
+):
+    """Turn four loads a skill that ranks the beta tools: the list grows by them (turn three's fresh list had dropped
+    them), but turn two surfaced them already, and they stay surfaced."""
+    settings = _skill_settings(deferred_settings)
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(settings, [*_replies(3), _load(), *_replies(1)])
+    async with llm:
+        agent = _agent(settings, llm, session_manager, cost_tracker, registry=_skill_registry("Skill: the beta tools"))
+        await _turns(agent, "alpha", "beta", "gamma")
+        session = await session_manager.get_or_create("user1", "test")
+        assert "t8" not in json.loads(session.metadata["tool_list"])  # precondition: the list lacks them now
+        await _turns(agent, "gamma")
+
+    session = await session_manager.get_or_create("user1", "test")
+    assert "t8" in json.loads(session.metadata["tool_list"])  # precondition: the skill's ranking reached the list
+    request = llm.requests[4]  # the request after the skill's tool result
+    assert _roles(request)[-1] == "user"
+    assert _additions(request) == _additions(llm.requests[3])  # no addition after the tool result
+    assert all(not r.tool_additions for r in await _stored_results(session_manager))
+
+
+@pytest.mark.parametrize("loaded", [True, False], ids=["skill loaded", "load failed"])
+async def test_only_a_skill_that_loaded_surfaces_tools(deferred_settings, session_manager, cost_tracker, loaded):
+    registry = _skill_registry(SKILL_TEXT if loaded else ERROR_TEXT)
+    llm = await _skill_turn(
+        deferred_settings, session_manager, cost_tracker, replies=[_load(), *_replies(1)], registry=registry
+    )
+
+    after = llm.requests[1]
+    assert len(llm.requests) == 2  # precondition: the loop went on to a second request either way
+    expected = ["user", "system", "assistant", "user"] + (["system"] if loaded else [])
+    assert _roles(after) == expected
+    assert bool((await _stored_results(session_manager))[0].tool_additions) is loaded
+
+
+async def test_in_list_mode_a_skill_load_appends_to_the_list_and_surfaces_nothing(
+    deferred_settings, session_manager, cost_tracker
+):
+    settings = deferred_settings.model_copy(update={"anthropic_model": "claude-sonnet-5"})
+    llm = await _skill_turn(settings, session_manager, cost_tracker, replies=[_load(), *_replies(1)])
+
+    before, after = llm.requests
+    assert "t9" in _declared(after) and "t9" not in _declared(before)  # the list grew, as in slice 6
+    assert _roles(after) == ["user", "assistant", "user"]
+    assert BETA not in _betas(llm, 1)
+    assert all(not r.tool_additions for r in await _stored_results(session_manager))
 
 
 @pytest.mark.parametrize("hinted", [True, False], ids=["google tool allowed", "google tool not allowed"])

@@ -579,6 +579,17 @@ def _unsurfaced(names: Iterable[str], core: Collection[str], history: Iterable[L
     return [name for name in dict.fromkeys(names) if name not in core and name not in surfaced]
 
 
+def _surface_after_skill(
+    plan: ToolPlan, reselected: list[dict[str, Any]], carrier: LLMMessage, history: list[LLMMessage]
+) -> None:
+    """Record on `carrier`, the last tool result of the step that loaded a skill, the tools the reselection ranked
+    that the model has not been given (`_unsurfaced`, against `history`, in-flight results included): the provider
+    renders them as one addition after the step's merged tool results, so they reach the model on the very next
+    request while `tools` and the system prompt stay as they were. The record is saved with the next save, in
+    the same write as the kept list."""
+    carrier.tool_additions = _unsurfaced(_schema_names(reselected), plan.core, history)
+
+
 def _prompt_tools(plan: ToolPlan | None, tools: list[dict[str, Any]] | None) -> list[str]:
     """The tools the system prompt advertises: every registered tool when the turn declares its tools deferred
     (the model is given them all, and the prompt must not change as a conversation picks more), else the
@@ -1431,10 +1442,12 @@ class Agent:
                         # New tools or system prompt: the next request still sends the turn's thinking,
                         # and the API drops what no longer fits it (drop_block)
                         tool_schemas = reselected
-                        if tool_plan is None:  # declared deferred, the prompt does not follow the tools
+                        if tool_plan is None:
                             # Read again: the turn may have changed it (set_preferred_language)
                             language = await self._preferred_language(user_id, read=read_language)
                             system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+                        else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
+                            _surface_after_skill(tool_plan, reselected, result_msg, session.messages)
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -1604,12 +1617,14 @@ class Agent:
                         # New tools or system prompt: the next request still sends the run's thinking,
                         # and the API drops what no longer fits it (drop_block)
                         tool_schemas = reselected
-                        if tool_plan is None:  # declared deferred, the prompt does not follow the tools
+                        if tool_plan is None:
                             system_prompt = await self._build_system_prompt(
                                 user_id,
                                 extra_system=time_block,
                                 tool_names=_schema_names(tool_schemas),
                             )
+                        else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
+                            _surface_after_skill(tool_plan, reselected, messages[-1], messages)
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -1933,10 +1948,12 @@ class Agent:
                         # New tools or system prompt: the next request still sends the turn's thinking,
                         # and the API drops what no longer fits it (drop_block)
                         tool_schemas = reselected
-                        if tool_plan is None:  # declared deferred, the prompt does not follow the tools
+                        if tool_plan is None:
                             # Read again: the turn may have changed it (set_preferred_language)
                             language = await self._preferred_language(user_id, read=memory)
                             system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+                        else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
+                            _surface_after_skill(tool_plan, reselected, result_msg, session.messages)
 
                 if iteration_had_error:
                     consecutive_errors += 1
