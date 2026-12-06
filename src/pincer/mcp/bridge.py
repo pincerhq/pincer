@@ -43,7 +43,7 @@ def _requires_approval(tool: Any, approval_patterns: list[str]) -> bool:
        - ["!read_*"]        → all tools except read_* require approval
        - positive match → require; negative "!pattern" match → auto-approve
     2. Patterns provided but no match → auto-approve (tool not in the allowlist)
-    3. MCP tool annotations (destructiveHint → require, readOnlyHint → don't)
+    3. MCP tool annotations (destructive_hint → require, read_only_hint → don't)
     4. Default: require approval (fail-safe — no patterns configured at all)
     """
     tool_name: str = tool.name
@@ -63,9 +63,9 @@ def _requires_approval(tool: Any, approval_patterns: list[str]) -> bool:
     # Fall back to MCP annotations if available
     annotations = getattr(tool, "annotations", None)
     if annotations:
-        if getattr(annotations, "destructiveHint", False):
+        if getattr(annotations, "destructive_hint", False):
             return True
-        if getattr(annotations, "readOnlyHint", False):
+        if getattr(annotations, "read_only_hint", False):
             return False
 
     return True  # Fail-safe: no patterns configured at all
@@ -98,7 +98,7 @@ def _format_result(result: Any) -> str:
         if item_type == "text":
             parts.append(item.text)
         elif item_type == "image":
-            mime = getattr(item, "mimeType", "image")
+            mime = getattr(item, "mime_type", "image")
             parts.append(f"[Image: {mime}]")
         elif item_type == "resource":
             resource = getattr(item, "resource", None)
@@ -225,7 +225,7 @@ class MCPToolBridge:
             approval = _requires_approval(tool, self.session.config.approval_required)
 
             try:
-                schema = _convert_schema(getattr(tool, "inputSchema", None))
+                schema = _convert_schema(getattr(tool, "input_schema", None))
             except Exception:
                 logger.warning("MCP '%s' tool '%s': invalid schema, skipping", self.session.name, tool.name)
                 continue
@@ -329,15 +329,15 @@ class MCPToolBridge:
 
 def _convert_schema(input_schema: Any) -> dict[str, Any]:
     """
-    Convert MCP tool inputSchema to Pincer parameter format (JSON Schema passthrough).
+    Convert MCP tool input_schema to Pincer parameter format (JSON Schema passthrough).
 
-    MCP uses standard JSON Schema for inputSchema, which Pincer's registry
+    MCP uses standard JSON Schema for input_schema, which Pincer's registry
     accepts directly. Returns a minimal valid schema if none is provided.
     """
     if not input_schema:
         return {"type": "object", "properties": {}}
 
-    # inputSchema may be a dict or a pydantic model
+    # input_schema may be a dict or a pydantic model
     schema: dict[str, Any]
     if hasattr(input_schema, "model_dump"):
         schema = dict(input_schema.model_dump(exclude_none=True))

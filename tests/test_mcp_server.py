@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from pincer.mcp.config import MCPServerExportConfig
 from pincer.mcp.server import PincerMCPServer
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -83,12 +88,20 @@ def test_server_exposed_tool_count_zero_before_start():
 # ── Startup ───────────────────────────────────────────────────────────────────
 
 
+@contextlib.contextmanager
+def _patched(mock_cls: MagicMock, mock_uvicorn_server: MagicMock) -> Iterator[None]:
+    with patch("mcp.server.mcpserver.MCPServer", mock_cls), patch("uvicorn.Server", mock_uvicorn_server):
+        yield
+
+
 def _fmcp_patch():
-    """Context manager that patches FastMCP at its source (lazy import)."""
+    """Patch MCPServer at its source (lazy import) and uvicorn, so start() never binds a port."""
     mock_fmcp = MagicMock()
-    mock_fmcp.run_streamable_http_async = AsyncMock()
+    mock_fmcp.settings.log_level = "INFO"
     mock_cls = MagicMock(return_value=mock_fmcp)
-    return patch("mcp.server.fastmcp.FastMCP", mock_cls), mock_fmcp
+    mock_uvicorn_server = MagicMock()
+    mock_uvicorn_server.return_value.serve = AsyncMock()
+    return _patched(mock_cls, mock_uvicorn_server), mock_fmcp
 
 
 async def test_server_starts_on_configured_port():
@@ -195,7 +208,73 @@ async def test_server_handles_import_error():
     """start() raises RuntimeError when mcp package is not installed."""
     server = _make_server()
     with (
-        patch.dict("sys.modules", {"mcp": None, "mcp.server": None, "mcp.server.fastmcp": None}),
+        patch.dict("sys.modules", {"mcp": None, "mcp.server": None, "mcp.server.mcpserver": None}),
         pytest.raises(RuntimeError, match="mcp package required"),
     ):
         await server.start()
+
+
+# ── Auth wiring lands on the served app ───────────────────────────────────────
+
+
+@contextlib.contextmanager
+def _real_app_without_network() -> Iterator[MagicMock]:
+    """Real MCPServer and ASGI app; only uvicorn is replaced. Yields the uvicorn.Config mock."""
+    mock_config = MagicMock()
+    mock_server = MagicMock()
+    mock_server.return_value.serve = AsyncMock()
+    with patch("uvicorn.Config", mock_config), patch("uvicorn.Server", mock_server):
+        yield mock_config
+
+
+async def _remote_get(app: Any, path: str, **kwargs: Any) -> Any:
+    import httpx
+
+    transport = httpx.ASGITransport(app=app, client=("203.0.113.7", 40000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.get(path, **kwargs)
+
+
+async def test_served_app_is_the_one_carrying_the_legacy_auth_middleware():
+    provider = MagicMock()
+    provider.is_localhost.return_value = False
+    provider.validate_token.return_value = False
+    server = PincerMCPServer(
+        config=_make_config(path="/api/mcp"), tool_registry=_make_registry(), auth_provider=provider
+    )
+
+    with _real_app_without_network() as uvicorn_config:
+        await server.start()
+        try:
+            served_app = uvicorn_config.call_args.args[0]
+            assert uvicorn_config.call_args.kwargs["host"] == "127.0.0.1"
+            assert uvicorn_config.call_args.kwargs["port"] == 18800
+
+            response = await _remote_get(served_app, "/api/mcp")
+            assert response.status_code == 401
+            assert response.json() == {"error": "unauthorized"}
+        finally:
+            await server.stop()
+
+
+async def test_served_app_is_the_one_carrying_the_oauth_middleware(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    auth = SimpleNamespace(enabled=True, localhost_bypass=False, static_clients=[], dcr_enabled=False)
+    server = PincerMCPServer(config=_make_config(auth=auth), tool_registry=_make_registry())
+
+    with _real_app_without_network() as uvicorn_config:
+        await server.start()
+        try:
+            served_app = uvicorn_config.call_args.args[0]
+
+            unauthenticated = await _remote_get(served_app, "/mcp")
+            assert unauthenticated.status_code == 401
+            assert "resource_metadata" in unauthenticated.headers["WWW-Authenticate"]
+
+            metadata = await _remote_get(served_app, "/.well-known/oauth-authorization-server")
+            assert metadata.status_code == 200
+            assert metadata.json()["issuer"] == "http://127.0.0.1:18800"
+        finally:
+            await server.stop()

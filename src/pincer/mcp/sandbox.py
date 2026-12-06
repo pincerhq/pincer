@@ -343,7 +343,7 @@ async def sandbox_streams(sandbox: MCPSandbox) -> Any:
     """
     try:
         from mcp.shared.message import SessionMessage
-        from mcp.types import JSONRPCMessage
+        from mcp.types import jsonrpc_message_adapter
     except ImportError as exc:
         raise RuntimeError("mcp package not installed. Run: uv pip install 'pincer-agent[mcp]'") from exc
 
@@ -374,7 +374,7 @@ async def sandbox_streams(sandbox: MCPSandbox) -> Any:
                     if not stripped:
                         continue
                     try:
-                        msg = JSONRPCMessage.model_validate_json(stripped)
+                        msg = jsonrpc_message_adapter.validate_json(stripped, by_name=False)
                         await read_send.send(SessionMessage(msg))
                     except Exception as parse_exc:
                         await read_send.send(parse_exc)
@@ -390,7 +390,9 @@ async def sandbox_streams(sandbox: MCPSandbox) -> Any:
                 async for session_message in write_receive:
                     # SessionMessage wraps the actual JSONRPCMessage.
                     rpc_msg = session_message.message
-                    json_str = rpc_msg.model_dump_json(by_alias=True, exclude_none=True) + "\n"
+                    # Same dump as mcp.client.stdio: mcp 2 leaves optional fields unset
+                    # (not None), and exclude_none would drop a required null `id`.
+                    json_str = rpc_msg.model_dump_json(by_alias=True, exclude_unset=True) + "\n"
                     data = json_str.encode()
 
                     def _write(d: bytes = data) -> None:

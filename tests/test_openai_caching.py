@@ -220,7 +220,7 @@ class _Index:
             found = [(args["query"].find(word), r) for word, r in _RANKING.items() if word in args["query"]]
             ranking = min(found)[1] if found else []  # the word that comes first in the query
             data = {"stale": False, "results": [{"name": n, "distance": 0.1} for n in ranking]}
-        return SimpleNamespace(structuredContent=data, isError=False, content=[])
+        return SimpleNamespace(structured_content=data, is_error=False, content=[])
 
 
 class _Manager:

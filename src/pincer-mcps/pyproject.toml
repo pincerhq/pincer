@@ -8,9 +8,8 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.12",
-    # See src/ms365-mcp/pyproject.toml's comment: fastmcp 3.4.2's PyPI
-    # packaging is broken (empty `fastmcp/__init__.py`, `FastMCP` unimportable).
-    "fastmcp==3.4.10",
+    # See src/ms365-mcp/pyproject.toml's comment for why 4.2.6 is the floor.
+    "fastmcp>=4.2.6,<5",
     "httpx>=0.28.1",
     "pydantic>=2.4.1,<2.15",
     "youtube-transcript-api>=0.6.3",

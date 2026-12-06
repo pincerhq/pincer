@@ -1,4 +1,4 @@
-"""Standalone Slack FastMCP server.
+"""Standalone Slack MCP server.
 
 Can run in two modes:
   - stdio  (for Claude Desktop / MCP clients that spawn a subprocess)
@@ -12,7 +12,15 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
+
+    from pincer.tools.registry import ToolDef
 
 logger = logging.getLogger(__name__)
 
@@ -20,10 +28,10 @@ _DEFAULT_PORT = 18910
 _DEFAULT_PATH = "/slack/mcp"
 
 
-def _build_fastmcp() -> object:
-    """Build a FastMCP instance with all 71 Slack tools registered."""
+def _build_server() -> MCPServer:
+    """Build an MCPServer instance with all 71 Slack tools registered."""
     try:
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.mcpserver import MCPServer
     except ImportError as exc:
         raise RuntimeError("mcp package not installed. Run: uv pip install 'pincer-agent[mcp]'") from exc
 
@@ -38,22 +46,22 @@ def _build_fastmcp() -> object:
     count = register_all_tools(registry, client)
     logger.info("Slack MCP server: %d tools registered", count)
 
-    fmcp = FastMCP("Pincer Slack", stateless_http=True)
+    server = MCPServer("Pincer Slack")
 
     for name, tool_def in registry._tools.items():
-        _register_fmcp_tool(fmcp, name, tool_def)
+        _register_tool(server, name, tool_def)
 
-    return fmcp
+    return server
 
 
-def _register_fmcp_tool(fmcp: object, name: str, tool_def: object) -> None:
-    """Wrap a ToolRegistry entry as a FastMCP tool."""
+def _register_tool(server: MCPServer, name: str, tool_def: ToolDef) -> None:
+    """Wrap a ToolRegistry entry as an MCP tool."""
     import functools
 
-    handler = tool_def.handler  # type: ignore[attr-defined]
-    description = tool_def.description  # type: ignore[attr-defined]
+    handler = tool_def.handler
+    description = tool_def.description
 
-    @fmcp.tool(name=name, description=description)  # type: ignore[attr-defined,untyped-decorator]
+    @server.tool(name=name, description=description)
     @functools.wraps(handler)
     async def _tool(**kwargs: object) -> str:
         try:
@@ -75,7 +83,7 @@ class SlackMCPServer:
         self._host = host
         self._port = port
         self._path = path
-        self._task: object = None
+        self._task: asyncio.Task[None] | None = None
 
     @property
     def endpoint(self) -> str:
@@ -83,39 +91,28 @@ class SlackMCPServer:
 
     async def start(self) -> None:
         """Build and start the MCP HTTP server."""
-        import asyncio
+        from pincer.mcp.serving import streamable_http_app, uvicorn_server
 
-        fmcp = _build_fastmcp()
-        app = fmcp.get_asgi_app()  # type: ignore[attr-defined]
-
-        import uvicorn
-
-        config = uvicorn.Config(
-            app,
-            host=self._host,
-            port=self._port,
-            log_level="warning",
+        app = streamable_http_app(_build_server(), host=self._host, path=self._path)
+        self._task = asyncio.create_task(
+            uvicorn_server(app, host=self._host, port=self._port, log_level="warning").serve()
         )
-        server = uvicorn.Server(config)
-        self._task = asyncio.create_task(server.serve())
         logger.info("Slack MCP server started at %s", self.endpoint)
 
     async def stop(self) -> None:
         if self._task:
-            import asyncio
             import contextlib
 
-            task = self._task  # type: ignore[assignment]
-            task.cancel()  # type: ignore[attr-defined]
+            task = self._task
+            task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.shield(task)  # type: ignore[arg-type]
+                await asyncio.shield(task)
             self._task = None
 
 
 def main() -> None:
     """Entry point for running the server from the command line."""
     import argparse
-    import asyncio
 
     parser = argparse.ArgumentParser(description="Pincer Slack MCP server")
     parser.add_argument("mode", choices=["stdio", "http"], default="stdio", nargs="?")
@@ -124,22 +121,15 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode == "stdio":
-        import asyncio
-
-        fmcp = _build_fastmcp()
-        asyncio.run(fmcp.run_stdio_async())  # type: ignore[attr-defined]
+        asyncio.run(_build_server().run_stdio_async())
     else:
         server = SlackMCPServer(host=args.host, port=args.port)
 
         async def _serve() -> None:
             await server.start()
             print(f"Slack MCP server running at {server.endpoint}")
-            try:
-                import asyncio
-
+            with contextlib.suppress(KeyboardInterrupt):
                 await asyncio.sleep(float("inf"))
-            except KeyboardInterrupt:
-                pass
 
         asyncio.run(_serve())
 

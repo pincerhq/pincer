@@ -184,14 +184,19 @@ env       = { MEMORY_DB_PATH = "${HOME}/.pincer/memory.db" }
 ### How it works
 
 The MCP server runs as a standalone HTTP service. Pincer connects to it using
-`mcp.client.streamable_http.streamablehttp_client`:
+`mcp.client.streamable_http.streamable_http_client` (mcp SDK 2.x):
 
 ```
 MCPClientSession._connect_http()
-    → streamablehttp_client(url, headers=..., timeout=...)
+    → httpx2.AsyncClient(headers=..., timeout=Timeout(timeout, read=300))
+    → streamable_http_client(url, http_client=...)
         → HTTP POST /mcp  (JSON-RPC over streamable HTTP)
-        → yields (read_stream, write_stream, _) for ClientSession
+        → yields (read_stream, write_stream) for ClientSession
 ```
+
+The configured `timeout` covers connect/write/pool; reads get 300s because the
+server may hold an SSE stream open. Pincer owns the `httpx2` client and closes it
+after the transport.
 
 There is no subprocess — Pincer is a pure network client. The server process
 runs independently and persists between calls.
@@ -395,7 +400,7 @@ timeout   = 120
 
 ### HTTP startup sequence
 
-1. `streamablehttp_client(url, timeout=...)` creates a persistent HTTP client.
+1. `_connect_http()` opens an `httpx2.AsyncClient` (headers, timeouts) and hands it to `streamable_http_client(url, http_client=...)`.
 2. `ClientSession.initialize()` performs the MCP handshake via an HTTP POST to `/mcp`.
 3. `session.list_tools()` discovers available tools.
 4. On success, tools are registered.

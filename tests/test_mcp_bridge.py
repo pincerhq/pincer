@@ -24,15 +24,15 @@ from pincer.mcp.results import raise_on_error, result_json
 
 @dataclass
 class FakeAnnotations:
-    readOnlyHint: bool = False  # noqa: N815
-    destructiveHint: bool = False  # noqa: N815
+    read_only_hint: bool = False
+    destructive_hint: bool = False
 
 
 @dataclass
 class FakeTool:
     name: str
     description: str = "A test tool"
-    inputSchema: dict = field(default_factory=lambda: {"type": "object", "properties": {}})  # noqa: N815
+    input_schema: dict = field(default_factory=lambda: {"type": "object", "properties": {}})
     annotations: FakeAnnotations | None = None
     meta: dict[str, Any] | None = None
 
@@ -46,7 +46,7 @@ class FakeTextContent:
 @dataclass
 class FakeImageContent:
     type: str = "image"
-    mimeType: str = "image/png"  # noqa: N815
+    mime_type: str = "image/png"
 
 
 @dataclass
@@ -109,14 +109,14 @@ def test_negative_pattern_excludes() -> None:
 
 
 def test_annotation_readonly_no_approval() -> None:
-    tool = FakeTool("read_file", annotations=FakeAnnotations(readOnlyHint=True))
+    tool = FakeTool("read_file", annotations=FakeAnnotations(read_only_hint=True))
     # No patterns match "read_file" with patterns=[]...
     # But with empty patterns list we fall through to annotations
     assert _requires_approval(tool, []) is False
 
 
 def test_annotation_destructive_requires_approval() -> None:
-    tool = FakeTool("delete_all", annotations=FakeAnnotations(destructiveHint=True))
+    tool = FakeTool("delete_all", annotations=FakeAnnotations(destructive_hint=True))
     assert _requires_approval(tool, []) is True
 
 
@@ -135,7 +135,7 @@ def test_format_text_content() -> None:
 
 
 def test_format_image_content() -> None:
-    result = FakeCallToolResult(content=[FakeImageContent(mimeType="image/png")])
+    result = FakeCallToolResult(content=[FakeImageContent(mime_type="image/png")])
     assert _format_result(result) == "[Image: image/png]"
 
 
@@ -205,20 +205,20 @@ def test_register_skips_pincer_internal_tools() -> None:
 
 
 def test_result_json_reads_structured_content_and_text() -> None:
-    wrapped = MagicMock(structuredContent={"result": [{"id": "1"}]})
+    wrapped = MagicMock(structured_content={"result": [{"id": "1"}]})
     assert result_json(wrapped) == [{"id": "1"}]
-    obj = MagicMock(structuredContent={"stale": False, "results": []})
+    obj = MagicMock(structured_content={"stale": False, "results": []})
     assert result_json(obj) == {"stale": False, "results": []}
-    text = MagicMock(structuredContent=None, content=[FakeTextContent(text='{"a": 1}')])
+    text = MagicMock(structured_content=None, content=[FakeTextContent(text='{"a": 1}')])
     assert result_json(text) == {"a": 1}
-    empty = MagicMock(structuredContent=None, content=[])
+    empty = MagicMock(structured_content=None, content=[])
     assert result_json(empty) is None
 
 
 def test_raise_on_error_names_the_call_and_the_server_text() -> None:
-    ok = MagicMock(isError=False)
+    ok = MagicMock(is_error=False)
     assert raise_on_error(ok, "x") is ok
-    failed = MagicMock(isError=True, content=[FakeTextContent(text="no such table")])
+    failed = MagicMock(is_error=True, content=[FakeTextContent(text="no such table")])
     with pytest.raises(RuntimeError, match="tool_index_search failed: no such table"):
         raise_on_error(failed, "tool_index_search")
 
@@ -266,7 +266,7 @@ def test_approval_flag_set_on_registry_tool() -> None:
 
 
 def test_approval_not_required_for_readonly() -> None:
-    tools = [FakeTool("get_file", annotations=FakeAnnotations(readOnlyHint=True))]
+    tools = [FakeTool("get_file", annotations=FakeAnnotations(read_only_hint=True))]
     session = _make_session(tools)
     session.config.approval_required = []  # No patterns → fall back to annotations
     registry = _make_registry()
@@ -470,14 +470,14 @@ def test_format_unknown_content_type() -> None:
 
 
 def test_register_skips_invalid_schema() -> None:
-    """A tool whose inputSchema raises during conversion is skipped."""
+    """A tool whose input_schema raises during conversion is skipped."""
 
     class BadSchema:
         def model_dump(self, **_):
             raise ValueError("broken schema")
 
     tool = FakeTool("bad_schema_tool")
-    tool.inputSchema = BadSchema()
+    tool.input_schema = BadSchema()
 
     session = _make_session([tool])
     session.config.approval_required = ["none"]
@@ -513,7 +513,7 @@ def test_update_tools_deregisters_and_reregisters() -> None:
 
 
 def test_convert_pydantic_schema() -> None:
-    """Pydantic model inputSchema is converted via model_dump."""
+    """Pydantic model input_schema is converted via model_dump."""
     from unittest.mock import MagicMock
 
     mock_model = MagicMock()
@@ -745,3 +745,45 @@ def test_refresh_survives_a_failing_fetch(tmp_path, caplog) -> None:
 
     _refresh_local_file_paths({"file_path": str(upload_root / "a.png")}, upload_root, fetch)
     assert "Could not refresh" in caplog.text
+
+
+# ── Real mcp.types objects ────────────────────────────────────────────────────
+# The fakes above use the attribute names the code reads, so a wrong name (e.g.
+# the camelCase wire alias) would pass with them. These use the SDK's own types.
+
+
+def test_real_sdk_tool_annotations_drive_approval() -> None:
+    mcp_types = pytest.importorskip("mcp.types")
+    schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+
+    read_only = mcp_types.Tool(
+        name="read", input_schema=schema, annotations=mcp_types.ToolAnnotations(read_only_hint=True)
+    )
+    destructive = mcp_types.Tool(
+        name="drop",
+        input_schema=schema,
+        annotations=mcp_types.ToolAnnotations(read_only_hint=True, destructive_hint=True),
+    )
+
+    assert _requires_approval(read_only, []) is False
+    assert _requires_approval(destructive, []) is True
+    assert _convert_schema(read_only.input_schema)["properties"] == {"q": {"type": "string"}}
+
+
+def test_real_sdk_result_content_and_error_flag() -> None:
+    mcp_types = pytest.importorskip("mcp.types")
+
+    ok = mcp_types.CallToolResult(
+        content=[
+            mcp_types.TextContent(type="text", text="hi"),
+            mcp_types.ImageContent(type="image", data="AAAA", mime_type="image/png"),
+        ],
+        structured_content={"result": [1, 2]},
+    )
+    assert _format_result(ok) == "hi\n[Image: image/png]"
+    assert raise_on_error(ok, "x") is ok
+    assert result_json(ok) == [1, 2]
+
+    failed = mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text="boom")], is_error=True)
+    with pytest.raises(RuntimeError, match="x failed: boom"):
+        raise_on_error(failed, "x")

@@ -630,7 +630,7 @@ pincer/
 └── docs/             includes TOOLS_CATALOG.md (every tool)
 ```
 
-**Stack:** Python 3.14+ / asyncio · `anthropic` + `openai` SDKs · `aiogram` 3.x · `neonize` · `discord.py` · `slack-bolt` · `twilio` · `FastAPI` + `HTMX` · SQLite + FTS5 · `Playwright` · `pydantic-settings` · `typer` + `rich` · `mcp>=1.8.0` · `PyJWT[crypto]>=2.8.0` · `fal-client>=0.13.0`
+**Stack:** Python 3.14+ / asyncio · `anthropic` + `openai` SDKs · `aiogram` 3.x · `neonize` · `discord.py` · `slack-bolt` · `twilio` · `FastAPI` + `HTMX` · SQLite + FTS5 · `Playwright` · `pydantic-settings` · `typer` + `rich` · `mcp>=2.3.0,<3` + `httpx2` · `PyJWT[crypto]>=2.8.0` · `fal-client>=0.13.0`
 
 **Optional extras:**
 

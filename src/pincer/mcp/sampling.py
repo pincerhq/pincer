@@ -348,16 +348,16 @@ class SamplingHandler:
             logger.exception("Sampling request failed: %s", e)
             return f"[Sampling error: {type(e).__name__}: {e}]"
 
-    def register_on(self, fmcp: Any) -> None:
+    def register_on(self, server: Any) -> None:
         """
-        Wire this handler into a FastMCP instance's sampling callback.
+        Wire this handler into an MCPServer's sampling callback.
 
-        No-op if FastMCP doesn't expose a sampling hook (older SDK versions).
+        No-op if the MCP server doesn't expose a sampling hook (older SDK versions).
         """
-        # FastMCP's sampling support varies by version; hook in if available.
-        set_sampling = getattr(fmcp, "set_sampling_callback", None)
+        # The SDK's sampling support varies by version; hook in if available.
+        set_sampling = getattr(server, "set_sampling_callback", None)
         if set_sampling is None:
-            logger.debug("FastMCP sampling hook not available — sampling not wired")
+            logger.debug("MCPServer sampling hook not available — sampling not wired")
             return
 
         handler = self

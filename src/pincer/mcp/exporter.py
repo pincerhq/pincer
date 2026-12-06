@@ -1,5 +1,5 @@
 """
-PincerToolExporter — maps Pincer ToolRegistry entries to FastMCP tool registrations.
+PincerToolExporter — maps Pincer ToolRegistry entries to MCP server tool registrations.
 
 Only tools in the `expose_tools` whitelist are exported.
 `pincer_ask_user` is always registered regardless of the whitelist.
@@ -20,7 +20,7 @@ from pincer.mcp.config import missing_export_log_level
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
     from pincer.mcp.security import MCPSecurityGate
     from pincer.tools.registry import ToolRegistry
@@ -49,7 +49,7 @@ _TOOL_PREFIX = "pincer_"
 
 class PincerToolExporter:
     """
-    Registers a filtered subset of Pincer tools on a FastMCP server instance.
+    Registers a filtered subset of Pincer tools on an ``MCPServer``.
 
     Each exported tool is wrapped with:
     - Optional user-approval gate (for destructive/sensitive tools)
@@ -73,9 +73,9 @@ class PincerToolExporter:
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def export_to(self, fmcp: FastMCP) -> int:
+    def export_to(self, server: MCPServer) -> int:
         """
-        Register exposed Pincer tools on *fmcp*.
+        Register exposed Pincer tools on *server*.
 
         Returns the number of tools successfully registered.
         """
@@ -84,7 +84,7 @@ class PincerToolExporter:
 
         for pincer_name in self._expose_tools:
             if pincer_name == CALENDAR_TODAY and pincer_name not in registered_tools:
-                self._register_calendar_today(fmcp)
+                self._register_calendar_today(server)
                 continue
             if pincer_name not in registered_tools:
                 logger.log(
@@ -101,11 +101,11 @@ class PincerToolExporter:
                 # MCP client crosses a trust boundary and must not inherit it.
                 or self._registry.declares_approval(pincer_name)
             )
-            self._wrap_tool(fmcp, pincer_name, mcp_name, needs_approval)
+            self._wrap_tool(server, pincer_name, mcp_name, needs_approval)
             self._registered.append(mcp_name)
 
         # pincer_ask_user is always exposed
-        self._register_ask_user(fmcp)
+        self._register_ask_user(server)
 
         logger.info(
             "MCP server: exported %d tool(s) + pincer_ask_user",
@@ -122,12 +122,12 @@ class PincerToolExporter:
 
     def _wrap_tool(
         self,
-        fmcp: FastMCP,
+        server: MCPServer,
         pincer_name: str,
         mcp_name: str,
         needs_approval: bool,
     ) -> None:
-        """Create an async handler for *pincer_name* and register it on *fmcp*."""
+        """Create an async handler for *pincer_name* and register it on *server*."""
         registry = self._registry
         approval_cb = self._approval_callback
 
@@ -154,9 +154,9 @@ class PincerToolExporter:
             if pincer_name in self._registry._tools  # noqa: SLF001
             else mcp_name
         )
-        fmcp.add_tool(_handler, name=mcp_name)
+        server.add_tool(_handler, name=mcp_name)
 
-    def _register_calendar_today(self, fmcp: FastMCP) -> None:
+    def _register_calendar_today(self, server: MCPServer) -> None:
         """The MCP-only ``pincer_calendar_today`` alias (read-only, no approval)."""
         alias = CalendarTodayAlias()
         mcp_name = f"{_TOOL_PREFIX}{CALENDAR_TODAY}"
@@ -165,7 +165,7 @@ class PincerToolExporter:
             return await self._guarded(CALENDAR_TODAY, mcp_name, lambda: alias(calendar_id))
 
         pincer_calendar_today.__doc__ = DESCRIPTION
-        fmcp.add_tool(pincer_calendar_today, name=mcp_name)
+        server.add_tool(pincer_calendar_today, name=mcp_name)
         self._registered.append(mcp_name)
 
     async def _guarded(self, pincer_name: str, mcp_name: str, call: Callable[[], Awaitable[str]]) -> str:
@@ -179,7 +179,7 @@ class PincerToolExporter:
             logger.exception("MCP server tool '%s' failed", mcp_name)
             return f"[Error] {pincer_name}: {type(e).__name__}: {e}"
 
-    def _register_ask_user(self, fmcp: FastMCP) -> None:
+    def _register_ask_user(self, server: MCPServer) -> None:
         """Always register pincer_ask_user regardless of the expose_tools list."""
         ask_cb = self._ask_user_callback
 
@@ -196,4 +196,4 @@ class PincerToolExporter:
                 logger.exception("ask_user callback failed")
                 return f"[Error contacting user: {e}]"
 
-        fmcp.add_tool(pincer_ask_user, name="pincer_ask_user")
+        server.add_tool(pincer_ask_user, name="pincer_ask_user")

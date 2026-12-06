@@ -18,16 +18,16 @@ def first_text(result: Any) -> str:
 
 def raise_on_error(result: Any, what: str) -> Any:
     """Return ``result``, or raise RuntimeError("<what> failed: <text>") when the tool reported an error."""
-    if getattr(result, "isError", False):
+    if getattr(result, "is_error", False):
         raise RuntimeError(f"{what} failed: {first_text(result)}")
     return result
 
 
 def result_json(result: Any) -> Any:
     """Decode the JSON value an MCP tool returned."""
-    # fastmcp sends object return values as structuredContent and wraps any other
-    # value as structuredContent={"result": ...}; prefer it over parsing text.
-    structured = getattr(result, "structuredContent", None)
+    # fastmcp sends object return values as structured_content and wraps any other
+    # value as structured_content={"result": ...}; prefer it over parsing text.
+    structured = getattr(result, "structured_content", None)
     if isinstance(structured, dict):
         return structured.get("result", structured)
     raw = first_text(result)

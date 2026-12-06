@@ -397,7 +397,7 @@ def test_refresh_of_scopeless_token_keeps_all_services_granted(env):
 
 
 def test_server_auth_limited_to_granted_services(env):
-    from pincer.integrations.google.server import _build_fastmcp, _resolve_server_auth
+    from pincer.integrations.google.server import _build_server, _resolve_server_auth
 
     oauth_dir, _ = env
     _write_files(oauth_dir, [_CALENDAR], token_name="google_token.json")
@@ -406,7 +406,7 @@ def test_server_auth_limited_to_granted_services(env):
     assert auth.services == ["calendar"]
     assert auth.missing_scopes() == []
 
-    fmcp = _build_fastmcp(auth)
+    fmcp = _build_server(auth)
     names = {t.name for t in fmcp._tool_manager.list_tools()}
     assert names
     assert all(n.startswith("google__") for n in names)
@@ -420,6 +420,65 @@ def test_server_auth_exits_without_token(env, capsys):
         _resolve_server_auth()
     assert exc.value.code == 1
     assert "pincer google setup" in capsys.readouterr().err
+
+
+@pytest.fixture
+def served_on():
+    """A real MCPServer for the server module to serve; only uvicorn is faked.
+
+    Yields a function returning ``(route paths, uvicorn host, uvicorn port)`` of
+    what was served, so a wrong keyword for the real SDK fails here.
+    """
+    from unittest.mock import AsyncMock
+
+    pytest.importorskip("mcp")
+    from mcp.server.mcpserver import MCPServer
+
+    uvicorn_config = MagicMock()
+    uvicorn_server = MagicMock()
+    uvicorn_server.return_value.serve = AsyncMock()
+    with (
+        patch("pincer.integrations.google.server._build_server", return_value=MCPServer("t")),
+        patch("uvicorn.Config", uvicorn_config),
+        patch("uvicorn.Server", uvicorn_server),
+    ):
+
+        def _served() -> tuple[set[str], str, int]:
+            uvicorn_server.return_value.serve.assert_awaited_once()
+            app = uvicorn_config.call_args.args[0]
+            kwargs = uvicorn_config.call_args.kwargs
+            return {getattr(route, "path", "") for route in app.routes}, kwargs["host"], kwargs["port"]
+
+        yield _served
+
+
+@pytest.mark.asyncio
+async def test_workspace_server_serves_on_its_configured_host_port_and_path(served_on):
+    import asyncio
+
+    from pincer.integrations.google.server import GoogleWorkspaceMCPServer
+
+    srv = GoogleWorkspaceMCPServer(MagicMock(), host="127.0.0.2", port=18901, path="/gws/mcp")
+    await srv.start()
+    await asyncio.sleep(0)  # let the serve task run
+    await srv.stop()
+
+    routes, host, port = served_on()
+    assert "/gws/mcp" in routes
+    assert (host, port) == ("127.0.0.2", 18901)
+
+
+def test_server_main_http_mode_serves_on_the_cli_host_port_and_path(served_on, monkeypatch):
+    from pincer.integrations.google import server
+
+    monkeypatch.setattr(server, "_resolve_server_auth", MagicMock())
+    monkeypatch.setattr("sys.argv", ["server", "http", "--host", "0.0.0.0", "--port", "18902", "--path", "/g/mcp"])
+
+    server.main()
+
+    routes, host, port = served_on()
+    assert "/g/mcp" in routes
+    assert (host, port) == ("0.0.0.0", 18902)
 
 
 # ── Re-auth hints ─────────────────────────────────────────────────────────────

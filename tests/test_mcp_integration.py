@@ -19,16 +19,20 @@ pytestmark = pytest.mark.asyncio
 # Skip entire module if mcp is not installed
 mcp = pytest.importorskip("mcp", reason="mcp package not installed")
 
+# Module level, not inside the test: MCPServer resolves a tool's (string) annotations
+# against the function's globals, and the HTTP test's tool takes a Context.
+from mcp.server.mcpserver import Context  # noqa: E402
+
 
 @pytest.fixture
 def echo_server_script(tmp_path):
-    """Write a minimal FastMCP echo server to a temp file."""
+    """Write a minimal MCPServer echo server to a temp file."""
     script = tmp_path / "echo_server.py"
     script.write_text(
         """\
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("echo-test")
+mcp = MCPServer("echo-test")
 
 
 @mcp.tool()
@@ -46,14 +50,14 @@ if __name__ == "__main__":
 
 @pytest.fixture
 def slow_server_script(tmp_path):
-    """Write a FastMCP server with a slow tool to a temp file."""
+    """Write an MCPServer server with a slow tool to a temp file."""
     script = tmp_path / "slow_server.py"
     script.write_text(
         """\
 import time
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("slow-test")
+mcp = MCPServer("slow-test")
 
 
 @mcp.tool()
@@ -182,9 +186,9 @@ async def test_sandboxed_env_isolation(tmp_path, monkeypatch) -> None:
     script.write_text(
         """\
 import os
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("env-test")
+mcp = MCPServer("env-test")
 
 
 @mcp.tool()
@@ -216,3 +220,67 @@ if __name__ == "__main__":
     assert result.content[0].text == "MISSING"
 
     await session.disconnect()
+
+
+async def test_streamable_http_connect_discover_call_disconnect() -> None:
+    """Happy path over streamable HTTP against a real MCPServer served by uvicorn:
+    the SDK handshake runs through the httpx2 client `_connect_http` builds, and
+    the configured headers reach the server."""
+    import asyncio
+    import contextlib
+    import socket
+
+    import uvicorn
+    from mcp.server.mcpserver import MCPServer
+
+    from pincer.mcp.client import MCPClientSession
+    from pincer.mcp.config import MCPServerConfig, MCPTransport
+
+    server = MCPServer("echo-http")
+
+    @server.tool()
+    def echo(message: str, ctx: Context) -> str:
+        """Echo a message back, with the caller's X-Api-Key header."""
+        headers = ctx.headers or {}
+        return f"echo: {message} (key={headers.get('x-api-key')})"
+
+    app = server.streamable_http_app(streamable_http_path="/custom/mcp", stateless_http=True)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    uv_server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
+    serve_task = asyncio.create_task(uv_server.serve(sockets=[sock]))
+    try:
+        for _ in range(500):
+            if uv_server.started:
+                break
+            await asyncio.sleep(0.01)
+        assert uv_server.started
+
+        session = MCPClientSession(
+            MCPServerConfig(
+                name="echo_http",
+                transport=MCPTransport.STREAMABLE_HTTP,
+                url=f"http://127.0.0.1:{port}/custom/mcp",
+                headers={"X-Api-Key": "k-123"},
+                sandbox=False,
+                timeout=15,
+            )
+        )
+        await session.connect()
+        try:
+            assert session.connected
+            assert [t.name for t in session.tools] == ["echo"]
+            assert set(session.tools[0].input_schema["properties"]) == {"message"}
+
+            result = await session.call_tool("echo", {"message": "hello"})
+            assert result.is_error is False
+            assert result.content[0].text == "echo: hello (key=k-123)"
+        finally:
+            await session.disconnect()
+        assert not session.connected
+    finally:
+        uv_server.should_exit = True
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(serve_task, timeout=10)
+        sock.close()

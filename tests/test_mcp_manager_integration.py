@@ -23,7 +23,7 @@ mcp = pytest.importorskip("mcp", reason="mcp package not installed")
 
 
 def _write_echo_server(path: Path, name: str = "echo-test", extra_tool: str | None = None) -> str:
-    """Write a minimal FastMCP echo server script and return its path."""
+    """Write a minimal MCPServer echo server script and return its path."""
     extra = ""
     if extra_tool:
         extra = f"""
@@ -36,9 +36,9 @@ def {extra_tool}(x: int) -> int:
     script = path / f"{name.replace('-', '_')}_server.py"
     script.write_text(
         f"""\
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("{name}")
+mcp = MCPServer("{name}")
 
 
 @mcp.tool()
