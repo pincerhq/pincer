@@ -422,6 +422,40 @@ def test_server_auth_exits_without_token(env, capsys):
     assert "pincer google setup" in capsys.readouterr().err
 
 
+@pytest.mark.asyncio
+async def test_workspace_server_serves_on_its_configured_host_port_and_path():
+    from unittest.mock import AsyncMock
+
+    from pincer.integrations.google.server import GoogleWorkspaceMCPServer
+
+    fmcp = MagicMock()
+    fmcp.run_streamable_http_async = AsyncMock()
+    srv = GoogleWorkspaceMCPServer(MagicMock(), host="127.0.0.2", port=18901, path="/gws/mcp")
+    with patch("pincer.integrations.google.server._build_fastmcp", return_value=fmcp):
+        await srv.start()
+        await srv.stop()
+
+    fmcp.run_streamable_http_async.assert_called_once_with(
+        host="127.0.0.2", port=18901, streamable_http_path="/gws/mcp", stateless_http=True
+    )
+
+
+def test_server_main_http_mode_serves_on_the_cli_host_port_and_path(monkeypatch):
+    from pincer.integrations.google import server
+
+    fmcp = MagicMock()
+    monkeypatch.setattr(server, "_resolve_server_auth", MagicMock())
+    monkeypatch.setattr(server, "_build_fastmcp", MagicMock(return_value=fmcp))
+    monkeypatch.setattr(server.asyncio, "run", MagicMock())
+    monkeypatch.setattr("sys.argv", ["server", "http", "--host", "0.0.0.0", "--port", "18902", "--path", "/g/mcp"])
+
+    server.main()
+
+    fmcp.run_streamable_http_async.assert_called_once_with(
+        host="0.0.0.0", port=18902, streamable_http_path="/g/mcp", stateless_http=True
+    )
+
+
 # ── Re-auth hints ─────────────────────────────────────────────────────────────
 
 

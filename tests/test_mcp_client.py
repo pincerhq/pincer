@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
@@ -798,3 +798,38 @@ def test_unsandboxed_no_extra_env_returns_full_env() -> None:
     # No extra env declared, sandbox=False → returns full inherited env dict
     assert env is not None
     assert isinstance(env, dict)
+
+
+# ── Streamable-HTTP transport setup ───────────────────────────────────────────
+
+
+async def test_connect_http_gives_the_sdk_an_owned_client_with_headers_and_timeouts() -> None:
+    """`_connect_http` builds the httpx2 client the SDK transport uses: configured headers,
+    the configured timeout for connect/write/pool, 300s reads (SSE), and closes it on exit."""
+    config = MCPServerConfig(
+        name="httpserver",
+        transport=MCPTransport.STREAMABLE_HTTP,
+        url="https://example.com/mcp",
+        headers={"X-Api-Key": "k-123"},
+        timeout=7,
+    )
+    session = MCPClientSession(config)
+    seen: dict[str, Any] = {}
+
+    @contextlib.asynccontextmanager
+    async def fake_streamable_http_client(url: str, *, http_client: Any) -> AsyncIterator[tuple[str, str]]:
+        seen["url"] = url
+        seen["client"] = http_client
+        yield "read", "write"
+
+    async with contextlib.AsyncExitStack() as stack:
+        streams = await session._connect_http(stack, fake_streamable_http_client)
+        client = seen["client"]
+        assert streams == ("read", "write")
+        assert seen["url"] == "https://example.com/mcp"
+        assert client.headers["X-Api-Key"] == "k-123"
+        assert (client.timeout.connect, client.timeout.write, client.timeout.pool) == (7.0, 7.0, 7.0)
+        assert client.timeout.read == 300.0
+        assert not client.is_closed
+
+    assert client.is_closed
