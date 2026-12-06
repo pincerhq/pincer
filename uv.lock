@@ -1155,7 +1155,7 @@ telemetry = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "fastmcp", specifier = "==4.2.6" },
+    { name = "fastmcp", specifier = ">=4.2.6,<5" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "opencv-python-headless", specifier = ">=4.5.0,<6.0.0" },
     { name = "pillow", specifier = ">=10.1.0" },
@@ -2726,9 +2726,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=42" },
-    { name = "fastmcp", specifier = "==4.2.6" },
+    { name = "fastmcp", specifier = ">=4.2.6,<5" },
     { name = "httpx", specifier = ">=0.27.0" },
-    { name = "mcp", specifier = ">=1.24.0" },
+    { name = "mcp", specifier = ">=2.3.0,<3" },
     { name = "msal", specifier = ">=1.28.0" },
     { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
@@ -3488,6 +3488,7 @@ all = [
     { name = "feedparser" },
     { name = "fpdf2" },
     { name = "google-genai" },
+    { name = "httpx2" },
     { name = "mcp" },
     { name = "microsoft-teams-apps", extra = ["graph"] },
     { name = "ms365-mcp" },
@@ -3534,6 +3535,7 @@ local = [
 ]
 mcp = [
     { name = "doctr-mcp" },
+    { name = "httpx2" },
     { name = "mcp" },
     { name = "ms365-mcp" },
     { name = "pincer-mcps" },
@@ -3614,7 +3616,8 @@ requires-dist = [
     { name = "hishel", extras = ["async", "fastapi"], specifier = ">=2.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
-    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.8.0" },
+    { name = "httpx2", marker = "extra == 'mcp'", specifier = ">=2.10.0" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3.0,<3" },
     { name = "microsoft-teams-apps", extras = ["graph"], marker = "extra == 'teams'", specifier = ">=2.0.13.4" },
     { name = "ms365-mcp", marker = "extra == 'mcp'", editable = "src/ms365-mcp" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.18.0" },
@@ -3689,7 +3692,7 @@ telemetry = [
 requires-dist = [
     { name = "ddgs", specifier = ">=9.0.0" },
     { name = "fastapi", specifier = ">=0.115.12" },
-    { name = "fastmcp", specifier = "==4.2.6" },
+    { name = "fastmcp", specifier = ">=4.2.6,<5" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "pincer-telemetry", marker = "extra == 'telemetry'", git = "https://github.com/pincerhq/pincer-telemetry.git?tag=0.3.0" },
     { name = "pydantic", specifier = ">=2.4.1,<2.15" },
@@ -3766,7 +3769,7 @@ telemetry = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115.12" },
-    { name = "fastmcp", specifier = "==4.2.6" },
+    { name = "fastmcp", specifier = ">=4.2.6,<5" },
     { name = "pincer-telemetry", marker = "extra == 'telemetry'", git = "https://github.com/pincerhq/pincer-telemetry.git?tag=0.3.0" },
     { name = "pydantic", specifier = ">=2.4.1,<2.15" },
     { name = "uvicorn", specifier = ">=0.34.0" },
@@ -4993,7 +4996,7 @@ telemetry = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115.12" },
     { name = "fastembed", specifier = ">=0.4.0" },
-    { name = "fastmcp", specifier = "==4.2.6" },
+    { name = "fastmcp", specifier = ">=4.2.6,<5" },
     { name = "pincer-telemetry", marker = "extra == 'telemetry'", git = "https://github.com/pincerhq/pincer-telemetry.git?tag=0.3.0" },
     { name = "pydantic", specifier = ">=2.4.1,<2.15" },
     { name = "sqlite-vec", specifier = ">=0.1.6" },

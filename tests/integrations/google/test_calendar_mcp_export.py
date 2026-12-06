@@ -195,17 +195,16 @@ def test_builtin_calendar_module_is_gone_and_unimported() -> None:
 
 @pytest.fixture
 def no_network(monkeypatch):
-    """FastMCP registers tools for real; only its HTTP serving loop is replaced."""
+    """MCPServer registers tools for real; only the uvicorn serving loop is replaced."""
 
     async def _serve_forever(_self) -> None:
         await asyncio.Event().wait()
 
-    monkeypatch.setattr("mcp.server.fastmcp.FastMCP.run_streamable_http_async", _serve_forever)
+    monkeypatch.setattr("uvicorn.Server.serve", _serve_forever)
 
 
 def _served_text(result) -> str:
-    blocks = result[0] if isinstance(result, tuple) else result
-    return "\n".join(getattr(b, "text", "") for b in blocks)
+    return "\n".join(getattr(b, "text", "") for b in result.content)
 
 
 async def _served(fmcp) -> tuple[set[str], str]:

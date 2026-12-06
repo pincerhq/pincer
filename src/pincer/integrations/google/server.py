@@ -30,9 +30,9 @@ logger = logging.getLogger(__name__)
 
 
 def _build_fastmcp(auth: GoogleAuth) -> Any:
-    """Build a FastMCP instance with the Google Workspace tools for ``auth.services``."""
+    """Build an MCPServer instance with the Google Workspace tools for ``auth.services``."""
     try:
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.mcpserver import MCPServer
     except ImportError as exc:
         raise RuntimeError("mcp package required: uv pip install 'pincer-agent[mcp]'") from exc
 
@@ -46,7 +46,7 @@ def _build_fastmcp(auth: GoogleAuth) -> Any:
 
     count = register_all_tools(registry, factory)
 
-    fmcp = FastMCP("Pincer Google Workspace", stateless_http=True)
+    fmcp = MCPServer("Pincer Google Workspace")
 
     # Wrap each registered tool as a FastMCP tool.
     for name, tool_def in registry._tools.items():  # type: ignore[attr-defined]
@@ -90,12 +90,14 @@ class GoogleWorkspaceMCPServer:
     async def start(self) -> None:
         """Build and start the HTTP server in a background task."""
         self._fmcp = _build_fastmcp(self._auth)
-        self._fmcp.settings.host = self._host
-        self._fmcp.settings.port = self._port
-        self._fmcp.settings.streamable_http_path = self._path
 
         self._serve_task = asyncio.create_task(
-            self._fmcp.run_streamable_http_async(),
+            self._fmcp.run_streamable_http_async(
+                host=self._host,
+                port=self._port,
+                streamable_http_path=self._path,
+                stateless_http=True,
+            ),
             name="pincer-google-mcp-server",
         )
         logger.info("Google Workspace MCP server started at %s", self.endpoint)
@@ -157,10 +159,14 @@ def main() -> None:
     if args.mode == "stdio":
         asyncio.run(fmcp.run_stdio_async())
     else:
-        fmcp.settings.host = args.host
-        fmcp.settings.port = args.port
-        fmcp.settings.streamable_http_path = args.path
-        asyncio.run(fmcp.run_streamable_http_async())
+        asyncio.run(
+            fmcp.run_streamable_http_async(
+                host=args.host,
+                port=args.port,
+                streamable_http_path=args.path,
+                stateless_http=True,
+            )
+        )
 
 
 if __name__ == "__main__":

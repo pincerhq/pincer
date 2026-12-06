@@ -164,8 +164,8 @@ async def test_build_server_lists_all_tools(resolve_client: Any) -> None:
     list_messages_annotations = by_name["outlook__list_messages"].annotations
     assert send_message_annotations is not None
     assert list_messages_annotations is not None
-    assert send_message_annotations.destructiveHint is True
-    assert list_messages_annotations.readOnlyHint is True
+    assert send_message_annotations.destructive_hint is True
+    assert list_messages_annotations.read_only_hint is True
 
 
 @pytest.mark.asyncio
@@ -203,16 +203,22 @@ async def test_call_tool_uses_client_resolved_for_the_caller_identity(mock_clien
     other_client.get = AsyncMock(return_value={"value": []})
 
     async def resolve_client(ctx: Any) -> Any:
-        request_context = ctx.request_context
-        meta = getattr(request_context, "meta", None) if request_context is not None else None
-        identity = getattr(meta, "identity", None) if meta is not None else None
-        return other_client if identity == "usr_other" else mock_client
+        return other_client if ms365_server._identity_from_ctx(ctx) == "usr_other" else mock_client
 
     mcp, _ = ms365_server.build_server(resolve_client)
 
-    await mcp.call_tool("outlook__list_messages", {"folder": "Inbox", "max_results": 5})
-    mock_client.get.assert_awaited()
-    other_client.get.assert_not_awaited()
+    from fastmcp import Client
+
+    # Through a real client, so `_meta` reaches the tool the way it does on the wire.
+    async with Client(mcp) as client:
+        await client.call_tool("outlook__list_messages", {"folder": "Inbox", "max_results": 5})
+        mock_client.get.assert_awaited()
+        other_client.get.assert_not_awaited()
+
+        await client.call_tool(
+            "outlook__list_messages", {"folder": "Inbox", "max_results": 5}, meta={"identity": "usr_other"}
+        )
+        other_client.get.assert_awaited()
 
 
 @pytest.mark.asyncio
@@ -272,7 +278,7 @@ def test_identity_from_ctx_reads_meta() -> None:
     from unittest.mock import MagicMock
 
     ctx = MagicMock()
-    ctx.request_context.meta.identity = "usr_abc123"
+    ctx.request_context.meta = {"identity": "usr_abc123", "progressToken": 1}
     assert ms365_server._identity_from_ctx(ctx) == "usr_abc123"
 
 
@@ -297,7 +303,15 @@ def test_identity_from_ctx_meta_without_identity_returns_none() -> None:
 
     ctx = MagicMock(spec=["request_context"])
     ctx.request_context = MagicMock(spec=["meta"])
-    ctx.request_context.meta = MagicMock(spec=[])  # no `identity` attribute
+    ctx.request_context.meta = {"progressToken": 1}
+    assert ms365_server._identity_from_ctx(ctx) is None
+
+
+def test_identity_from_ctx_ignores_a_non_string_identity() -> None:
+    from unittest.mock import MagicMock
+
+    ctx = MagicMock()
+    ctx.request_context.meta = {"identity": {"id": "usr_abc123"}}
     assert ms365_server._identity_from_ctx(ctx) is None
 
 
@@ -313,7 +327,7 @@ async def test_make_client_resolver_delegates_to_manager() -> None:
     manager.get_or_create = AsyncMock(return_value=sentinel_client)
 
     ctx = MagicMock()
-    ctx.request_context.meta.identity = "usr_abc"
+    ctx.request_context.meta = {"identity": "usr_abc"}
 
     resolve_client = ms365_server._make_client_resolver(manager)
     client = await resolve_client(ctx)

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from pincer.mcp.config import MCPServerExportConfig
 from pincer.mcp.server import PincerMCPServer
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -83,12 +88,20 @@ def test_server_exposed_tool_count_zero_before_start():
 # ── Startup ───────────────────────────────────────────────────────────────────
 
 
+@contextlib.contextmanager
+def _patched(mock_cls: MagicMock, mock_uvicorn_server: MagicMock) -> Iterator[None]:
+    with patch("mcp.server.mcpserver.MCPServer", mock_cls), patch("uvicorn.Server", mock_uvicorn_server):
+        yield
+
+
 def _fmcp_patch():
-    """Context manager that patches FastMCP at its source (lazy import)."""
+    """Patch MCPServer at its source (lazy import) and uvicorn, so start() never binds a port."""
     mock_fmcp = MagicMock()
-    mock_fmcp.run_streamable_http_async = AsyncMock()
+    mock_fmcp.settings.log_level = "INFO"
     mock_cls = MagicMock(return_value=mock_fmcp)
-    return patch("mcp.server.fastmcp.FastMCP", mock_cls), mock_fmcp
+    mock_uvicorn_server = MagicMock()
+    mock_uvicorn_server.return_value.serve = AsyncMock()
+    return _patched(mock_cls, mock_uvicorn_server), mock_fmcp
 
 
 async def test_server_starts_on_configured_port():
@@ -195,7 +208,7 @@ async def test_server_handles_import_error():
     """start() raises RuntimeError when mcp package is not installed."""
     server = _make_server()
     with (
-        patch.dict("sys.modules", {"mcp": None, "mcp.server": None, "mcp.server.fastmcp": None}),
+        patch.dict("sys.modules", {"mcp": None, "mcp.server": None, "mcp.server.mcpserver": None}),
         pytest.raises(RuntimeError, match="mcp package required"),
     ):
         await server.start()

@@ -18,7 +18,7 @@ from pincer.memory.mcp import MCPMemoryBackend
 def _result(text: str | None, *, structured: object = None, is_error: bool = False) -> MagicMock:
     """Build a fake CallToolResult. ``text=None`` means no content items."""
     content = [] if text is None else [MagicMock(text=text)]
-    return MagicMock(content=content, isError=is_error, structuredContent=structured)
+    return MagicMock(content=content, is_error=is_error, structured_content=structured)
 
 
 def _mock_manager(tool_responses: dict[str, object]) -> MagicMock:
@@ -358,7 +358,7 @@ async def test_empty_content_is_treated_as_empty(
     assert await call(backend) == expected
 
 
-# ── isError / structuredContent ───────────────────────────────────────────────
+# ── is_error / structured_content ─────────────────────────────────────────────
 
 
 @pytest.mark.asyncio

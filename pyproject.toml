@@ -88,7 +88,8 @@ image = [
     "google-genai>=1.0",
 ]
 mcp = [
-    "mcp>=1.8.0",
+    "mcp>=2.3.0,<3",
+    "httpx2>=2.10.0",
     "PyJWT[crypto]>=2.8.0",
     "pomodoro-mcp",
     "pincer-mcps",

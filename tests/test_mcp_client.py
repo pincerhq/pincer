@@ -124,8 +124,9 @@ async def test_connect_cancelled_from_outside_closes_transport() -> None:
 
     with _patch_sdk(transport):
         task = asyncio.create_task(session.connect())
-        while session._session is None:  # until connect() reaches the handshake
+        while session._session is None and not task.done():  # until connect() reaches the handshake
             await asyncio.sleep(0)
+        assert not task.done(), task.exception()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -273,8 +274,9 @@ async def test_disconnect_during_handshake_is_not_a_failed_attempt() -> None:
 
     with _patch_sdk(transport):
         task = asyncio.create_task(session.connect())
-        while session._session is None:  # until connect() reaches the handshake
+        while session._session is None and not task.done():  # until connect() reaches the handshake
             await asyncio.sleep(0)
+        assert not task.done(), task.exception()
         await session.disconnect()
         with pytest.raises(ConnectionError, match="cancelled by disconnect"):
             await task

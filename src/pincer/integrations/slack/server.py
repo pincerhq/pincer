@@ -21,9 +21,9 @@ _DEFAULT_PATH = "/slack/mcp"
 
 
 def _build_fastmcp() -> object:
-    """Build a FastMCP instance with all 71 Slack tools registered."""
+    """Build an MCPServer instance with all 71 Slack tools registered."""
     try:
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.mcpserver import MCPServer
     except ImportError as exc:
         raise RuntimeError("mcp package not installed. Run: uv pip install 'pincer-agent[mcp]'") from exc
 
@@ -38,7 +38,7 @@ def _build_fastmcp() -> object:
     count = register_all_tools(registry, client)
     logger.info("Slack MCP server: %d tools registered", count)
 
-    fmcp = FastMCP("Pincer Slack", stateless_http=True)
+    fmcp = MCPServer("Pincer Slack")
 
     for name, tool_def in registry._tools.items():
         _register_fmcp_tool(fmcp, name, tool_def)
@@ -86,7 +86,11 @@ class SlackMCPServer:
         import asyncio
 
         fmcp = _build_fastmcp()
-        app = fmcp.get_asgi_app()  # type: ignore[attr-defined]
+        app = fmcp.streamable_http_app(  # type: ignore[attr-defined]
+            streamable_http_path=self._path,
+            stateless_http=True,
+            host=self._host,
+        )
 
         import uvicorn
 

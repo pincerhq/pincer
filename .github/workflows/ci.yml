@@ -86,6 +86,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.pincer == 'true' || needs.changes.outputs.shared == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # A leg takes a few minutes; a hung test would otherwise hold the runner for 6h.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

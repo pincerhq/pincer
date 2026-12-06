@@ -211,7 +211,7 @@ def build_server(
     """
     from fastmcp import FastMCP
     from fastmcp.tools import Tool
-    from fastmcp.tools.tool import ToolAnnotations
+    from mcp.types import ToolAnnotations
 
     specs = collect_tools(resolve_client, services=services, read_only=read_only)
 
@@ -223,8 +223,8 @@ def build_server(
                 name=spec.name,
                 description=spec.description,
                 annotations=ToolAnnotations(
-                    readOnlyHint=not spec.require_approval,
-                    destructiveHint=spec.require_approval,
+                    read_only_hint=not spec.require_approval,
+                    destructive_hint=spec.require_approval,
                 ),
             )
         )
@@ -280,10 +280,14 @@ def _identity_from_ctx(ctx: Context) -> str | None:
 
     Returns None if absent (e.g. a bare MCP client that doesn't send one) —
     IdentitySessionManager.get_or_create() falls back to a fixed default slot.
+
+    fastmcp 4 exposes `_meta` as the raw dict from the request, so `identity` is
+    a key, not an attribute.
     """
     request_context = ctx.request_context
     meta = getattr(request_context, "meta", None) if request_context is not None else None
-    return getattr(meta, "identity", None) if meta is not None else None
+    identity = meta.get("identity") if isinstance(meta, dict) else None
+    return identity if isinstance(identity, str) else None
 
 
 def _make_client_resolver(manager: IdentitySessionManager) -> ClientResolver:
@@ -304,7 +308,7 @@ def _register_auth_status_tool(mcp: FastMCP, manager: IdentitySessionManager) ->
     caller poll instead, regardless of transport.
     """
     from fastmcp.tools import Tool
-    from fastmcp.tools.tool import ToolAnnotations
+    from mcp.types import ToolAnnotations
 
     async def ms365__check_auth_status(ctx: Context) -> str:
         """Check Microsoft 365 sign-in status: signed in, sign-in pending, or not signed in yet."""
@@ -316,7 +320,7 @@ def _register_auth_status_tool(mcp: FastMCP, manager: IdentitySessionManager) ->
             ms365__check_auth_status,
             name="ms365__check_auth_status",
             description="Check Microsoft 365 sign-in status for the caller.",
-            annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
+            annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
         )
     )
 

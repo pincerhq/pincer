@@ -23,8 +23,8 @@ HEAD = ["make_phone_call", "send_file", "schedule_list", *MEMORY_TOOLS]
 
 @dataclass
 class FakeResult:
-    structuredContent: dict[str, Any]  # noqa: N815
-    isError: bool = False  # noqa: N815
+    structured_content: dict[str, Any]
+    is_error: bool = False
     content: list[Any] = field(default_factory=list)
 
 

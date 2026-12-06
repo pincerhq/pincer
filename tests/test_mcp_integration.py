@@ -22,13 +22,13 @@ mcp = pytest.importorskip("mcp", reason="mcp package not installed")
 
 @pytest.fixture
 def echo_server_script(tmp_path):
-    """Write a minimal FastMCP echo server to a temp file."""
+    """Write a minimal MCPServer echo server to a temp file."""
     script = tmp_path / "echo_server.py"
     script.write_text(
         """\
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("echo-test")
+mcp = MCPServer("echo-test")
 
 
 @mcp.tool()
@@ -46,14 +46,14 @@ if __name__ == "__main__":
 
 @pytest.fixture
 def slow_server_script(tmp_path):
-    """Write a FastMCP server with a slow tool to a temp file."""
+    """Write an MCPServer server with a slow tool to a temp file."""
     script = tmp_path / "slow_server.py"
     script.write_text(
         """\
 import time
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("slow-test")
+mcp = MCPServer("slow-test")
 
 
 @mcp.tool()
@@ -182,9 +182,9 @@ async def test_sandboxed_env_isolation(tmp_path, monkeypatch) -> None:
     script.write_text(
         """\
 import os
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("env-test")
+mcp = MCPServer("env-test")
 
 
 @mcp.tool()

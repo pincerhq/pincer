@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("pincer.mcp")
 
+# Read timeout for the streamable-HTTP transport (mcp SDK default for SSE streams).
+_SSE_READ_TIMEOUT = 300.0
+
 # How long a connected session gets to close cleanly before its owner task is cancelled.
 _STOP_GRACE_SECONDS = 5.0
 
@@ -151,7 +154,7 @@ class MCPClientSession:
         try:
             from mcp import ClientSession
             from mcp.client.stdio import StdioServerParameters, stdio_client
-            from mcp.client.streamable_http import streamablehttp_client
+            from mcp.client.streamable_http import streamable_http_client
         except ImportError as e:
             raise RuntimeError("MCP package not installed. Run: uv pip install 'pincer-agent[mcp]'") from e
 
@@ -161,7 +164,7 @@ class MCPClientSession:
         self._stop_event = stop
         self._handshake_done = False
         self._owner = asyncio.create_task(
-            self._run(ready, stop, ClientSession, StdioServerParameters, stdio_client, streamablehttp_client),
+            self._run(ready, stop, ClientSession, StdioServerParameters, stdio_client, streamable_http_client),
             name=f"mcp-session-{self.name}",
         )
 
@@ -208,7 +211,7 @@ class MCPClientSession:
         client_session_cls: Any,
         stdio_params_cls: Any,
         stdio_client: Any,
-        streamablehttp_client: Any,
+        streamable_http_client: Any,
     ) -> None:
         """Owner task: open the connection, report the outcome, hold it until stopped.
 
@@ -233,7 +236,7 @@ class MCPClientSession:
                         else:
                             read_stream, write_stream = await self._connect_stdio(stack, stdio_params_cls, stdio_client)
                     else:
-                        read_stream, write_stream = await self._connect_http(stack, streamablehttp_client)
+                        read_stream, write_stream = await self._connect_http(stack, streamable_http_client)
 
                     # Enter ClientSession outside fail_after — it spawns background tasks whose
                     # cancel scope must outlive our timeout scope.
@@ -407,7 +410,7 @@ class MCPClientSession:
         read_stream, write_stream = await stack.enter_async_context(sandbox_streams(sb))
         return read_stream, write_stream
 
-    async def _connect_http(self, stack: AsyncExitStack, streamablehttp_client: Any) -> tuple[Any, Any]:
+    async def _connect_http(self, stack: AsyncExitStack, streamable_http_client: Any) -> tuple[Any, Any]:
         """Set up streamable-HTTP transport, with optional OAuth 2.1 auth."""
         headers: dict[str, str] = dict(self.config.headers) if self.config.headers else {}
 
@@ -433,12 +436,20 @@ class MCPClientSession:
             except Exception as e:
                 logger.warning("MCP '%s': OAuth failed, connecting without auth: %s", self.name, e)
 
-        read_stream, write_stream, _ = await stack.enter_async_context(
-            streamablehttp_client(
-                self.config.url,
-                headers=headers or None,
-                timeout=float(self.config.timeout),
+        import httpx2
+
+        # The configured timeout covers connect/write/pool; reads keep the SDK's 300s
+        # default since the server may hold an SSE stream open. The SDK only closes an
+        # http client it created itself, so this one goes on our stack (entered first,
+        # closed after the transport).
+        http_client = await stack.enter_async_context(
+            httpx2.AsyncClient(
+                headers=headers,
+                timeout=httpx2.Timeout(float(self.config.timeout), read=_SSE_READ_TIMEOUT),
             )
+        )
+        read_stream, write_stream = await stack.enter_async_context(
+            streamable_http_client(self.config.url, http_client=http_client)
         )
         return read_stream, write_stream
 

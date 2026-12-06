@@ -50,12 +50,12 @@ class FakeTransport:
         raise OSError("Name or service not known")
 
     @contextlib.asynccontextmanager
-    async def open(self) -> AsyncIterator[tuple[FakeTransport, MagicMock, None]]:
+    async def open(self) -> AsyncIterator[tuple[FakeTransport, MagicMock]]:
         try:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(self._io)
                 try:
-                    yield self, MagicMock(), None
+                    yield self, MagicMock()
                 except BaseException as e:
                     self.exit_error = e
                     raise
@@ -75,7 +75,7 @@ class FakeTransport:
 
     async def connect_http(self, stack: contextlib.AsyncExitStack) -> tuple[FakeTransport, MagicMock]:
         """Body for a patched `MCPClientSession._connect_http`."""
-        read_stream, write_stream, _ = await stack.enter_async_context(self.open())
+        read_stream, write_stream = await stack.enter_async_context(self.open())
         return read_stream, write_stream
 
 
