@@ -104,7 +104,7 @@ def _http_manager(*names: str) -> MCPClientManager:
 def _patch_sdk(transports: dict[str, FakeTransport]) -> contextlib.ExitStack:
     """Real MCPClientSession objects over fake transports, one per server name."""
 
-    async def _fake_connect_http(self: Any, stack: contextlib.AsyncExitStack, _client: Any) -> Any:
+    async def _fake_connect_http(self: Any, stack: contextlib.AsyncExitStack, *_sdk: Any) -> Any:
         return await transports[self.name].connect_http(stack)
 
     patches = contextlib.ExitStack()

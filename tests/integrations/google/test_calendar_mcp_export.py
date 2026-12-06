@@ -224,10 +224,10 @@ async def test_mcp_serve_serves_pincer_calendar_today(fake, google_token, no_net
     task = asyncio.create_task(shell.run())
     try:
         for _ in range(200):
-            if shell.core is not None and shell.core._server is not None and shell.core._server._fmcp is not None:
+            if shell.core is not None and shell.core._server is not None and shell.core._server._mcp_server is not None:
                 break
             await asyncio.sleep(0.01)
-        names, text = await _served(shell.core._server._fmcp)
+        names, text = await _served(shell.core._server._mcp_server)
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -245,7 +245,7 @@ async def test_embedded_server_enabled_serves_pincer_calendar_today(registry, fa
     shell = EmbeddedMCPShell(agent=_agent(registry), mcp_config=MCPConfig(server=MCPServerExportConfig(enabled=True)))
     await shell.start()
     try:
-        names, text = await _served(shell.core._server._fmcp)
+        names, text = await _served(shell.core._server._mcp_server)
     finally:
         await shell.stop()
     assert "pincer_calendar_today" in names

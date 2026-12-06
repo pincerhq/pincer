@@ -152,6 +152,7 @@ class MCPClientSession:
             return
 
         try:
+            import httpx2
             from mcp import ClientSession
             from mcp.client.stdio import StdioServerParameters, stdio_client
             from mcp.client.streamable_http import streamable_http_client
@@ -164,7 +165,7 @@ class MCPClientSession:
         self._stop_event = stop
         self._handshake_done = False
         self._owner = asyncio.create_task(
-            self._run(ready, stop, ClientSession, StdioServerParameters, stdio_client, streamable_http_client),
+            self._run(ready, stop, ClientSession, StdioServerParameters, stdio_client, streamable_http_client, httpx2),
             name=f"mcp-session-{self.name}",
         )
 
@@ -212,6 +213,7 @@ class MCPClientSession:
         stdio_params_cls: Any,
         stdio_client: Any,
         streamable_http_client: Any,
+        httpx2: Any,
     ) -> None:
         """Owner task: open the connection, report the outcome, hold it until stopped.
 
@@ -236,7 +238,7 @@ class MCPClientSession:
                         else:
                             read_stream, write_stream = await self._connect_stdio(stack, stdio_params_cls, stdio_client)
                     else:
-                        read_stream, write_stream = await self._connect_http(stack, streamable_http_client)
+                        read_stream, write_stream = await self._connect_http(stack, streamable_http_client, httpx2)
 
                     # Enter ClientSession outside fail_after — it spawns background tasks whose
                     # cancel scope must outlive our timeout scope.
@@ -410,8 +412,11 @@ class MCPClientSession:
         read_stream, write_stream = await stack.enter_async_context(sandbox_streams(sb))
         return read_stream, write_stream
 
-    async def _connect_http(self, stack: AsyncExitStack, streamable_http_client: Any) -> tuple[Any, Any]:
-        """Set up streamable-HTTP transport, with optional OAuth 2.1 auth."""
+    async def _connect_http(self, stack: AsyncExitStack, streamable_http_client: Any, httpx2: Any) -> tuple[Any, Any]:
+        """Set up streamable-HTTP transport, with optional OAuth 2.1 auth.
+
+        ``streamable_http_client`` and ``httpx2`` come from ``connect()``'s guarded SDK imports.
+        """
         headers: dict[str, str] = dict(self.config.headers) if self.config.headers else {}
 
         if self.config.oauth_enabled:
@@ -435,8 +440,6 @@ class MCPClientSession:
                 logger.debug("MCP '%s': obtained OAuth headers", self.name)
             except Exception as e:
                 logger.warning("MCP '%s': OAuth failed, connecting without auth: %s", self.name, e)
-
-        import httpx2
 
         # The configured timeout covers connect/write/pool; reads keep the SDK's 300s
         # default since the server may hold an SSE stream open. The SDK only closes an

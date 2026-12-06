@@ -555,6 +555,12 @@ plus `ms365__check_auth_status`).
 - **Bind locally.** The HTTP transport defaults to `127.0.0.1`. Only bind to
   `0.0.0.0` (e.g. in Docker) behind a trusted network or reverse proxy; the
   endpoint is unauthenticated.
+- **Only Pincer may reach the port.** The caller chooses `identity`, and the
+  server does not verify it. Anyone who can reach the endpoint can send another
+  user's identity and act through that user's cached Microsoft 365 sign-in.
+  The bundled `docker-compose.yml` therefore publishes no port: ms365-mcp is
+  reachable only by Pincer on the internal compose network. Keep it that way,
+  and never expose it through a reverse proxy without authentication in front.
 - **Least privilege.** Grant only the Graph scopes for the services you run, and
   use `--services` / `--read-only` to narrow the exposed surface.
 - **Delegated access.** All actions run as the signed-in user — the server can

@@ -1,7 +1,7 @@
 """
-Google Workspace FastMCP server.
+Google Workspace MCP server.
 
-Registers the Google Workspace tools the token covers on a FastMCP instance.
+Registers the Google Workspace tools the token covers on an ``MCPServer``.
 Can run in two modes:
 
   - stdio (for Claude Desktop / MCP clients that spawn a subprocess):
@@ -24,12 +24,14 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
+
     from pincer.integrations.google.auth import GoogleAuth
 
 logger = logging.getLogger(__name__)
 
 
-def _build_fastmcp(auth: GoogleAuth) -> Any:
+def _build_server(auth: GoogleAuth) -> MCPServer:
     """Build an MCPServer instance with the Google Workspace tools for ``auth.services``."""
     try:
         from mcp.server.mcpserver import MCPServer
@@ -46,16 +48,15 @@ def _build_fastmcp(auth: GoogleAuth) -> Any:
 
     count = register_all_tools(registry, factory)
 
-    fmcp = MCPServer("Pincer Google Workspace")
+    server = MCPServer("Pincer Google Workspace")
 
-    # Wrap each registered tool as a FastMCP tool.
-    for name, tool_def in registry._tools.items():  # type: ignore[attr-defined]
+    # Wrap each registered tool as an MCP tool.
+    for name, tool_def in registry._tools.items():
         handler = tool_def.handler
         description = tool_def.description
 
-        # Build a FastMCP-compatible wrapper
         def _make_tool(tool_name: str, tool_handler: Any, tool_desc: str) -> None:
-            @fmcp.tool(name=tool_name, description=tool_desc)
+            @server.tool(name=tool_name, description=tool_desc)
             async def _tool(**kwargs: Any) -> str:
                 try:
                     result = await tool_handler(**kwargs)
@@ -67,7 +68,14 @@ def _build_fastmcp(auth: GoogleAuth) -> Any:
         _make_tool(name, handler, description)
 
     logger.info("Google Workspace MCP server: %d tools registered", count)
-    return fmcp
+    return server
+
+
+async def _serve_http(server: MCPServer, *, host: str, port: int, path: str) -> None:
+    from pincer.mcp.serving import streamable_http_app, uvicorn_server
+
+    app = streamable_http_app(server, host=host, path=path)
+    await uvicorn_server(app, host=host, port=port, log_level=server.settings.log_level.lower()).serve()
 
 
 class GoogleWorkspaceMCPServer:
@@ -84,20 +92,12 @@ class GoogleWorkspaceMCPServer:
         self._host = host
         self._port = port
         self._path = path
-        self._fmcp: Any = None
         self._serve_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         """Build and start the HTTP server in a background task."""
-        self._fmcp = _build_fastmcp(self._auth)
-
         self._serve_task = asyncio.create_task(
-            self._fmcp.run_streamable_http_async(
-                host=self._host,
-                port=self._port,
-                streamable_http_path=self._path,
-                stateless_http=True,
-            ),
+            _serve_http(_build_server(self._auth), host=self._host, port=self._port, path=self._path),
             name="pincer-google-mcp-server",
         )
         logger.info("Google Workspace MCP server started at %s", self.endpoint)
@@ -154,19 +154,12 @@ def main() -> None:
     parser.add_argument("--path", default="/mcp")
     args = parser.parse_args()
 
-    fmcp = _build_fastmcp(_resolve_server_auth())
+    server = _build_server(_resolve_server_auth())
 
     if args.mode == "stdio":
-        asyncio.run(fmcp.run_stdio_async())
+        asyncio.run(server.run_stdio_async())
     else:
-        asyncio.run(
-            fmcp.run_streamable_http_async(
-                host=args.host,
-                port=args.port,
-                streamable_http_path=args.path,
-                stateless_http=True,
-            )
-        )
+        asyncio.run(_serve_http(server, host=args.host, port=args.port, path=args.path))
 
 
 if __name__ == "__main__":

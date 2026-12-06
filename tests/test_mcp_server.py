@@ -247,7 +247,6 @@ async def test_served_app_is_the_one_carrying_the_legacy_auth_middleware():
         await server.start()
         try:
             served_app = uvicorn_config.call_args.args[0]
-            assert served_app is server._app
             assert uvicorn_config.call_args.kwargs["host"] == "127.0.0.1"
             assert uvicorn_config.call_args.kwargs["port"] == 18800
 
@@ -269,7 +268,6 @@ async def test_served_app_is_the_one_carrying_the_oauth_middleware(tmp_path, mon
         await server.start()
         try:
             served_app = uvicorn_config.call_args.args[0]
-            assert served_app is server._app
 
             unauthenticated = await _remote_get(served_app, "/mcp")
             assert unauthenticated.status_code == 401

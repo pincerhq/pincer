@@ -32,7 +32,7 @@ class FakeAnnotations:
 class FakeTool:
     name: str
     description: str = "A test tool"
-    input_schema: dict = field(default_factory=lambda: {"type": "object", "properties": {}})  # noqa: N815
+    input_schema: dict = field(default_factory=lambda: {"type": "object", "properties": {}})
     annotations: FakeAnnotations | None = None
     meta: dict[str, Any] | None = None
 
@@ -745,3 +745,45 @@ def test_refresh_survives_a_failing_fetch(tmp_path, caplog) -> None:
 
     _refresh_local_file_paths({"file_path": str(upload_root / "a.png")}, upload_root, fetch)
     assert "Could not refresh" in caplog.text
+
+
+# ── Real mcp.types objects ────────────────────────────────────────────────────
+# The fakes above use the attribute names the code reads, so a wrong name (e.g.
+# the camelCase wire alias) would pass with them. These use the SDK's own types.
+
+
+def test_real_sdk_tool_annotations_drive_approval() -> None:
+    mcp_types = pytest.importorskip("mcp.types")
+    schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+
+    read_only = mcp_types.Tool(
+        name="read", input_schema=schema, annotations=mcp_types.ToolAnnotations(read_only_hint=True)
+    )
+    destructive = mcp_types.Tool(
+        name="drop",
+        input_schema=schema,
+        annotations=mcp_types.ToolAnnotations(read_only_hint=True, destructive_hint=True),
+    )
+
+    assert _requires_approval(read_only, []) is False
+    assert _requires_approval(destructive, []) is True
+    assert _convert_schema(read_only.input_schema)["properties"] == {"q": {"type": "string"}}
+
+
+def test_real_sdk_result_content_and_error_flag() -> None:
+    mcp_types = pytest.importorskip("mcp.types")
+
+    ok = mcp_types.CallToolResult(
+        content=[
+            mcp_types.TextContent(type="text", text="hi"),
+            mcp_types.ImageContent(type="image", data="AAAA", mime_type="image/png"),
+        ],
+        structured_content={"result": [1, 2]},
+    )
+    assert _format_result(ok) == "hi\n[Image: image/png]"
+    assert raise_on_error(ok, "x") is ok
+    assert result_json(ok) == [1, 2]
+
+    failed = mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text="boom")], is_error=True)
+    with pytest.raises(RuntimeError, match="x failed: boom"):
+        raise_on_error(failed, "x")

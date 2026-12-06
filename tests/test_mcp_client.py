@@ -86,8 +86,15 @@ async def test_connect_increments_attempts_on_failure() -> None:
     assert session._connect_attempts == 3
 
 
+async def _await_handshake(session: MCPClientSession, task: asyncio.Task[None]) -> None:
+    """Wait until ``connect()`` reaches the handshake; fail (not hang) if it died first."""
+    while session._session is None and not task.done():
+        await asyncio.sleep(0)
+    assert not task.done(), task.exception()
+
+
 def _patch_sdk(transport: FakeTransport, session_cls: type = FakeClientSession) -> contextlib.ExitStack:
-    async def _fake_connect_http(self: MCPClientSession, stack: contextlib.AsyncExitStack, _client: object) -> object:
+    async def _fake_connect_http(self: MCPClientSession, stack: contextlib.AsyncExitStack, *_sdk: object) -> object:
         return await transport.connect_http(stack)
 
     patches = contextlib.ExitStack()
@@ -124,9 +131,7 @@ async def test_connect_cancelled_from_outside_closes_transport() -> None:
 
     with _patch_sdk(transport):
         task = asyncio.create_task(session.connect())
-        while session._session is None and not task.done():  # until connect() reaches the handshake
-            await asyncio.sleep(0)
-        assert not task.done(), task.exception()
+        await _await_handshake(session, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -274,9 +279,7 @@ async def test_disconnect_during_handshake_is_not_a_failed_attempt() -> None:
 
     with _patch_sdk(transport):
         task = asyncio.create_task(session.connect())
-        while session._session is None and not task.done():  # until connect() reaches the handshake
-            await asyncio.sleep(0)
-        assert not task.done(), task.exception()
+        await _await_handshake(session, task)
         await session.disconnect()
         with pytest.raises(ConnectionError, match="cancelled by disconnect"):
             await task
@@ -813,6 +816,7 @@ async def test_connect_http_gives_the_sdk_an_owned_client_with_headers_and_timeo
         headers={"X-Api-Key": "k-123"},
         timeout=7,
     )
+    httpx2 = pytest.importorskip("httpx2")
     session = MCPClientSession(config)
     seen: dict[str, Any] = {}
 
@@ -823,7 +827,7 @@ async def test_connect_http_gives_the_sdk_an_owned_client_with_headers_and_timeo
         yield "read", "write"
 
     async with contextlib.AsyncExitStack() as stack:
-        streams = await session._connect_http(stack, fake_streamable_http_client)
+        streams = await session._connect_http(stack, fake_streamable_http_client, httpx2)
         client = seen["client"]
         assert streams == ("read", "write")
         assert seen["url"] == "https://example.com/mcp"

@@ -32,6 +32,8 @@ jobs:
       ms365: ${{ steps.filter.outputs.ms365 }}
       doctr: ${{ steps.filter.outputs.doctr }}
       memory: ${{ steps.filter.outputs.memory }}
+      pomodoro: ${{ steps.filter.outputs.pomodoro }}
+      mcps: ${{ steps.filter.outputs.mcps }}
       dashboard: ${{ steps.filter.outputs.dashboard }}
     steps:
       - uses: actions/checkout@v7
@@ -75,6 +77,10 @@ jobs:
               - src/doctr-mcp/**
             memory:
               - src/sqlite-vec-memory-mcp/**
+            pomodoro:
+              - src/pomodoro-mcp/**
+            mcps:
+              - src/pincer-mcps/**
             dashboard:
               - dashboard/**
 
@@ -232,6 +238,32 @@ jobs:
       - name: Run sqlite-vec-memory-mcp tests
         run: uv run pytest src/sqlite-vec-memory-mcp/tests
 
+  # Smoke tests only (list the tools, answer a call): they catch fastmcp API
+  # drift when the locked version moves.
+  pomodoro-mcp:
+    needs: changes
+    if: needs.changes.outputs.pomodoro == 'true' || needs.changes.outputs.shared == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --all-extras
+
+      - name: Run pomodoro-mcp tests
+        run: uv run pytest src/pomodoro-mcp/tests
+
+  pincer-mcps:
+    needs: changes
+    if: needs.changes.outputs.mcps == 'true' || needs.changes.outputs.shared == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --all-extras
+
+      - name: Run pincer-mcps tests
+        run: uv run pytest src/pincer-mcps/tests
+
   dashboard:
     needs: changes
     if: needs.changes.outputs.dashboard == 'true' || needs.changes.outputs.shared == 'true' || github.event_name == 'workflow_dispatch'
@@ -265,7 +297,7 @@ jobs:
   # test failure, and branch protection treats skipped as passing. A skipped
   # test job (its code did not change) is fine.
   checks:
-    needs: [changes, pincer, postgres, ms365-mcp, doctr-mcp, memory-mcp, dashboard]
+    needs: [changes, pincer, postgres, ms365-mcp, doctr-mcp, memory-mcp, pomodoro-mcp, pincer-mcps, dashboard]
     if: always()
     runs-on: ubuntu-latest
     steps:

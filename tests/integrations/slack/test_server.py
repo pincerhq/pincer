@@ -312,7 +312,7 @@ def test_bot_token_not_exposed_in_tool_descriptions():
 # ── standalone MCP server ─────────────────────────────────────────────────────
 
 
-def test_build_fastmcp_registers_every_slack_tool():
+def test_build_server_registers_every_slack_tool():
     import asyncio
 
     from mcp.server.mcpserver import MCPServer
@@ -320,7 +320,7 @@ def test_build_fastmcp_registers_every_slack_tool():
     from pincer.integrations.slack import server
 
     with patch("pincer.integrations.slack.get_slack_client", return_value=MagicMock()):
-        fmcp = server._build_fastmcp()
+        fmcp = server._build_server()
 
     assert isinstance(fmcp, MCPServer)
     names = {t.name for t in asyncio.run(fmcp.list_tools())}
@@ -341,7 +341,7 @@ async def test_slack_mcp_server_serves_streamable_http_on_its_path():
     uvicorn_server.return_value.serve = AsyncMock()
     srv = SlackMCPServer(host="127.0.0.1", port=18911, path="/team/slack/mcp")
     with (
-        patch("pincer.integrations.slack.server._build_fastmcp", return_value=MCPServer("t")),
+        patch("pincer.integrations.slack.server._build_server", return_value=MCPServer("t")),
         patch("uvicorn.Config", uvicorn_config),
         patch("uvicorn.Server", uvicorn_server),
     ):

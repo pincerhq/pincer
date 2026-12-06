@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mcp.server.mcpserver import MCPServer
-    from starlette.applications import Starlette
 
     from pincer.core.approval import ApprovalOutcome
     from pincer.mcp.auth import MCPAuthProvider
@@ -74,8 +73,7 @@ class PincerMCPServer:
         self._prompt_registry = prompt_registry
         self._sampling_handler = sampling_handler
 
-        self._fmcp: MCPServer | None = None
-        self._app: Starlette | None = None
+        self._mcp_server: MCPServer | None = None
         self._serve_task: asyncio.Task[None] | None = None
         self._exposed_count: int = 0
 
@@ -84,12 +82,13 @@ class PincerMCPServer:
     async def start(self) -> None:
         """Initialize the MCP server, register tools, start serving in a background task."""
         try:
-            import uvicorn
             from mcp.server.mcpserver import MCPServer
         except ImportError as e:
             raise RuntimeError("mcp package required to run MCP server: uv pip install 'pincer-agent[mcp]'") from e
 
-        self._fmcp = MCPServer("Pincer Agent")
+        from pincer.mcp.serving import streamable_http_app, uvicorn_server
+
+        server = self._mcp_server = MCPServer("Pincer Agent")
 
         exporter = PincerToolExporter(
             tool_registry=self._tool_registry,
@@ -97,30 +96,25 @@ class PincerMCPServer:
             approval_callback=self._approval_callback,
             ask_user_callback=self._ask_user_callback,
         )
-        self._exposed_count = exporter.export_to(self._fmcp)
+        self._exposed_count = exporter.export_to(server)
 
         # Register resources if provided
         if self._resource_registry is not None:
             with contextlib.suppress(Exception):
-                self._resource_registry.export_to(self._fmcp)
+                self._resource_registry.export_to(server)
 
         # Register prompts if provided
         if self._prompt_registry is not None:
             with contextlib.suppress(Exception):
-                self._prompt_registry.export_to(self._fmcp)
+                self._prompt_registry.export_to(server)
 
         # Wire sampling handler if provided
         if self._sampling_handler is not None:
             with contextlib.suppress(Exception):
-                self._sampling_handler.register_on(self._fmcp)
+                self._sampling_handler.register_on(server)
 
-        # Build the ASGI app once: the auth middleware below must land on the app
-        # that is actually served (each streamable_http_app() call builds a new one).
-        self._app = self._fmcp.streamable_http_app(
-            streamable_http_path=self._config.path,
-            stateless_http=True,
-            host=self._config.host,
-        )
+        # The auth middleware below must land on this app, the one that is served.
+        app = streamable_http_app(server, host=self._config.host, path=self._config.path)
 
         # Wire OAuth 2.1 auth if configured
         if self._config.auth is not None and getattr(self._config.auth, "enabled", False):
@@ -145,9 +139,8 @@ class PincerMCPServer:
                     dcr_enabled=getattr(auth_cfg, "dcr_enabled", True),
                     max_clients=getattr(auth_cfg, "dcr_max_clients", 20),
                 )
-                starlette_app = self._app
                 mount_oauth_endpoints(
-                    starlette_app,
+                    app,
                     token_svc,
                     client_reg,
                     None,
@@ -155,7 +148,7 @@ class PincerMCPServer:
                     issuer=issuer,
                 )
                 localhost_bypass = getattr(auth_cfg, "localhost_bypass", True)
-                starlette_app.add_middleware(
+                app.add_middleware(
                     MCPAuthMiddleware,
                     token_service=token_svc,
                     resource_uri=resource_uri,
@@ -193,16 +186,15 @@ class PincerMCPServer:
                             return JSONResponse({"error": "invalid_token"}, status_code=401)
                         return await call_next(request)
 
-                self._app.add_middleware(_LegacyMiddleware)
+                app.add_middleware(_LegacyMiddleware)
 
-        uvicorn_config = uvicorn.Config(
-            self._app,
-            host=self._config.host,
-            port=self._config.port,
-            log_level=self._fmcp.settings.log_level.lower(),
-        )
         self._serve_task = asyncio.create_task(
-            uvicorn.Server(uvicorn_config).serve(),
+            uvicorn_server(
+                app,
+                host=self._config.host,
+                port=self._config.port,
+                log_level=server.settings.log_level.lower(),
+            ).serve(),
             name="pincer-mcp-server",
         )
 

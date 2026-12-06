@@ -13,7 +13,7 @@ Usage::
         description="Recent conversation memory",
         mime_type="text/plain",
     )
-    registry.export_to(fmcp)   # Register on a FastMCP instance
+    registry.export_to(server)   # Register on an MCPServer
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ class ResourceRegistration:
 
 class ResourceRegistry:
     """
-    Stores resource registrations and exports them to a FastMCP instance.
+    Stores resource registrations and exports them to an MCPServer.
 
     Resources are exposed via MCP's resources/* protocol:
     - resources/list  — enumerate available resources
@@ -76,37 +76,37 @@ class ResourceRegistry:
         """Return all registered resources."""
         return list(self._resources)
 
-    def export_to(self, fmcp: Any) -> int:
+    def export_to(self, server: Any) -> int:
         """
-        Register all resources on a FastMCP instance.
+        Register all resources on an MCPServer.
 
         Returns the number of resources successfully registered.
-        Silently skips registration if FastMCP doesn't support resources.
+        Silently skips registration if the MCP server doesn't support resources.
         """
         count = 0
         for reg in self._resources:
             try:
-                _register_resource_on_fmcp(fmcp, reg)
+                _register_resource_on_server(server, reg)
                 count += 1
             except Exception as e:
-                logger.warning("Failed to register resource '%s' on FastMCP: %s", reg.uri, e)
+                logger.warning("Failed to register resource '%s' on the MCP server: %s", reg.uri, e)
         if count:
             logger.info("MCP server: registered %d resource(s)", count)
         return count
 
 
-def _register_resource_on_fmcp(fmcp: Any, reg: ResourceRegistration) -> None:
-    """Register a single ResourceRegistration on a FastMCP instance."""
+def _register_resource_on_server(server: Any, reg: ResourceRegistration) -> None:
+    """Register a single ResourceRegistration on an MCPServer."""
     handler = reg.handler
     uri = reg.uri
     description = reg.description
     mime_type = reg.mime_type
 
-    # FastMCP resources are registered via @fmcp.resource(uri) decorator.
-    # We call it programmatically: fmcp.resource(uri)(handler_fn)
-    resource_decorator = getattr(fmcp, "resource", None)
+    # MCPServer resources are registered via @server.resource(uri) decorator.
+    # We call it programmatically: server.resource(uri)(handler_fn)
+    resource_decorator = getattr(server, "resource", None)
     if resource_decorator is None:
-        raise AttributeError("FastMCP instance has no 'resource' method")
+        raise AttributeError("MCPServer has no 'resource' method")
 
     async def _resource_fn() -> str:
         try:
@@ -118,7 +118,7 @@ def _register_resource_on_fmcp(fmcp: Any, reg: ResourceRegistration) -> None:
     _resource_fn.__name__ = _uri_to_name(uri)
     _resource_fn.__doc__ = description
 
-    # Try with keyword args first (newer FastMCP), fall back to positional
+    # Try with keyword args first (newer SDKs), fall back to positional
     try:
         resource_decorator(uri, description=description, mime_type=mime_type)(_resource_fn)
     except TypeError:

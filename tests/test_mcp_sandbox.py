@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import time
 
@@ -266,3 +267,48 @@ def test_sandbox_memory_limit_set() -> None:
 def test_blocked_prefixes_include_expected() -> None:
     expected = {"PINCER_", "AWS_", "GOOGLE_", "AZURE_", "ANTHROPIC_", "SECRET_", "DATABASE_"}
     assert expected.issubset(set(BLOCKED_ENV_PREFIXES))
+
+
+# ── Wire format (sandbox_streams) ─────────────────────────────────────────────
+
+
+async def test_sandbox_streams_write_frames_the_way_the_sdk_stdio_transport_does(tmp_path) -> None:
+    """Frames are dumped with ``exclude_unset`` like ``mcp.client.stdio``.
+
+    mcp 2 builds its messages for that dump: it leaves optional fields such as
+    ``params`` unset rather than ``None``. ``exclude_none`` would also drop a
+    required field that is explicitly null, so a parse-error response
+    (``"id": null``) would reach the server without its ``id``.
+    """
+    pytest.importorskip("mcp")
+    from mcp.shared.message import SessionMessage
+    from mcp.types import ErrorData, JSONRPCError, JSONRPCRequest
+
+    from pincer.mcp.sandbox import sandbox_streams
+
+    out = tmp_path / "frames.jsonl"
+    script = (
+        "import sys\n"
+        f"with open({str(out)!r}, 'w') as f:\n"
+        "    for _ in range(2):\n"
+        "        f.write(sys.stdin.readline()); f.flush()\n"
+    )
+    sb = _make_sandbox(args=["-c", script])
+    sb.start()
+    try:
+        async with sandbox_streams(sb) as (_read, write):
+            await write.send(SessionMessage(JSONRPCRequest(jsonrpc="2.0", id=1, method="ping")))
+            await write.send(
+                SessionMessage(JSONRPCError(jsonrpc="2.0", id=None, error=ErrorData(code=-32700, message="bad")))
+            )
+            for _ in range(200):
+                if out.exists() and len(out.read_text().splitlines()) == 2:
+                    break
+                await asyncio.sleep(0.01)
+    finally:
+        sb.stop()
+
+    assert out.read_text().splitlines() == [
+        '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+        '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"bad"}}',
+    ]

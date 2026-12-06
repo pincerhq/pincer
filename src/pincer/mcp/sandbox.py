@@ -390,6 +390,8 @@ async def sandbox_streams(sandbox: MCPSandbox) -> Any:
                 async for session_message in write_receive:
                     # SessionMessage wraps the actual JSONRPCMessage.
                     rpc_msg = session_message.message
+                    # Same dump as mcp.client.stdio: mcp 2 leaves optional fields unset
+                    # (not None), and exclude_none would drop a required null `id`.
                     json_str = rpc_msg.model_dump_json(by_alias=True, exclude_unset=True) + "\n"
                     data = json_str.encode()
 

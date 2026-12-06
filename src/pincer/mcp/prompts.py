@@ -13,7 +13,7 @@ Usage::
         description="Summarize a block of text",
         arguments=[{"name": "text", "description": "Text to summarize", "required": True}],
     )
-    registry.export_to(fmcp)
+    registry.export_to(server)
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ class PromptRegistration:
 
 class PromptRegistry:
     """
-    Stores prompt registrations and exports them to a FastMCP instance.
+    Stores prompt registrations and exports them to an MCPServer.
 
     Prompts are exposed via MCP's prompts/* protocol:
     - prompts/list  — enumerate available prompts
@@ -99,29 +99,29 @@ class PromptRegistry:
         """Return all registered prompts."""
         return list(self._prompts)
 
-    def export_to(self, fmcp: Any) -> int:
+    def export_to(self, server: Any) -> int:
         """
-        Register all prompts on a FastMCP instance.
+        Register all prompts on an MCPServer.
 
         Returns the number of prompts successfully registered.
         """
         count = 0
         for reg in self._prompts:
             try:
-                _register_prompt_on_fmcp(fmcp, reg)
+                _register_prompt_on_server(server, reg)
                 count += 1
             except Exception as e:
-                logger.warning("Failed to register prompt '%s' on FastMCP: %s", reg.name, e)
+                logger.warning("Failed to register prompt '%s' on the MCP server: %s", reg.name, e)
         if count:
             logger.info("MCP server: registered %d prompt(s)", count)
         return count
 
 
-def _register_prompt_on_fmcp(fmcp: Any, reg: PromptRegistration) -> None:
-    """Register a single PromptRegistration on a FastMCP instance."""
-    prompt_decorator = getattr(fmcp, "prompt", None)
+def _register_prompt_on_server(server: Any, reg: PromptRegistration) -> None:
+    """Register a single PromptRegistration on an MCPServer."""
+    prompt_decorator = getattr(server, "prompt", None)
     if prompt_decorator is None:
-        raise AttributeError("FastMCP instance has no 'prompt' method")
+        raise AttributeError("MCPServer has no 'prompt' method")
 
     handler = reg.handler
     name = reg.name
