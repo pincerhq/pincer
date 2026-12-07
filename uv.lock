@@ -5342,14 +5342,14 @@ wheels = [
 
 [[package]]
 name = "types-qrcode"
-version = "8.2.0.20261122"
+version = "8.2.0.20261204"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pillow" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/83/31/dfbec02c9665eb9641f24b60e0260a9daf0c539854c2868b4c67e23eb6bf/types_qrcode-8.2.0.20261122.tar.gz", hash = "sha256:587bb3dfbdf64ff0211d42ec71c377f8cfce97c69698d0325d90a3145434564b", size = 15502, upload-time = "2026-11-22T09:00:57.894Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8b/16/628b329dc1c1ab56d146da77576b560a7c9c00fdf163d107a4a351dbe898/types_qrcode-8.2.0.20261204.tar.gz", hash = "sha256:b19079dc56db4756901afe548a326b47c87fe2ecd55c15787e54818ba61c758f", size = 15586, upload-time = "2026-12-04T02:38:44.295Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c6/83/ca2fd1bec366ed5f125f38acbe0853191b43fb555a64558cc40f7def3fbc/types_qrcode-8.2.0.20261122-py3-none-any.whl", hash = "sha256:e0b87fb417dea936650a2e0094b75389171f2a730694decaf85291155bea7bd6", size = 19900, upload-time = "2026-11-22T09:00:57.093Z" },
+    { url = "https://files.pythonhosted.org/packages/63/c0/191210b1640304d9ecec0d6491ba3dc5e65a18b8a656826fa8547e9586c1/types_qrcode-8.2.0.20261204-py3-none-any.whl", hash = "sha256:73477f2a9f7b2c8acc64e2741c2c4869a3b0bb9e7a1ae01b58563dd78935ad1e", size = 19910, upload-time = "2026-12-04T02:38:43.334Z" },
 ]
 
 [[package]]
