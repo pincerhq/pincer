@@ -80,17 +80,16 @@ def test_a_signal_runs_the_whole_graceful_shutdown(tmp_path: Path, signal_stub: 
     assert exit_code == 0
 
 
-def _http_status(url: str, deadline: float) -> int:
-    """The status of the first HTTP answer from `url`, retrying refused connections until `deadline`."""
-    import urllib.error
+def _get_json(url: str, deadline: float) -> Any:
+    """The JSON body `url` answers, retrying refused connections until `deadline`."""
+    import json
     import urllib.request
 
     while True:
         try:
-            return int(urllib.request.urlopen(url, timeout=10).status)
-        except urllib.error.HTTPError as e:
-            return e.code  # any HTTP answer means the API server is up
-        except OSError:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                return json.load(response)
+        except ConnectionError:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)
@@ -111,7 +110,7 @@ def test_an_agent_with_no_channel_serves_the_api(tmp_path: Path) -> None:
         proc = subprocess.Popen(pincer_command("run"), cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT)
     try:
         wait_for_output(proc, out_path, "is running!", STARTUP_TIMEOUT, "pincer")
-        status = _http_status(f"http://127.0.0.1:{port}/", deadline=time.monotonic() + 30)
+        health = _get_json(f"http://127.0.0.1:{port}/api/health", deadline=time.monotonic() + 30)
         proc.send_signal(signal.SIGTERM)
         exit_code = proc.wait(timeout=SHUTDOWN_TIMEOUT)
     finally:
@@ -120,7 +119,7 @@ def test_an_agent_with_no_channel_serves_the_api(tmp_path: Path) -> None:
             proc.wait()
     output = out_path.read_text(errors="replace")
 
-    assert status > 0
+    assert health["status"] == "ok"
     assert "No messaging channels configured" in output, output
     assert "Channels: none (API / web chat only)" in output, output
     assert "Shutdown complete" in output, output

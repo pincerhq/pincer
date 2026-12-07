@@ -1357,10 +1357,11 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
     _active_sender: dict[str, str] = {}
 
     # Approval prompts for tools an MCP client calls go to the chat where a
-    # known user last wrote. `_channel_approval` is defined further down;
-    # the lambda looks it up only when an MCP client asks.
+    # known user last wrote. `_channel_approval` is set further down (by
+    # `_wire_channel_callbacks`); the lambda looks it up only when an MCP client asks.
     from pincer.mcp.channel_approval import MCPApprovalRouter
 
+    _channel_approval: Callable[..., Awaitable[ApprovalOutcome]]
     mcp_approvals = MCPApprovalRouter(
         ask=lambda *args, **kwargs: _channel_approval(*args, **kwargs),
         is_known=identity.is_active,
@@ -1449,29 +1450,6 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
             logger.debug("Failed to resolve raw id for %s/%s", ch_name, canonical_id)
         return canonical_id
 
-    async def _channel_approval(
-        tool_name: str,
-        arguments: dict,
-        user_id: str,
-        channel: str,
-        *,
-        requested_by: str | None = None,
-    ) -> ApprovalOutcome:
-        if channel == "telegram" and tg is not None:
-            raw_id = await _raw_id(user_id, "telegram")
-            return await tg.request_approval(raw_id, tool_name, arguments, requested_by=requested_by)
-        if channel == "whatsapp" and wa is not None:
-            raw_id = await _raw_id(user_id, "whatsapp")
-            return await wa.request_approval(raw_id, tool_name, arguments, requested_by=requested_by)
-        if channel == "teams" and ms is not None:
-            raw_id = await _raw_id(user_id, "teams")
-            return await ms.request_approval(raw_id, tool_name, arguments, requested_by=requested_by)
-        if channel == "web":
-            from pincer.api.approvals import request_web_approval
-
-            return await request_web_approval(tool_name, arguments, user_id, channel)
-        return _approval_without_ui(channel, tool_name, approval_channels=channel_approvals)
-
     async def _channel_ask_user(user_id: str, channel: str, question: str) -> str:
         if channel == "whatsapp" and wa is not None:
             raw_id = await _raw_id(user_id, "whatsapp")
@@ -1515,12 +1493,9 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
             except Exception:
                 logger.debug("WA tool_event notify failed", exc_info=True)
 
-    # Web chat always asks through the API, with or without a messaging channel.
-    agent._approval_callback = _channel_approval
-    channel_approvals = tg is not None or wa is not None or ms is not None
-    if channel_approvals:
-        agent._ask_user_callback = _channel_ask_user
-        agent._tool_event_callback = _channel_tool_event
+    _channel_approval, channel_approvals = _wire_channel_callbacks(
+        agent, tg=tg, wa=wa, ms=ms, raw_id=_raw_id, ask_user=_channel_ask_user, tool_event=_channel_tool_event
+    )
 
     # Sprint 7: Voice channel (optional)
     # Start when either inbound (voice_enabled) or outbound (voice_outbound_enabled) is enabled
@@ -1949,11 +1924,15 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
     except Exception as e:
         console.print(f"[yellow]MCP server startup error: {e}[/yellow]")
 
-    # Sprint 5: Start API server
-    api_server = None
-    api_task = None
+    return await _serve_api_and_announce(settings, agent, ms, router, shutdown, lease)
+
+
+async def _serve_api_and_announce(
+    settings: Settings, agent: Any, ms: Any, router: Any, shutdown: _Shutdown, lease: DaemonLease | None
+) -> bool:
+    """Start the dashboard API (and its ngrok tunnel), then announce what the agent serves; False
+    when neither a channel nor the API server is up."""
     api_up = False
-    tunnel = None
     _api_will_run = not _port_in_use(settings.dashboard_host, settings.dashboard_port)
     if not _api_will_run:
         console.print(f"[yellow]Port {settings.dashboard_port} is already in use. API server skipped.[/yellow]")
@@ -2008,6 +1987,57 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
         _print_voice_webhook_urls(settings, console)
 
     return _announce_serving(settings.agent_name, [ch.name for ch in router.channels.values()], api_up, lease)
+
+
+def _wire_channel_callbacks(
+    agent: Any,
+    *,
+    tg: Any,
+    wa: Any,
+    ms: Any,
+    raw_id: Callable[[str, str], Awaitable[str]],
+    ask_user: Callable[[str, str, str], Awaitable[str]],
+    tool_event: Callable[..., Awaitable[None]],
+) -> tuple[Callable[..., Awaitable[ApprovalOutcome]], bool]:
+    """Set the agent's approval callback, and its ask-user and tool-event callbacks when a channel
+    with that UI is up. Returns the approval callback, and whether Telegram, WhatsApp or Teams is up.
+
+    The approval callback is always set: web chat asks through the API with or without a
+    messaging channel.
+    """
+    channel_approvals = tg is not None or wa is not None or ms is not None
+
+    async def channel_approval(
+        tool_name: str,
+        arguments: dict,
+        user_id: str,
+        channel: str,
+        *,
+        requested_by: str | None = None,
+    ) -> ApprovalOutcome:
+        if channel == "telegram" and tg is not None:
+            return await tg.request_approval(
+                await raw_id(user_id, "telegram"), tool_name, arguments, requested_by=requested_by
+            )
+        if channel == "whatsapp" and wa is not None:
+            return await wa.request_approval(
+                await raw_id(user_id, "whatsapp"), tool_name, arguments, requested_by=requested_by
+            )
+        if channel == "teams" and ms is not None:
+            return await ms.request_approval(
+                await raw_id(user_id, "teams"), tool_name, arguments, requested_by=requested_by
+            )
+        if channel == "web":
+            from pincer.api.approvals import request_web_approval
+
+            return await request_web_approval(tool_name, arguments, user_id, channel)
+        return _approval_without_ui(channel, tool_name, approval_channels=channel_approvals)
+
+    agent._approval_callback = channel_approval
+    if channel_approvals:
+        agent._ask_user_callback = ask_user
+        agent._tool_event_callback = tool_event
+    return channel_approval, channel_approvals
 
 
 def _approval_without_ui(channel: str, tool_name: str, *, approval_channels: bool) -> ApprovalOutcome:
@@ -2067,6 +2097,8 @@ async def _cancel_task_worker(task_worker: asyncio.Task[Any]) -> None:
 
 
 async def _stop_api_server(api_server: Any, api_task: asyncio.Task[Any]) -> None:
+    if api_task.done():
+        return  # it never started (logged then by `_wait_for_api_server`), or has already stopped
     api_server.should_exit = True
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(api_task, timeout=3.0)
