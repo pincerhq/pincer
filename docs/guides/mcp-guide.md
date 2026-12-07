@@ -423,7 +423,8 @@ registry order) when an OpenAI-wire provider is reachable, and sends every tool
 otherwise. Under `pincer run` the web chat shares the full agent.
 
 **Deferred tools (`anthropic` with `claude-sonnet-5-5`).** On the built-in
-`anthropic` provider and that model (no other, and no compatible endpoint), the
+`anthropic` provider and that model (no other, and no compatible endpoint unless
+`PINCER_TOOL_CHANGES_PROVIDERS` names it), the
 growing list above would re-write Claude's prompt cache on every append, because
 the tools come first in the prompt. So there Pincer declares every registered
 tool once, in registry order: the default tools and the memory server's tools
@@ -442,6 +443,18 @@ about 350 tokens per tool, once. Scheduled and other headless runs work the same
 way; voice calls do not use it. The session's tool list is unchanged and is what
 OpenAI-wire requests and a failover send. Other Claude models are not measured
 for this beta and keep the list.
+
+An endpoint that rejects the beta falls back by itself. When it answers that
+`inline-tools-2026-09-15` is an unknown beta, or that `defer_loading` /
+`tool_addition` are extra inputs, Pincer switches deferred tools off for that
+endpoint only (one WARNING naming it; `/api/doctor` of the running agent lists
+it), retries the same call with the conversation's list and no additions, and
+sends the list from then on, until restart. Any other 400, including Pincer's
+own (an addition naming an undeclared tool, a cache breakpoint on a deferred
+tool), fails the call and switches nothing off. A compatible endpoint is tried
+deferred only when `PINCER_TOOL_CHANGES_PROVIDERS` lists it (and
+`PINCER_SERVER_COMPACTION_PROVIDERS` lets it take betas); the default is
+`anthropic`, so Foundry stays on the list.
 
 The ranking query is the user's message plus the end of the assistant message
 it answers, so a short "ja, bitte" to a proposal still ranks the proposed tool.

@@ -213,7 +213,8 @@ Always on, without setting anything:
 #### Sonnet 5.5 on Anthropic declares every tool once and is given its picks by messages (deferred tools)
 
 - On the built-in `anthropic` provider with `claude-sonnet-5-5` (no other model, and not a compatible endpoint such
-  as Foundry), a conversation above `PINCER_TOOL_SELECTION_MAX` tools no longer sends a growing tool list. Every
+  as Foundry unless `PINCER_TOOL_CHANGES_PROVIDERS` names it), a conversation above `PINCER_TOOL_SELECTION_MAX`
+  tools no longer sends a growing tool list. Every
   registered tool is declared once, in registry order: the default tools and the memory MCP server's tools normally,
   all others with `defer_loading`, which the API does not bill (a probe on a 234-tool registry counted 9,443
   prompt tokens against 51,810). The tools a turn picks reach the model through a system-role `tool_addition`
@@ -242,8 +243,23 @@ Always on, without setting anything:
   to them. Every other model and endpoint keeps the list as before. The documentation also names Opus 4.8, 5 and
   5.5, Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2 and Haiku 5.5 for this beta; they are not measured here, so not
   enabled.
+- An endpoint that rejects the beta never fails a message. Deferred tools are a capability like server compaction and
+  thinking-binding: an answer that names `inline-tools-2026-09-15` as an unknown beta, or says
+  `defer_loading` / `tool_addition: Extra inputs are not permitted`, switches the feature off for that endpoint (not
+  for the others, not per model), logs one WARNING naming it, and the same call is retried in list mode: the
+  conversation's list, no additions, no beta. Later requests go straight to list mode and the next turn's prompt
+  follows the tools sent again; `pincer doctor` (`/api/doctor` of the running agent) lists it. The switch lasts until
+  restart, so a restart costs one rejected request per endpoint. Our own 400s about deferred tools (an addition
+  naming an undeclared tool, a cache breakpoint on a deferred tool) are bugs, not a missing feature, and never switch
+  it off. The one retry of a call also covers a rejection that names the thinking-binding beta alongside.
+- New setting `PINCER_TOOL_CHANGES_PROVIDERS` (default `anthropic`; `none` = no endpoint): the endpoints sent their
+  tools deferred. An endpoint must also be in `PINCER_SERVER_COMPACTION_PROVIDERS` (taking betas), so a compatible
+  endpoint such as Foundry stays in list mode unless it is named here; a listed one is tried deferred and falls back
+  by itself, but a gateway that rejects it with another wording fails that message, so pass one live request after
+  listing it. The mid-turn fallback keeps the whole-registry system prompt for the rest of that turn.
 - Not yet verified live: the tests use a scripted Anthropic transport. The final measurement of the tool-selection
-  work checks the first-request cost, the prompt cache and the dropped thinking blocks against the real API.
+  work checks the first-request cost, the prompt cache and the dropped thinking blocks against the real API, and the
+  real wording of a compatible endpoint's rejection.
 
 #### Tool selection runs on every provider, with a cap of 50 and a headroom of 15
 
