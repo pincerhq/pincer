@@ -401,14 +401,14 @@ pincer identity revoke <name>
 | Command | Description |
 |---------|-------------|
 | `list` | Identities with email, channels, whether a password is set, and the masked API key |
-| `create` | Create an identity together with what it signs in with: a password (omit it to be prompted, hidden and confirmed), or with `--api-key` an API key that is printed once. Names are letters, digits and underscores; `me` and names starting with `usr_` are reserved. `--email` can also be used to sign in |
-| `set-password` | Reset a password, or give one to an identity that has none (8–256 characters). Omit the password to be prompted (hidden, confirmed) — this keeps it out of the shell history. Signs the identity out everywhere |
-| `api-key` | Generate an API key (`pnc_…`). It is printed once; only a masked form (`pnc_Ab3d…wxyz`) is shown afterwards. `--force` replaces an existing key, and the old one stops working immediately |
+| `create` | Create an identity together with what it signs in with: a password (generated when omitted), or with `--api-key` an API key. The secret is emailed to `--email`, or shown in the console if you agree (see below). Names are letters, digits and underscores; `me` and names starting with `usr_` are reserved. `--email` can also be used to sign in |
+| `set-password` | Reset a password, or give one to an identity that has none (8–256 characters). Omit the password to generate one — this keeps it out of the shell history. It is emailed to the identity. Signs the identity out everywhere |
+| `api-key` | Generate an API key (`pnc_…`). It is emailed to the identity, or shown once in the console; only a masked form (`pnc_Ab3d…wxyz`) is shown afterwards. `--force` replaces an existing key, and the old one stops working immediately |
 | `revoke` | Remove the identity's password and API key and end its sessions. The identity, its channels and its history stay |
 
 **Examples:**
 ```bash
-# First sign-in after install (prompts for the password)
+# First sign-in after install (generates a password and emails it to alice)
 pincer identity create alice --email alice@example.com
 
 # Key for the web chat widget
@@ -417,6 +417,14 @@ pincer identity api-key alice
 # A key-only identity
 pincer identity create widget --api-key
 ```
+
+A new password or API key goes to the identity's email through SMTP
+(`PINCER_EMAIL_SMTP_HOST` / `PINCER_EMAIL_USERNAME` / `PINCER_EMAIL_PASSWORD`),
+or through Gmail when SMTP is not configured and the Google Workspace
+integration is connected. Without an email, mail, or a successful send, the CLI
+asks whether to show the username and secret in the console; declining (or
+running without a terminal) keeps the identity, and `set-password` /
+`api-key --force` issue a new secret.
 
 `pincer doctor` warns while no identity has a password or a key.
 

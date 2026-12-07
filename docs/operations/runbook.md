@@ -598,8 +598,9 @@ Record how long it took. An untimed restore procedure is not a recovery plan.
 6. AVV/DPA signed ([avv-annex.md](../guides/avv-annex.md)) **before** the first
    real call.
 7. Give the customer a sign-in: `pincer identity create <name> --email <email>`
-   (prompts for the password); `pincer identity api-key <name>` if they use
-   the web chat widget. Nobody can open the dashboard before this.
+   (generates a password and emails it, or offers to show it);
+   `pincer identity api-key <name>` if they use the web chat widget. Nobody
+   can open the dashboard before this.
 8. Verify: `pincer voice ops canary`, then one supervised live call.
 
 ## Decommissioning

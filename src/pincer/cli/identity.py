@@ -6,6 +6,11 @@ either, so these commands are how the first one is made — and how a forgotten
 password is reset, since they talk to the database directly and ask for no
 credentials of their own.
 
+A password the admin does not give is generated. A new password or API key is
+emailed to the identity's address (SMTP from the env, else the Google Workspace
+integration's Gmail); without an address or a successful send, the admin is
+asked whether to show it in the console (`_credential_delivery`).
+
 They also manage the roster itself — create, link and unlink channels, set
 profile fields and phones, activate and deactivate — in every
 `PINCER_IDENTITY_MANAGEMENT` mode. In `sync` (and for the people the TOML lists
@@ -22,6 +27,7 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 from async_typer import AsyncTyper
 
+from pincer.cli._credential_delivery import API_KEY, PASSWORD, deliver
 from pincer.cli._shared import console
 
 if TYPE_CHECKING:
@@ -126,6 +132,12 @@ def _toml_channels(name: str) -> set[tuple[str, str]]:
     return {(ch, IdentityResolver._normalize_id(ch, cid)) for ch, cid in entry.channels}
 
 
+def _email_of(profile: dict[str, object] | None) -> str | None:
+    """The profile's email, or None when there is no profile or no email."""
+    email = profile.get("email") if profile else None
+    return str(email) if email else None
+
+
 async def _require(identities: IdentityService, name: str) -> dict[str, object]:
     profile = await identities.profile(name)
     if profile is None:
@@ -168,9 +180,11 @@ async def identity_create(
     name: Annotated[str, typer.Argument(help="Identity name (letters, digits, underscore)")],
     password: Annotated[
         str | None,
-        typer.Argument(help="Password. Omit it to be prompted, which keeps it out of the shell history."),
+        typer.Argument(help="Password. Omit it to generate one, which keeps it out of the shell history."),
     ] = None,
-    email: Annotated[str | None, typer.Option("--email", help="Email address; can be used to sign in")] = None,
+    email: Annotated[
+        str | None, typer.Option("--email", help="Email address; can be used to sign in, and gets the credentials")
+    ] = None,
     display_name: Annotated[str | None, typer.Option("--display-name", help="Human-readable name")] = None,
     timezone: Annotated[str | None, typer.Option("--timezone", help="IANA timezone, e.g. Europe/Berlin")] = None,
     channel: Annotated[
@@ -184,10 +198,11 @@ async def identity_create(
         bool, typer.Option("--no-password", help="No credential: it chats on its channels but cannot sign in")
     ] = False,
 ) -> None:
-    """Create an identity: with a password (prompted), --api-key, or --no-password, and its --channel links.
+    """Create an identity: with a password (generated if omitted), --api-key or --no-password, and --channel links.
 
-    It needs a channel or a credential. Made here, it is a CLI identity: no
-    sync of the [identity] TOML removes it.
+    It needs a channel or a credential. The password or API key is emailed to
+    --email when mail is configured; otherwise you are asked whether to show it.
+    Made here, it is a CLI identity: no sync of the [identity] TOML removes it.
     """
     from pincer.core.identity import RESERVED_IDENTITY_NAMES
     from pincer.security import credentials as creds
@@ -221,7 +236,7 @@ async def identity_create(
         new_key = creds.new_api_key()
     elif not no_password:
         if password is None:
-            password = typer.prompt("Password", hide_input=True, confirmation_prompt=True)
+            password = creds.new_password()
         try:
             creds.validate_password(password)
         except ValueError as e:
@@ -245,10 +260,9 @@ async def identity_create(
     console.print(f"[green]Created identity '{name}'.[/green]")
     _warn_if_managed_by_toml(name, "cli")
     if new_key:
-        console.print(f"[green]API key for '{name}':[/green]")
-        # Not through rich: it would wrap a long key and garble a copy-paste.
-        typer.echo(new_key)
-        console.print("[yellow]Store it now — it is not shown again.[/yellow]")
+        await deliver(name, email, API_KEY, new_key)
+    elif password is not None:
+        await deliver(name, email, PASSWORD, password)
 
 
 @identity_app.command(name="set-password")
@@ -256,15 +270,16 @@ async def identity_set_password(
     name: Annotated[str, typer.Argument(help="Identity name")],
     password: Annotated[
         str | None,
-        typer.Argument(help="New password. Omit it to be prompted, which keeps it out of the shell history."),
+        typer.Argument(help="New password. Omit it to generate one, which keeps it out of the shell history."),
     ] = None,
 ) -> None:
-    """Set an identity's password. Signs the identity out of every session."""
+    """Set an identity's password and email it to the identity. Signs the identity out of every session."""
+    from pincer.security import credentials as creds
     from pincer.services.auth import UnknownIdentityError
 
     identities, auth = await _services()
     if password is None:
-        password = typer.prompt("New password", hide_input=True, confirmation_prompt=True)
+        password = creds.new_password()
     try:
         await auth.set_password(name, password)
     except UnknownIdentityError as e:
@@ -273,12 +288,13 @@ async def identity_set_password(
         raise _fail(str(e)) from e
     console.print(f"[green]Password set for '{name}'.[/green] Existing sessions were signed out.")
     profile = await identities.profile(name)
-    email = profile.get("email") if profile else None
+    email = _email_of(profile)
     if email and len(await identities.email_owners(email)) > 1:
         console.print(
             f"[yellow]'{email}' is shared with another identity, so it cannot be used to sign in. "
             f"Sign in as '{name}'.[/yellow]"
         )
+    await deliver(name, email, PASSWORD, password)
 
 
 @identity_app.command(name="revoke")
@@ -301,10 +317,10 @@ async def identity_api_key(
         bool, typer.Option("--force", help="Replace an existing key; the old one stops working at once")
     ] = False,
 ) -> None:
-    """Generate an identity's API key and print it — once."""
+    """Generate an identity's API key and email it to the identity, or show it — once."""
     from pincer.services.auth import ApiKeyExistsError, UnknownIdentityError
 
-    _, auth = await _services()
+    identities, auth = await _services()
     try:
         api_key, _info = await auth.generate_api_key(name, force=force)
     except UnknownIdentityError as e:
@@ -314,10 +330,7 @@ async def identity_api_key(
         masked = f" ({existing.masked})" if existing else ""
         raise _fail(f"'{name}' already has an API key{masked}. Use --force to replace it.") from e
 
-    console.print(f"[green]API key for '{name}':[/green]")
-    # Not through rich: it would wrap a long key and garble a copy-paste.
-    typer.echo(api_key)
-    console.print("[yellow]Store it now — it is not shown again.[/yellow]")
+    await deliver(name, _email_of(await identities.profile(name)), API_KEY, api_key)
 
 
 def _check_timezone(timezone: str | None) -> None:

@@ -47,12 +47,15 @@ which also covers upgrading from the old `repid:pincer_tasks` stream.
    health, and verifies both public endpoints.
 
    Nobody can use the dashboard or the API until an identity can sign in.
-   Create the first one (the password is prompted for, not echoed):
+   Create the first one. A password is generated and emailed to alice when
+   SMTP or Google Workspace mail is configured; otherwise you are asked
+   whether to show it (`exec` gives it a terminal to answer on; with `-T`
+   nothing is shown):
    ```bash
    docker compose -f docker-compose.prod.yml exec pincer pincer identity create alice --email alice@example.com
    ```
    The web chat widget and other headless clients use an API key instead:
-   `pincer identity api-key <name>` prints it once. See
+   `pincer identity api-key <name>` emails it, or shows it once. See
    [CLI → Identity & API access](../reference/cli.md#identity-api-access).
 5. **Verify WSS** — since Sprint 8 (T8.1) this check is inverted. The relay
    authenticates the upgrade, so an unsigned connect **must be refused with

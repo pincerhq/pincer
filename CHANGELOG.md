@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### `pincer identity` emails new credentials to the identity (#471)
+
+- `create`, `set-password` and `api-key` email the username and the new
+  password or API key to the identity's email: through SMTP when
+  `PINCER_EMAIL_SMTP_HOST`, `PINCER_EMAIL_USERNAME` and `PINCER_EMAIL_PASSWORD`
+  are set, otherwise through the Google Workspace integration's Gmail. A
+  partly set SMTP config is named and skipped. `--email` stays optional.
+- Without an email, configured mail or a successful send, the CLI asks whether
+  to show the credentials in the console. Declining, or running without a
+  terminal to answer on, keeps the identity and prints how to issue a new secret.
+- Behaviour change: an omitted password is generated instead of prompted for.
+  An API key is no longer printed without asking.
+
 #### Voice: email addresses said on a call are parsed and confirmed (#295)
 
 - German and English addresses are recognised from natural speech, letter by

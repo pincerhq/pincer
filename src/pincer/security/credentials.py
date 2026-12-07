@@ -100,6 +100,11 @@ def validate_password(password: str) -> None:
         raise ValueError(f"Password must be at most {MAX_PASSWORD_LENGTH} characters")
 
 
+def new_password() -> str:
+    """A random password for an identity whose admin gave none."""
+    return secrets.token_urlsafe(18)
+
+
 async def _in_argon_pool[T](fn: Any, *args: Any) -> T:
     result: T = await asyncio.get_running_loop().run_in_executor(_argon_pool, fn, *args)
     return result
