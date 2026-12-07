@@ -444,6 +444,14 @@ way; voice calls do not use it. The session's tool list is unchanged and is what
 OpenAI-wire requests and a failover send. Other Claude models are not measured
 for this beta and keep the list.
 
+A server compaction of a deferred conversation repeats the turn it summarizes (the same declared tools, system prompt
+and additions), so the compaction call is a cache read. The next turn surfaces the tools of the replaced messages
+again, once: one addition after the compaction block (it follows the turn's user message), or, after a summary-model
+compaction (an endpoint without server compaction), the last exchange's record in place plus one addition for the
+rest. The session's tool list does not change, and a failover to the OpenAI wire sends it in the same order. The
+compaction block may itself report the tools it summarized (`tool_changes`); Pincer sends the block back unchanged,
+and whether the API accepts an addition that names those tools again is not yet measured live.
+
 An endpoint that rejects the beta falls back by itself. When it answers that
 `inline-tools-2026-09-15` is an unknown beta, or that `defer_loading` /
 `tool_addition` are extra inputs, Pincer switches deferred tools off for that

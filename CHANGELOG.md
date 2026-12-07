@@ -257,9 +257,23 @@ Always on, without setting anything:
   endpoint such as Foundry stays in list mode unless it is named here; a listed one is tried deferred and falls back
   by itself, but a gateway that rejects it with another wording fails that message, so pass one live request after
   listing it. The mid-turn fallback keeps the whole-registry system prompt for the rest of that turn.
+- A server compaction of a deferred conversation repeats the turn it summarizes, tools and additions included: the
+  declared tools, the system prompt and the messages are the turn's, so the prompt is a cache read (it was sent
+  list-shaped before, which wrote the whole history to the cache again at every compaction). After a compaction the
+  tools the replaced messages had surfaced are surfaced again by the next turn, once: one addition after the
+  compaction block on a server compaction (it follows the user message of the turn, the last message of the
+  request), and, when the summary model compacts (an endpoint without server compaction), the last exchange keeps
+  its record in place and one addition surfaces the rest. The conversation's list in the session metadata is the
+  same before and after, the size estimate that decides when to compact ignores the records, and a conversation
+  fails over to an OpenAI-wire provider with its list in the same order and comes back to Claude with its additions
+  unchanged. A compaction the endpoint rejects for the tool-changes beta switches deferred tools off for it like any
+  other request and is tried again, list-shaped, after the next turn.
 - Not yet verified live: the tests use a scripted Anthropic transport. The final measurement of the tool-selection
   work checks the first-request cost, the prompt cache and the dropped thinking blocks against the real API, and the
-  real wording of a compatible endpoint's rejection.
+  real wording of a compatible endpoint's rejection. Known limit, to be settled by a live pair: the API may report
+  the tools a compacted range surfaced in the compaction block's `tool_changes` (Pincer sends the block back
+  unchanged), and Pincer's own addition after a compaction names the same tools again; whether the API accepts the
+  repeat is not measured.
 
 #### Tool selection runs on every provider, with a cap of 50 and a headroom of 15
 
