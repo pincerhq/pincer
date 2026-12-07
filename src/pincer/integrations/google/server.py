@@ -23,6 +23,8 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
+from pincer.mcp.schema_tool import InvalidToolSchema, add_schema_tool
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
@@ -52,13 +54,19 @@ def _build_server(auth: GoogleAuth) -> MCPServer:
 
     server = MCPServer("Pincer Google Workspace")
 
-    from pincer.mcp.schema_tool import add_schema_tool
+    # Wrap each registered tool as an MCP tool advertising the registry's JSON Schema;
+    # a tool whose schema cannot be served is skipped, as `PincerToolExporter` does.
+    served = 0
+    for name in registry.list_tools():
+        tool_def = registry.get(name)
+        if tool_def is None:  # pragma: no cover — listed just above
+            continue
+        try:
+            served += add_schema_tool(server, _call_and_report(name, tool_def.handler), name=name, tool=tool_def)
+        except InvalidToolSchema as exc:
+            logger.error("Google Workspace MCP server: skipping tool '%s': %s", name, exc)
 
-    # Wrap each registered tool as an MCP tool advertising the registry's JSON Schema.
-    for name, tool_def in registry._tools.items():
-        add_schema_tool(server, _call_and_report(name, tool_def.handler), name=name, tool=tool_def)
-
-    logger.info("Google Workspace MCP server: %d tools registered", count)
+    logger.info("Google Workspace MCP server: %d of %d tools registered", served, count)
     return server
 
 

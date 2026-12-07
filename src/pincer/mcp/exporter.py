@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from pincer.core.approval import ApprovalOutcome, approval_tool_message, as_outcome
 from pincer.mcp.calendar_alias import CALENDAR_TODAY, DESCRIPTION, MCP_TOOL_CONTEXT, CalendarTodayAlias
 from pincer.mcp.config import missing_export_log_level
+from pincer.mcp.schema_tool import InvalidToolSchema, add_schema_tool
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -86,7 +87,8 @@ class PincerToolExporter:
             if pincer_name == CALENDAR_TODAY and pincer_name not in registered_tools:
                 self._register_calendar_today(server)
                 continue
-            if pincer_name not in registered_tools:
+            tool_def = self._registry.get(pincer_name)
+            if tool_def is None:
                 logger.log(
                     missing_export_log_level(pincer_name),
                     "MCP export: tool '%s' not in registry — skipping",
@@ -101,11 +103,10 @@ class PincerToolExporter:
                 # MCP client crosses a trust boundary and must not inherit it.
                 or self._registry.declares_approval(pincer_name)
             )
-            tool_def = self._registry._tools[pincer_name]  # noqa: SLF001 — membership checked above
             try:
                 registered = self._wrap_tool(server, pincer_name, mcp_name, needs_approval, tool_def)
-            except Exception:
-                logger.exception("MCP export: tool '%s' could not be registered — skipping", pincer_name)
+            except InvalidToolSchema as exc:
+                logger.error("MCP export: skipping tool '%s': %s", pincer_name, exc)
                 continue
             if registered:
                 self._registered.append(mcp_name)
@@ -157,8 +158,6 @@ class PincerToolExporter:
 
         async def _handler(**kwargs: Any) -> str:
             return await self._guarded(pincer_name, mcp_name, lambda: _call(kwargs))
-
-        from pincer.mcp.schema_tool import add_schema_tool  # needs the optional `mcp` package
 
         _handler.__name__ = mcp_name
         return add_schema_tool(server, _handler, name=mcp_name, tool=tool_def)

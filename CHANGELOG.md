@@ -1312,9 +1312,14 @@ mounting a directory. Install the new `remote-skills` extra
   standalone Google Workspace server, advertised one required `kwargs` parameter,
   and a call with the tool's real arguments was rejected before it ran. They now
   advertise the tool's JSON Schema, and calls are checked against it: a mismatch
-  comes back as a tool error naming the argument. Array and object arguments sent
-  as JSON text are decoded first. An exported tool whose schema is invalid is
-  skipped with an error in the log instead of stopping the export.
+  comes back as a short tool error naming the argument. Arguments are read the
+  way the MCP SDK reads its own tools': arrays and objects sent as JSON text are
+  decoded, numbers and booleans sent as text are converted, and `null` for an
+  optional parameter counts as omitted. On both servers, a tool whose schema
+  cannot be served (not an object schema, invalid, or with a `$ref` that does not
+  resolve) is skipped with an error in the log; the other tools are still served.
+- A tool registered without a schema no longer lists its `*args` / `**kwargs`
+  as a required parameter in the schema built from its signature.
 - **An error inside an OpenAI-wire stream now fails over (#432).** When a
   Chat Completions stream sent an `{"error": ...}` chunk, the openai SDK's raw
   `APIError` escaped the provider, so the router neither failed over nor gave

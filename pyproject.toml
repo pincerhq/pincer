@@ -88,6 +88,9 @@ image = [
     "google-genai>=1.0",
 ]
 mcp = [
+    # pincer.mcp.schema_tool sets private SDK tool fields (Tool.parameters,
+    # fn_metadata.arg_model); tests/test_mcp_schema_tool.py checks
+    # they still drive tools/list and tools/call. Run it when bumping mcp.
     "mcp>=2.3.0,<3",
     "jsonschema>=4.20.0",  # pincer.mcp.schema_tool checks tool arguments
     "httpx2>=2.10.0",

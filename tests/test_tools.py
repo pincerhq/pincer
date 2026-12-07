@@ -19,6 +19,18 @@ def test_register_and_get_schemas(tool_registry: ToolRegistry) -> None:
     assert schemas[0]["name"] == "greet"
 
 
+def test_schema_from_hints_leaves_out_star_args_and_kwargs() -> None:
+    async def tool(query: str, *args: str, limit: int = 5, **kwargs: str) -> str:
+        return query
+
+    registry = ToolRegistry()
+    registry.register(name="search", description="Search", handler=tool)
+
+    [schema] = registry.get_schemas()
+    assert set(schema["input_schema"]["properties"]) == {"query", "limit"}
+    assert schema["input_schema"]["required"] == ["query"]
+
+
 @pytest.mark.asyncio
 async def test_execute_tool(tool_registry: ToolRegistry) -> None:
     result = await tool_registry.execute("greet", {"name": "Claude"})

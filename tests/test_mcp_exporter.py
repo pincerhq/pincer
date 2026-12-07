@@ -300,8 +300,8 @@ async def test_array_argument_sent_as_json_text_is_decoded():
     ("arguments", "expected"),
     [
         ({}, "'message' is a required property"),
-        ({"message": 5}, "message: 5 is not of type 'string'"),
-        ({"message": "hi", "tags": "not json"}, "tags: 'not json' is not of type 'array'"),
+        ({"message": 5}, "message: expected string"),
+        ({"message": "hi", "tags": "not json"}, "tags: expected array"),
     ],
 )
 async def test_arguments_not_matching_the_schema_are_rejected(arguments, expected):
@@ -343,11 +343,24 @@ async def test_two_registry_names_for_one_mcp_name_keep_the_first_tool_whole():
     assert first_calls == [{"message": "hi"}]
 
 
-async def test_tool_with_invalid_schema_is_skipped_not_fatal():
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {},  # no type: would make the whole tools/list response invalid
+        {"type": "array"},
+        {"type": "object", "properties": {"x": {"type": "no-such-type"}}},
+        {"type": "object", "properties": {"x": {"$ref": "#/$defs/Nope"}}},
+        {"type": "object", "properties": {"x": {"type": "string", "x-mcp-header": "bad name"}}},
+    ],
+)
+async def test_tool_with_invalid_schema_is_skipped_not_fatal(schema, caplog):
     reg = ToolRegistry()
-    register_recording_tool(reg, "broken", schema={"type": "object", "properties": {"x": {"type": "no-such-type"}}})
+    register_recording_tool(reg, "broken", schema=schema)
     register_recording_tool(reg, "echo")
     server = MCPServer("test")
 
     assert PincerToolExporter(reg, expose_tools=["broken", "echo"]).export_to(server) == 1
-    assert {t.name for t in await server.list_tools()} == {"pincer_echo", "pincer_ask_user"}
+    assert "MCP export: skipping tool 'broken'" in caplog.text
+    async with Client(server) as client:  # the other tools stay listed for a real client
+        names = {t.name for t in (await client.list_tools()).tools}
+    assert names == {"pincer_echo", "pincer_ask_user"}
