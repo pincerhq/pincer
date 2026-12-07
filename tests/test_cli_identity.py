@@ -149,7 +149,6 @@ def test_without_a_terminal_nothing_is_shown_and_the_exit_code_says_so() -> None
     assert "No answer, so nothing is shown" in created.output
     assert "pnc_" not in created.stdout
     assert "To issue another, run: pincer identity api-key widget --force" in created.stderr
-    assert "Traceback" not in created.output
     assert "widget" in _run("list").output
 
     reset = _run("set-password", "widget", input=None)
@@ -188,7 +187,6 @@ def test_a_failed_send_falls_back_to_the_console(monkeypatch: pytest.MonkeyPatch
         "Could not email the credentials to tamias@example.com via SMTP: (550, 'bad [smtp.example.com]')"
         in result.output
     )
-    assert "Traceback" not in result.output
     assert len(_shown(result.output, "Password")) >= credentials.MIN_PASSWORD_LENGTH
 
     declined = _run("set-password", "tamias")

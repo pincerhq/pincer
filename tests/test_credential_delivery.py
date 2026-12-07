@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -49,7 +50,7 @@ def _mail_through(monkeypatch: pytest.MonkeyPatch, send: object) -> None:
 
 
 async def test_a_failed_smtp_send_goes_to_the_console_not_to_gmail(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("PINCER_EMAIL_SMTP_HOST", "smtp.example.com")
     monkeypatch.setenv("PINCER_EMAIL_USERNAME", "pincer@example.com")
@@ -59,7 +60,10 @@ async def test_a_failed_smtp_send_goes_to_the_console_not_to_gmail(
     monkeypatch.setattr(tools_gmail, "google__send_message", gmail)
     asked = _answer(monkeypatch, False, delivery.PASSWORD)
 
-    with patch("aiosmtplib.send", side_effect=ConnectionError("connection refused")):
+    with (
+        caplog.at_level(logging.DEBUG, logger=delivery.__name__),
+        patch("aiosmtplib.send", side_effect=ConnectionError("connection refused")),
+    ):
         delivered = await delivery.deliver("tamias", "tamias@example.com", delivery.PASSWORD, "s3cret-value")
 
     out, err = capsys.readouterr()
@@ -68,7 +72,8 @@ async def test_a_failed_smtp_send_goes_to_the_console_not_to_gmail(
     assert "Could not email the credentials to tamias@example.com via SMTP: connection refused" in out
     assert "was neither emailed nor shown" in err
     assert "pincer identity set-password tamias" in err
-    assert "Traceback" not in err  # an expected failure is one line, not a stack
+    # The CLI sets up no logging, so a WARNING+ record would reach the terminal with its traceback.
+    assert [r.levelname for r in caplog.records if r.name == delivery.__name__] == ["DEBUG"]
     assert "s3cret-value" not in out + err
     gmail.assert_not_awaited()
 
@@ -91,14 +96,16 @@ async def test_partly_configured_smtp_is_named_and_skipped(
 
 
 @pytest.mark.parametrize(
-    ("error", "shown"),
+    ("address", "error", "shown"),
     [
-        ("(550, 'bad [smtp.example.com]')", "(550, 'bad [smtp.example.com]')"),
-        ("see [/bold] x", "see [/bold] x"),
+        ("tamias@example.com", "(550, 'bad [smtp.example.com]')", "(550, 'bad [smtp.example.com]')"),
+        ("tamias@example.com", "see [/bold] x", "see [/bold] x"),
+        # A stored address single_address refuses: printed, never parsed as markup.
+        ("a@x.com,[/bold]", "unused", "'a@x.com,[/bold]' is not a single email address"),
     ],
 )
-async def test_an_error_with_markup_is_printed_as_is(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: str, shown: str
+async def test_markup_in_an_error_or_address_is_printed_as_is(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], address: str, error: str, shown: str
 ) -> None:
     async def broken(to: str, subject: str, body: str) -> None:
         raise ConnectionError(error)
@@ -106,7 +113,7 @@ async def test_an_error_with_markup_is_printed_as_is(
     _mail_through(monkeypatch, broken)
     _answer(monkeypatch, False, delivery.PASSWORD)
 
-    assert await delivery.deliver("tamias", "tamias@example.com", delivery.PASSWORD, "s3cret") is False
+    assert await delivery.deliver("tamias", address, delivery.PASSWORD, "s3cret") is False
     assert shown in capsys.readouterr().out
 
 

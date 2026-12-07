@@ -66,7 +66,7 @@ async def _emailed(name: str, email: str, kind: SecretKind, secret: str) -> bool
     address = single_address(email)
     if address is None:
         console.print(
-            f"[yellow]{escape(email)!r} is not a single email address, so the credentials were not emailed.[/yellow]"
+            f"[yellow]'{escape(email)}' is not a single email address, so the credentials were not emailed.[/yellow]"
         )
         return False
 
