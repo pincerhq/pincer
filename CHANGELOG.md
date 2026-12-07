@@ -176,7 +176,11 @@ Always on, without setting anything:
   configured, the agent now starts anyway and serves the dashboard and web chat
   through the API. The banner shows `Channels: none (API / web chat only)`.
 - It still stops, with exit code 1, when there is no channel and the API
-  server did not start either.
+  server did not start either. Startup now waits for the API server to finish
+  its own startup before it reports the agent as running.
+- Web chat asks for tool approval with or without a messaging channel. Before,
+  without Telegram, WhatsApp or Teams, tools that need approval ran without
+  asking.
 
 #### One definition of the session key format (#277)
 

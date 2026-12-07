@@ -80,11 +80,24 @@ def test_a_signal_runs_the_whole_graceful_shutdown(tmp_path: Path, signal_stub: 
     assert exit_code == 0
 
 
-def test_an_agent_with_no_channel_serves_the_api(tmp_path: Path) -> None:
-    """No messaging channel is no reason to stay down: the web chat reaches the agent through the API."""
+def _http_status(url: str, deadline: float) -> int:
+    """The status of the first HTTP answer from `url`, retrying refused connections until `deadline`."""
     import urllib.error
     import urllib.request
 
+    while True:
+        try:
+            return int(urllib.request.urlopen(url, timeout=10).status)
+        except urllib.error.HTTPError as e:
+            return e.code  # any HTTP answer means the API server is up
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
+def test_an_agent_with_no_channel_serves_the_api(tmp_path: Path) -> None:
+    """No messaging channel is no reason to stay down: the web chat reaches the agent through the API."""
     port = free_port()
     home, cwd, data = tmp_path / "home", tmp_path / "cwd", tmp_path / "data"
     for path in (home, cwd, data):
@@ -98,10 +111,7 @@ def test_an_agent_with_no_channel_serves_the_api(tmp_path: Path) -> None:
         proc = subprocess.Popen(pincer_command("run"), cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT)
     try:
         wait_for_output(proc, out_path, "is running!", STARTUP_TIMEOUT, "pincer")
-        try:
-            status = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10).status
-        except urllib.error.HTTPError as e:
-            status = e.code  # any HTTP answer means the API server is up
+        status = _http_status(f"http://127.0.0.1:{port}/", deadline=time.monotonic() + 30)
         proc.send_signal(signal.SIGTERM)
         exit_code = proc.wait(timeout=SHUTDOWN_TIMEOUT)
     finally:

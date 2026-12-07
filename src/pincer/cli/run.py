@@ -1470,12 +1470,7 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
             from pincer.api.approvals import request_web_approval
 
             return await request_web_approval(tool_name, arguments, user_id, channel)
-        logger.warning(
-            "No approval UI for channel %s; approval unavailable for %s",
-            channel,
-            tool_name,
-        )
-        return ApprovalOutcome.UNAVAILABLE
+        return _approval_without_ui(channel, tool_name, approval_channels=channel_approvals)
 
     async def _channel_ask_user(user_id: str, channel: str, question: str) -> str:
         if channel == "whatsapp" and wa is not None:
@@ -1520,8 +1515,10 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
             except Exception:
                 logger.debug("WA tool_event notify failed", exc_info=True)
 
-    if tg is not None or wa is not None or ms is not None:
-        agent._approval_callback = _channel_approval
+    # Web chat always asks through the API, with or without a messaging channel.
+    agent._approval_callback = _channel_approval
+    channel_approvals = tg is not None or wa is not None or ms is not None
+    if channel_approvals:
         agent._ask_user_callback = _channel_ask_user
         agent._tool_event_callback = _channel_tool_event
 
@@ -1938,7 +1935,7 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
             mcp_server = PincerMCPServer(
                 config=_mcp_full_cfg.server,
                 tool_registry=tools,
-                approval_callback=(mcp_approvals if agent._approval_callback else None),
+                approval_callback=(mcp_approvals if channel_approvals else None),
                 ask_user_callback=(
                     (lambda q: agent._ask_user_on_active_channel(q)) if agent._ask_user_callback else None
                 ),
@@ -1955,6 +1952,7 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
     # Sprint 5: Start API server
     api_server = None
     api_task = None
+    api_up = False
     tunnel = None
     _api_will_run = not _port_in_use(settings.dashboard_host, settings.dashboard_port)
     if not _api_will_run:
@@ -1984,10 +1982,14 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
             api_server = _embedded_api_server(api_config)
             api_task = asyncio.create_task(api_server.serve())
             shutdown.on_stop("API server", lambda: _stop_api_server(api_server, api_task))
-            console.print(
-                f"[green]API server started on http://{settings.dashboard_host}:{settings.dashboard_port}[/green]"
-            )
-            if settings.ngrok_authtoken.get_secret_value():
+            api_up = await _wait_for_api_server(api_server, api_task)
+            if api_up:
+                console.print(
+                    f"[green]API server started on http://{settings.dashboard_host}:{settings.dashboard_port}[/green]"
+                )
+            else:
+                console.print("[yellow]API server failed to start (check logs)[/yellow]")
+            if api_up and settings.ngrok_authtoken.get_secret_value():
                 from pincer.tunnel.ngrok import NgrokTunnel
 
                 tunnel = NgrokTunnel(
@@ -2005,12 +2007,47 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
     if settings.voice_enabled or settings.voice_outbound_enabled:
         _print_voice_webhook_urls(settings, console)
 
-    active = [ch.name for ch in router.channels.values()]
-    if not active and api_server is None:
+    return _announce_serving(settings.agent_name, [ch.name for ch in router.channels.values()], api_up, lease)
+
+
+def _approval_without_ui(channel: str, tool_name: str, *, approval_channels: bool) -> ApprovalOutcome:
+    """The outcome for an approval asked on a channel that has no approval UI.
+
+    Unavailable while Telegram, WhatsApp or Teams is up (they ask; others don't get to skip).
+    With none of them up the tool runs, as it did before the approval callback was always set
+    for web chat.
+    """
+    if approval_channels:
+        logger.warning("No approval UI for channel %s; approval unavailable for %s", channel, tool_name)
+        return ApprovalOutcome.UNAVAILABLE
+    logger.warning("Tool '%s' requires approval but channel %s has no approval UI; auto-approving.", tool_name, channel)
+    return ApprovalOutcome.APPROVED
+
+
+async def _wait_for_api_server(api_server: Any, api_task: asyncio.Task[Any], timeout: float = 60.0) -> bool:
+    """True once uvicorn has run the app's startup and bound its socket; False if `serve()` ended
+    first (a failed startup) or `timeout` passed."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not api_server.started:
+        if api_task.done():
+            if not api_task.cancelled() and api_task.exception() is not None:
+                logger.error("API server failed to start", exc_info=api_task.exception())
+            return False
+        if asyncio.get_running_loop().time() >= deadline:
+            logger.error("API server did not start within %.0fs", timeout)
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
+def _announce_serving(agent_name: str, active: list[str], api_up: bool, lease: DaemonLease | None) -> bool:
+    """Print the running banner and mark the lease ready; False, with the reason, when neither a
+    channel nor the API server is up."""
+    if not active and not api_up:
         console.print("[red]Nothing to serve: no channels configured and the API server did not start.[/red]")
         return False
     console.print(
-        f"\n[bold green]{settings.agent_name} is running![/bold green] "
+        f"\n[bold green]{agent_name} is running![/bold green] "
         f"Channels: {', '.join(active) or 'none (API / web chat only)'}. Press Ctrl+C to stop.\n"
     )
     if lease is not None:
