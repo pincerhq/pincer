@@ -1398,3 +1398,220 @@ def test_the_probe_is_planned_as_six_requests_at_one_token(smoke, capsys, deferr
     assert code == 0 and len(lines) == 6
     assert all("max_tokens=1 " in line for line in lines)
     assert "live stop at 9 requests or $0.03; nothing was sent" in out
+
+
+# ── 15. The layout of each request: roles, block types, cache markers, no text ──────────────────────────────
+
+
+async def test_each_request_records_its_layout_without_any_text(
+    smoke, deferred_settings, session_manager, cost_tracker, prices
+):
+    baseline, llm = await _run(smoke, deferred_settings, _CONVERSATION, session_manager, cost_tracker, prices)
+
+    first, second = baseline.requests[0].layout, baseline.requests[1].layout
+    added = baseline.requests[0].additions
+    assert added > 0 and len(baseline.requests) == 6  # preconditions
+    # request 1: a user message (its text blocks) and one system message of tool_addition blocks, nothing else
+    assert [m["role"] for m in first["messages"]] == ["user", "system"]
+    assert first["messages"][1]["blocks"] == [["tool_addition", added]]  # run-length: one block type, N blocks
+    # request 2: that prefix, then the reply and the next user turn (this turn ranks no new tool: no addition)
+    assert [m["role"] for m in second["messages"]] == ["user", "system", "assistant", "user"]
+    assert second["messages"][:2] == first["messages"]
+    # the cache markers: the top-level automatic one, the 1h one on the last non-deferred tool and on the system block
+    assert first["cache_control"] == {"type": "ephemeral"}
+    assert first["tools"]["marked"] == [{"index": NAMES.index(MEMORY_TOOL), "name": MEMORY_TOOL, "deferred": False,
+                                         "cache_control": {"type": "ephemeral", "ttl": "1h"}}]  # fmt: skip
+    assert first["tools"]["declared"] == len(NAMES) and first["tools"]["deferred"] == len(NAMES) - 2
+    assert first["system"] == [{"blocks": 1, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
+    # no message block carries a marker (the API places the automatic one), and no text is recorded
+    assert not [kind for m in first["messages"] for kind, _ in m["blocks"] if "cache_control" in kind]
+    sent_text = [b["text"] for m in llm.requests[0]["messages"] if m["role"] == "user" for b in m["content"]]
+    assert sent_text and not any(t in json.dumps(first) for t in sent_text)
+
+
+def test_the_layout_is_saved_in_the_json_and_the_text_stays_out_of_it(
+    smoke, capsys, monkeypatch, tmp_path, deferred_settings, session_manager, cost_tracker, prices, reference
+):
+    builder = _cli(smoke, monkeypatch, prices, deferred_settings, _CONVERSATION, session_manager, cost_tracker)
+    code = smoke.main(
+        ["--cost-baseline", "--compare", str(reference), "--out-dir", str(tmp_path / "out")],
+        settings=deferred_settings,
+        build_core=builder,
+    )
+
+    (path,) = (tmp_path / "out").glob("baseline-*.json")
+    document = json.loads(path.read_text())
+    layouts = [r["layout"] for r in document["requests"]]
+    assert code in (0, 3, 4) and len(layouts) == 6  # preconditions
+    assert [len(layout["messages"]) for layout in layouts][:3] == [2, 4, 7]  # turn 2 added nothing, turn 3 did
+    assert "Opera" not in path.read_text() and "The old town" not in path.read_text()  # the replies' text
+
+
+def test_the_layout_names_a_marker_wherever_it_is_found_and_never_the_text(smoke):
+    kwargs = {
+        "cache_control": {"type": "ephemeral"},
+        "tools": [
+            {"name": "core", "description": "SECRET-TEXT"},
+            {"name": "late", "description": "x", "defer_loading": True, "cache_control": {"type": "ephemeral"}},
+        ],
+        "system": [{"type": "text", "text": "SECRET-SYSTEM", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "SECRET-USER"}, {"type": "text", "text": "y"}]},
+            {"role": "user", "content": "a plain string"},
+            {"role": "assistant", "content": [{"type": "text", "text": "z", "cache_control": {"type": "ephemeral"}}]},
+        ],
+    }
+
+    layout = smoke._layout(kwargs)
+
+    assert layout["tools"]["marked"] == [
+        {"index": 1, "name": "late", "deferred": True, "cache_control": {"type": "ephemeral"}}
+    ]
+    assert layout["messages"] == [
+        {"role": "user", "blocks": [["text", 2]]},
+        {"role": "user", "blocks": [["text", 1]]},
+        {"role": "assistant", "blocks": [["text:cache_control", 1]]},
+    ]
+    assert layout["system"] == [{"blocks": 1, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
+    assert "SECRET" not in json.dumps(layout)
+
+
+# ── 16. The cache-read probe: is an addition read back when an assistant reply follows it? ──────────────────
+
+PROBE_TOOLS_FIRST, PROBE_TOOLS_NEXT = 15, 7
+
+
+def _cp_script(*, a_read=2630, b_read=2630, c_read=2530, cold_reads=0, c_prompt=2530):
+    """Six replies: arms a and b write 2,400 at 1h and 1,712 at 5m (4,112 in all, 15 tools' addition among them) and
+    read back `a_read` / `b_read` tokens of it; arm c has no addition (2,530 tokens) and reads `c_read`."""
+
+    def reply(w1, w5, read):
+        return ([text("ok")], "end_turn", _usage(w1=w1, w5=w5, read=read, out=5, uncached=2))
+
+    return [
+        reply(2400, 1710, cold_reads),
+        reply(0, 100, a_read),
+        reply(2400, 1710, cold_reads),
+        reply(0, 300, b_read),
+        reply(2400, 128, cold_reads),
+        reply(0, 100, c_read),
+    ]
+
+
+async def _cache_probe(smoke, settings, scripted, prices, *, gate=None):
+    async with ScriptedAnthropic(settings, scripted) as llm:
+        gate = gate or smoke.RequestGate(20, 5.0)
+        probe = await smoke.run_cache_probe(
+            llm.provider, settings, gate=gate, prices=prices, nonces=("aaaa1111", "bbbb2222", "cccc3333"),
+            emit=lambda _line: None,
+        )  # fmt: skip
+    return probe, llm, gate
+
+
+async def test_the_cache_probe_sends_each_arm_as_a_cold_pair_with_and_without_a_new_addition(
+    smoke, deferred_settings, prices
+):
+    probe, llm, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices)
+
+    assert len(llm.requests) == 6  # precondition: the three arms ran
+    roles = [[m["role"] for m in r["messages"]] for r in llm.requests]
+    assert roles == [
+        ["user", "system"],  # a-1: a user turn and its addition (the request's last message is the addition)
+        ["user", "system", "assistant", "user"],  # a-2: the reply and a new turn, NO new addition
+        ["user", "system"],  # b-1: the same as a-1
+        ["user", "system", "assistant", "user", "system"],  # b-2: the same, with a new addition last
+        ["user"],  # c-1: no addition at all (the control)
+        ["user", "assistant", "user"],  # c-2
+    ]
+
+    def added(request):
+        return [b["tool"]["name"] for m in request["messages"] if m["role"] == "system" for b in m["content"]]
+
+    assert len(added(llm.requests[0])) == PROBE_TOOLS_FIRST and added(llm.requests[1]) == added(llm.requests[0])
+    assert len(added(llm.requests[3])) == PROBE_TOOLS_FIRST + PROBE_TOOLS_NEXT
+    # every arm starts cold on its own prefix: its nonce is on the first core tool, nowhere else, and they differ
+    for request, nonce in zip(
+        (llm.requests[0], llm.requests[2], llm.requests[4]), ("aaaa1111", "bbbb2222", "cccc3333"), strict=True
+    ):
+        carriers = [t["name"] for t in request["tools"] if nonce in t["description"]]
+        assert carriers == ["probe_core_1"]
+    assert llm.requests[0]["tools"] != llm.requests[2]["tools"]
+    assert all(t.get("defer_loading") for r in llm.requests for t in r["tools"][2:])  # deferred as production sends
+
+
+async def test_the_cache_probe_says_how_much_of_the_previous_request_each_arm_read_back(
+    smoke, deferred_settings, prices
+):
+    # a-2 read only the prefix and the user message (2,630 of 4,112); b-2 the same; the control read all of its 2,530
+    probe, _, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices)
+
+    arms = {arm.name: arm for arm in probe.arms}
+    assert (arms["a"].read, arms["a"].previous, arms["a"].unread) == (2630, 4112, 1482)
+    assert (arms["b"].unread, arms["c"].unread) == (1482, 0)
+    assert arms["a"].addition_read is False and arms["c"].addition_read is True
+    assert arms["a"].addition_tokens == 4112 - 2530  # request 1 of arm a against the control's request 1: 1,582
+    assert probe.verdict == "DONE" and probe.exit_code == 0
+    notes = "\n".join(smoke.cache_probe_notes(probe))
+    assert "arm a: request 2 read 2630 of request 1's 4112 tokens (unread 1482" in notes
+    assert "arm c (control): request 2 read 2530 of request 1's 2530 tokens (unread 0" in notes
+    assert "unread 1482; the first request's addition is about 1582 tokens): NOT read back in full" in notes
+    assert "(unread 0): read back in full" in notes
+
+
+async def test_an_addition_that_is_read_back_is_reported_as_read(smoke, deferred_settings, prices):
+    probe, _, _ = await _cache_probe(smoke, deferred_settings, _cp_script(a_read=4112, b_read=4112), prices)
+
+    assert [a.addition_read for a in probe.arms] == [True, True, True]
+
+
+async def test_a_control_that_does_not_read_its_own_prefix_voids_the_probe(smoke, deferred_settings, prices):
+    probe, _, _ = await _cache_probe(smoke, deferred_settings, _cp_script(c_read=1000), prices)
+
+    assert probe.verdict == "INVALID" and "control" in probe.invalid
+
+
+async def test_a_first_request_that_is_not_cold_stops_the_probe_at_once(smoke, deferred_settings, prices):
+    probe, llm, _ = await _cache_probe(smoke, deferred_settings, _cp_script(cold_reads=500), prices)
+
+    assert len(llm.requests) == 1  # nothing else was sent
+    assert probe.verdict == "INVALID" and "not a cold start" in probe.invalid
+
+
+async def test_the_cache_probe_stops_at_its_spend_cap(smoke, deferred_settings, prices):
+    gate = smoke.RequestGate(20, 0.001)  # request 1 alone costs more
+
+    probe, llm, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices, gate=gate)
+
+    assert len(llm.requests) == 1 and "spend cap" in probe.refused and probe.verdict == "INCOMPLETE"
+
+
+def test_the_cache_probe_is_planned_and_run_from_the_command_line(
+    smoke, capsys, monkeypatch, tmp_path, deferred_settings, prices
+):
+    code = smoke.main(["--cache-probe", "--dry-run"], settings=deferred_settings)
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if "check=cache-probe" in line]
+    assert code == 0 and len(lines) == 6 and "live stop at 9 requests or $0.08; nothing was sent" in out
+
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
+    monkeypatch.setattr(smoke, "source_state", lambda repo: {"head": "abc1234", "base": "def5678"})
+
+    class Build:
+        def __call__(self, settings, name, model):
+            self.llm = ScriptedAnthropic(deferred_settings, _cp_script())
+            self.llm.provider._client = AsyncAnthropic(
+                api_key="sk-ant-test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.llm._serve))
+            )
+            return self.llm.provider
+
+    build = Build()
+    code = smoke.main(["--cache-probe", "--out-dir", str(tmp_path / "out")], settings=deferred_settings, build=build)
+
+    printed = capsys.readouterr().out
+    assert code == 0, printed
+    assert "arm a: request 2 read 2630 of request 1's 4112 tokens" in printed and "cache probe: DONE" in printed
+    (path,) = (tmp_path / "out").glob("cache-probe-*.json")
+    document = json.loads(path.read_text())
+    assert [a["name"] for a in document["arms"]] == ["a", "b", "c"]
+    assert document["arms"][0]["requests"][0]["layout"]["messages"][1]["blocks"] == [["tool_addition", 15]]
+    assert "Say hi" not in path.read_text()  # the probe's own prompts are not saved
