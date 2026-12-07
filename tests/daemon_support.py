@@ -78,7 +78,7 @@ def scratch_env(home: Path, data: Path, **extra: str) -> dict[str, str]:
 
 
 def signal_channel_env(stub_url: str) -> dict[str, str]:
-    """A Signal channel in poll mode aimed at `signal_stub`: an agent with no channel never starts."""
+    """A Signal channel in poll mode aimed at `signal_stub`, for tests of channel startup and shutdown."""
     return {
         "PINCER_SIGNAL_ENABLED": "true",
         "PINCER_SIGNAL_API_URL": stub_url,

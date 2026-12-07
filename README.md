@@ -144,6 +144,8 @@ PINCER_TELEGRAM_ALLOWED_USERS=123456789  # Your Telegram user ID
 PINCER_DAILY_BUDGET_USD=5.00           # Hard daily spending limit in USD
 ```
 
+Messaging channels are optional: with only the LLM key set, Pincer serves the dashboard and web chat through its API.
+
 **[Full config reference →](docs/PROJECT_STRUCTURE.md)**
 
 ---
