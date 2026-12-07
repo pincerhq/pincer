@@ -22,6 +22,16 @@ shapes, both beta headers), then five paid requests: a deferred conversation of 
 edits tools[] instead, which must show a cache write or a dropped thinking block or the run is void.
 `--count-only` stops after the free counts.
 
+Then, for the final measurement of that work (slice 11): `--cost-baseline --compare BASELINE.json [--turns N]` runs the
+five-turn conversation on the finished branch and judges it against the baseline's JSON (first request at a
+quarter of its cost or less, the five turns at half or less, the right tool after the topic change, no thinking
+block dropped, the cached prefix kept); `--selection-check` (free) says whether the tool index is ready and the
+topic-change turn would be offered its tool; `--compaction-pair` runs a deferred conversation, a server compaction
+and the request after it, which carries our re-surfacing addition (does the API accept it beside the block's own
+`tool_changes`?); `--rejection-probe` records Anthropic's own wording of six refusals about tool changes; the
+OpenAI-wire check `openai-cache-key-order` asks whether the prompt cache cares about the order of a body's keys.
+The default run prints what its Anthropic requests cost and stops at SMOKE_MAX_COST_USD.
+
 These are real, paid API calls. --dry-run prints every request first (model,
 max_tokens, the effort and thinking sent) and sends nothing; a run above
 MAX_LIVE_REQUESTS is refused.
@@ -39,6 +49,12 @@ Usage:
 
     # the OpenAI-wire checks, on the OpenAI-compatible slot
     uv run python scripts/smoke_llm.py --check openai-effort-low --openai-model azure-openai:gpt-5.4-mini
+
+    # the final measurement on the finished branch (see the paragraph above)
+    uv run python scripts/smoke_llm.py --cost-baseline --compare /abs/baseline.json --dry-run
+    uv run python scripts/smoke_llm.py --selection-check --out-dir /abs/scratch/dir
+    PINCER_REASONING_EFFORT=high PINCER_COMPACT_AT_TOKENS=2000 PINCER_COMPACT_TO_TOKENS=1000 \\
+        uv run python scripts/smoke_llm.py --compaction-pair --out-dir /abs/scratch/dir
 
     # the deferred-tools probe: the plan, the free counts, then the paid run (about $0.20)
     uv run python scripts/smoke_llm.py --deferred-probe --dry-run
@@ -63,18 +79,19 @@ from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anthropic
 
 from pincer.config import Settings
-from pincer.config.pricing import PriceTable, TokenUsage, load_price_table
+from pincer.config.pricing import PriceTable, PricingError, TokenUsage, UnpricedModelError, load_price_table
 from pincer.exceptions import LLMError
 from pincer.llm.anthropic_common import (
     AnthropicCompatibleProvider,
+    _compaction_counts,
     _input_transformations,
     _thinking_dropped,
     _usage_counts,
@@ -88,7 +105,15 @@ from pincer.llm.base import (
     ToolCall,
     rate_limit_retries,
 )
-from pincer.llm.capabilities import BINDING_BETA, anthropic_error_field, endpoint_capabilities, reasoning_wire
+from pincer.llm.capabilities import (
+    _UNKNOWN_BETA,
+    BINDING_BETA,
+    TOOL_CHANGES_BETA,
+    anthropic_error_field,
+    endpoint_capabilities,
+    reasoning_wire,
+    unsupported_features,
+)
 from pincer.llm.model_params import DropReason, ReasoningParams, ReasoningWire, resolve_reasoning, thinking_is_bound
 from pincer.llm.openai_common import OpenAICompatibleProvider
 from pincer.llm.replay import wire_tag
@@ -119,6 +144,9 @@ _MIN_REDACTED_KEY_LENGTH = 8
 MAX_LIVE_REQUESTS = 40
 # The OpenAI-wire checks: small, as reasoning and text share it (max_completion_tokens).
 OPENAI_MAX_TOKENS = 512
+# The cache check: one routing key for every request, and the pause before an identical repeat is asked again
+OPENAI_CACHE_KEY = "pincer-smoke-cache-order"
+OPENAI_CACHE_WAIT_S = 5.0
 
 # ── Cost baseline (sdk-upgrade-deferred-tools, slice 1) ──
 # The model, ceilings and conversation of `--cost-baseline`. The same script is run again after the change.
@@ -153,6 +181,7 @@ BASELINE_COUNT_LABELS = (
     "tools-and-system-prompt",
     "one-trivial-tool",
     "always-included-tools",
+    "request-as-sent",
 )
 BASELINE_COUNT_CALLS = len(BASELINE_COUNT_LABELS)
 # The smallest tool the API accepts: counting it measures the fixed overhead of declaring any tool
@@ -218,6 +247,39 @@ PROBE_B3_WRITE_CEILING = 1500
 # next to it, and flagged when the two differ by more than PROBE_BASELINE_TOLERANCE
 PROBE_BASELINE_PROMPT = 51_858
 PROBE_BASELINE_TOLERANCE = 0.01
+
+# ── Final measurement (slice 11): the targets of D7 ──
+# Request 1 may cost this share of the baseline's, and the five turns this share of its total
+FINAL_FIRST_REQUEST_SHARE = 0.25
+FINAL_TOTAL_SHARE = 0.5
+# How long a final run waits for the tool index to be built before it gives up (free: no API request)
+FINAL_WARMUP_SECONDS = 120.0
+# Spend cap of a live run judged against the baseline (the lead's per-run cap; `--max-cost` overrides it)
+FINAL_MAX_COST_USD = 0.15
+# The baseline turn that changes topic (1-based)
+TOPIC_CHANGE_TURN = 3
+
+# ── Compaction pair (slice 11): a deferred conversation, a server compaction, the request after it ──
+PAIR_MAX_COST_USD = 0.25
+# Spend cap of the default smoke run's Anthropic requests (OpenAI-wire requests are not metered)
+SMOKE_MAX_COST_USD = 0.25
+# A ceiling on one reply, so that no single request of the pair (the summary, or a thinking turn) can cost more than
+# max_tokens x the output price
+PAIR_MAX_TOKENS = 6000
+PAIR_EFFORT = "high"
+# Compaction is due after any turn from this many prompt tokens (the setting's own floor is 1,000)
+PAIR_COMPACT_AT_MAX = 5000
+# The pair's three user turns: one that makes the model think, the topic change, and a closing question after the block
+PAIR_TURNS = (PROBE_TURN1, PROBE_TURN2, "Thanks. Sum up this whole conversation in one sentence.")
+PAIR_LABELS = ("turn-1", "turn-2", "turn-2-tool-result", "compaction", "turn-3")
+
+# ── Rejection probe (slice 11): the wording of what the API refuses about tool changes ──
+REJECT_MAX_COST_USD = 0.03
+REJECT_LABELS = ("control", "defer-no-beta", "addition-no-beta", "unknown-beta", "other-model", "undeclared")
+# A model that is not on the tool-changes allow-list, and a beta that does not exist
+REJECT_OTHER_MODEL = "claude-sonnet-5"
+REJECT_UNKNOWN_BETA = "inline-tools-2099-01-01"
+REJECT_UNDECLARED_TOOL = "probe_never_declared"
 
 Status = Literal["PASS", "FAIL", "SKIP"]
 BuildFn = Callable[[Settings, str, str], BaseLLMProvider]
@@ -474,6 +536,11 @@ class DryRunProvider(BaseLLMProvider):  # type: ignore[misc]  # plain mypy can't
     def record_raw(self, model: str, effort: OpenAIReasoningEffort) -> None:
         """A request sent past the resolver (`_send_raw_effort`)."""
         self._add(model, OPENAI_MAX_TOKENS, effort or "-", "-", False)
+
+    def record_cache_probe(self, model: str) -> None:
+        """The three requests of `check_openai_cache_key_order`."""
+        for _ in OPENAI_CACHE_ORDERS:
+            self._add(model, OPENAI_MAX_TOKENS, "-", "-", False)
 
     async def complete(
         self,
@@ -838,12 +905,70 @@ async def check_openai_unrecognised(provider: BaseLLMProvider, model: str) -> Ou
     return Outcome("PASS", f"effort low dropped (unrecognised model), sent without it: {_text(reply)}")
 
 
+# The cache check's three bodies: model first (how the 3.x SDK orders a request), the same again, then messages first
+OPENAI_CACHE_ORDERS = (
+    ("model", "messages", "max_completion_tokens", "prompt_cache_key"),
+    ("model", "messages", "max_completion_tokens", "prompt_cache_key"),
+    ("messages", "max_completion_tokens", "prompt_cache_key", "model"),
+)
+
+
+def _ordered_cache_body(model: str, order: tuple[str, ...]) -> dict[str, Any]:
+    """One request, its keys in `order`: a ~1,400-token system prompt (past the 1,024 tokens OpenAI caches from)."""
+    content = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": f"You are a terse assistant. Reference table: {_CITY_FACTS}"},
+            {"role": "user", "content": "Reply with the single word: pong"},
+        ],
+        "max_completion_tokens": OPENAI_MAX_TOKENS,
+        "prompt_cache_key": OPENAI_CACHE_KEY,
+    }
+    return {key: content[key] for key in order}
+
+
+async def _cached_tokens(provider: OpenAICompatibleProvider, body: dict[str, Any]) -> int:
+    """The `cached_tokens` the endpoint reports for a request body sent exactly as given (key order kept)."""
+    reply = await provider._client.post("/chat/completions", body=body, cast_to=object)
+    usage = reply.get("usage") or {}
+    return int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+
+
+async def check_openai_cache_key_order(provider: BaseLLMProvider, model: str) -> Outcome:
+    """Slice 4 left it open: the 3.x SDK puts `model` first in a chat completions body, the 2.x one did not. Does
+    the prompt cache care? One long prompt is sent, sent again (the control: an identical repeat must hit the
+    cache, or nothing can be said) and sent with its keys in another order; the reordered body must hit too."""
+    if isinstance(provider, DryRunProvider):
+        provider.record_cache_probe(model)
+        return Outcome("PASS", "dry run")
+    if not isinstance(provider, OpenAICompatibleProvider):
+        raise AssertionError(f"not an OpenAI-wire provider: {type(provider).__name__}")
+    first, repeat = OPENAI_CACHE_ORDERS[0], OPENAI_CACHE_ORDERS[1]
+    cold = await _cached_tokens(provider, _ordered_cache_body(model, first))
+    hit = await _cached_tokens(provider, _ordered_cache_body(model, repeat))
+    if hit == 0:  # a cache needs a moment: once more after a pause
+        await asyncio.sleep(OPENAI_CACHE_WAIT_S)
+        hit = await _cached_tokens(provider, _ordered_cache_body(model, repeat))
+    if hit == 0:
+        return Outcome(
+            "SKIP",
+            f"the endpoint cached nothing on an identical repeat (cached {cold}, then 0 twice): the cache cannot be "
+            "told apart from a miss, so the key order is not judged",
+        )
+    reordered = await _cached_tokens(provider, _ordered_cache_body(model, OPENAI_CACHE_ORDERS[2]))
+    detail = f"cached {cold}, then {hit} on an identical repeat, then {reordered} reordered"
+    if reordered == 0:
+        return Outcome("FAIL", f"{detail}: the cache is not indifferent to key order")
+    return Outcome("PASS", f"{detail}: the cache does not care about key order")
+
+
 OPENAI_CHECKS: tuple[tuple[str, Callable[[BaseLLMProvider, str], Awaitable[Outcome]]], ...] = (
     ("openai-effort-low", check_openai_effort_low),
     ("openai-disabled", check_openai_disabled),
     ("openai-xhigh", check_openai_xhigh),
     ("openai-minimal", check_openai_minimal),
     ("openai-unrecognised", check_openai_unrecognised),
+    ("openai-cache-key-order", check_openai_cache_key_order),
 )
 CHECK_NAMES = (*(label for label, _ in CHECKS), *(name for name, _ in VOICE_CHECKS), *(n for n, _ in OPENAI_CHECKS))
 
@@ -1021,6 +1146,7 @@ class RequestGate:
         self.max_cost_usd = max_cost_usd
         self.sent = 0
         self.spent = 0.0
+        self.unpriced = 0  # requests whose model has no price: counted, not charged
 
     def admit(self) -> None:
         if self.sent >= self.limit:
@@ -1042,6 +1168,7 @@ class CapturedCall:
     kwargs: dict[str, Any]
     client: Any
     message: Any = None
+    error: str = ""  # the API's refusal, verbatim, when it rejected the request
 
 
 @dataclass
@@ -1066,6 +1193,10 @@ class RequestRecord:
     tools_count: int
     tools_sha256: str
     system_sha256: str
+    thinking_blocks: int = 0  # thinking blocks in the reply
+    tools_deferred: int = 0  # declared tools carrying `defer_loading`
+    additions: int = 0  # tool_addition blocks the request carried
+    betas: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1090,6 +1221,12 @@ class TokenSplit:
     full: int  # + both: what request 1 really carried
     floor: int  # + one trivial tool: the fixed overhead Anthropic adds whenever tools are declared
     always_included: int  # + only the always-included tools
+    with_additions: int = 0  # request 1 as sent: both, and the addition messages after the user message
+
+    @property
+    def additions_tokens(self) -> int:
+        """What the addition messages of request 1 added (0 in list mode, or when the count was not taken)."""
+        return self.with_additions - self.full if self.with_additions else 0
 
     @property
     def tools_tokens(self) -> int:
@@ -1115,8 +1252,26 @@ class TokenSplit:
 
 
 @dataclass
+class SelectionCheck:
+    """The free preflight of a final run: whether the tool index is ready and the topic-change turn would be
+    offered the tool it needs. `applies` is False when selection does not apply to the registry."""
+
+    applies: bool
+    ready: bool = False
+    fresh: int = 0  # tools in turn 1's list
+    surfaced: tuple[str, ...] = ()  # what the topic-change turn appends to it
+    found: bool = False
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.applies or (self.ready and self.found)
+
+
+@dataclass
 class Baseline:
     requests: list[RequestRecord] = field(default_factory=list)
+    selection: SelectionCheck | None = None
     refused: str = ""  # why the run stopped early (a gate limit), "" when it ran to the end
     census: RegistryCensus | None = None
     split: TokenSplit | None = None
@@ -1130,7 +1285,7 @@ class Baseline:
         """The counted prompt of request 1 minus the prompt it was really billed for; near 0 when the split is sound."""
         if self.split is None or not self.requests:
             return None
-        return self.split.full - self.requests[0].usage.prompt_tokens
+        return (self.split.with_additions or self.split.full) - self.requests[0].usage.prompt_tokens
 
     @property
     def cold(self) -> bool:
@@ -1161,7 +1316,11 @@ def capture_requests(gate: RequestGate, provider: str, prices: PriceTable) -> It
         gate.admit()
         call = CapturedCall(deepcopy(kwargs), self._client)
         calls.append(call)
-        call.message = await original(self, kwargs)
+        try:
+            call.message = await original(self, kwargs)
+        except anthropic.APIStatusError as e:
+            call.error = _api_error(e)
+            raise
         gate.add_cost(_cost(call, provider, prices))
         return call.message
 
@@ -1172,16 +1331,62 @@ def capture_requests(gate: RequestGate, provider: str, prices: PriceTable) -> It
         AnthropicCompatibleProvider._call_with_retry = original  # type: ignore[method-assign]
 
 
+@contextmanager
+def meter_requests(gate: RequestGate, prices: PriceTable) -> Iterator[None]:
+    """Count, price and cap every request an Anthropic provider builds while the block runs, whichever way it is sent
+    (`complete`, `stream_turn` and `compact` all build their request with `_build_kwargs` and parse the reply with
+    `_parse_response`, which `capture_requests` does not cover: a stream does not pass `_call_with_retry`). A model
+    with no price is counted in `gate.unpriced`, not charged. Private methods again; the signature test pins them."""
+    build, parse = AnthropicCompatibleProvider._build_kwargs, AnthropicCompatibleProvider._parse_response
+
+    requested: dict[int, str] = {}  # the model each provider's latest request asked for: what it is priced as
+
+    def metering_build(self: AnthropicCompatibleProvider, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        gate.admit()
+        built = build(self, *args, **kwargs)
+        requested[id(self)] = built["model"]
+        return built
+
+    def metering_parse(self: AnthropicCompatibleProvider, response: Any) -> Any:
+        counts = _compaction_counts(response.usage) or _usage_counts(response.usage)
+        try:
+            gate.add_cost(
+                prices.cost(self._provider_name, requested.get(id(self), response.model), TokenUsage(**counts))
+            )
+        except UnpricedModelError:
+            gate.unpriced += 1
+        return parse(self, response)
+
+    AnthropicCompatibleProvider._build_kwargs = metering_build  # type: ignore[method-assign]
+    AnthropicCompatibleProvider._parse_response = metering_parse  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        AnthropicCompatibleProvider._build_kwargs = build  # type: ignore[method-assign]
+        AnthropicCompatibleProvider._parse_response = parse  # type: ignore[method-assign]
+
+
 def _sha256(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def _usage(call: CapturedCall) -> TokenUsage:
-    return TokenUsage(**_usage_counts(call.message.usage))
+    """What a request was billed. A compaction call reports it in `usage.iterations` (its top-level counts are 0)."""
+    return TokenUsage(**(_compaction_counts(call.message.usage) or _usage_counts(call.message.usage)))
 
 
 def _cost(call: CapturedCall, provider: str, prices: PriceTable) -> float:
     return prices.cost(provider, call.kwargs["model"], _usage(call))
+
+
+def _addition_blocks(messages: list[dict[str, Any]]) -> int:
+    """The tool_addition blocks in a request's messages."""
+    return sum(
+        1
+        for message in messages
+        for block in (message["content"] if isinstance(message["content"], list) else [])
+        if isinstance(block, dict) and block.get("type") == "tool_addition"
+    )
 
 
 def _record(turn: int, call: CapturedCall, provider: str, prices: PriceTable) -> RequestRecord:
@@ -1198,6 +1403,10 @@ def _record(turn: int, call: CapturedCall, provider: str, prices: PriceTable) ->
         tools_count=len(tools),
         tools_sha256=_sha256(tools),
         system_sha256=_sha256(call.kwargs.get("system") or ""),
+        thinking_blocks=sum(1 for b in message.content if b.type in ("thinking", "redacted_thinking")),
+        tools_deferred=sum(1 for t in tools if t.get("defer_loading")),
+        additions=_addition_blocks(call.kwargs.get("messages") or []),
+        betas=tuple(call.kwargs.get("betas") or ()),
     )
 
 
@@ -1217,21 +1426,28 @@ async def registry_census(tools: Any, mcp_manager: Any, selector: Any) -> Regist
 
 
 async def count_split(first: CapturedCall, always_included: Sequence[str], nonce: str, gate: RequestGate) -> TokenSplit:
-    """Count pieces of request 1 with the API's token counter (free, and the real tokenizer): the same one
-    message alone, with the tools alone, with the system prompt alone, and with both. Tools and system are
-    never counted together except in `full`, so each piece is a difference against the message alone."""
-    messages = first.kwargs["messages"]
+    """Count pieces of request 1 with the API's token counter (free, and the real tokenizer): the first user message
+    alone, with the tools alone, with the system prompt alone, and with both. Tools and system are never counted
+    together except in `full`, so each piece is a difference against the message alone. The pieces use the user
+    message without the addition messages after it (an addition naming a tool the body does not declare is
+    refused); one more count takes the request as sent, so what the additions added is a difference too. Deferred
+    tools are counted under the beta that models them."""
+    sent = first.kwargs["messages"]
+    messages = [m for m in sent if m["role"] != "system"]
     tools, system = first.kwargs["tools"], first.kwargs["system"]
-    clean = [{**tools[0], "description": tools[0]["description"].removesuffix(_nonce_suffix(nonce))}, *tools[1:]]
+    marked = _nonce_suffix(nonce)
+    clean = [{**t, "description": t["description"].removesuffix(marked)} for t in tools]
     wanted = set(always_included)
+    betas = [TOOL_CHANGES_BETA] if any(t.get("defer_loading") for t in tools) else []
 
-    async def count(**declared: Any) -> int:
+    async def count(*, history: list[dict[str, Any]] = messages, **declared: Any) -> int:
         gate.admit()
-        return int(
-            (
-                await first.client.messages.count_tokens(model=first.kwargs["model"], messages=messages, **declared)
-            ).input_tokens
-        )
+        body = {"model": first.kwargs["model"], "messages": history, **declared}
+        if betas:
+            counted = await first.client.beta.messages.count_tokens(betas=betas, **body)
+        else:
+            counted = await first.client.messages.count_tokens(**body)
+        return int(counted.input_tokens)
 
     return TokenSplit(
         empty=await count(),
@@ -1241,7 +1457,16 @@ async def count_split(first: CapturedCall, always_included: Sequence[str], nonce
         full=await count(tools=tools, system=system),
         floor=await count(tools=[BASELINE_FLOOR_TOOL]),
         always_included=await count(tools=[t for t in clean if t["name"] in wanted]) if wanted else 0,
+        with_additions=await count(history=sent, tools=tools, system=system),
     )
+
+
+def mark_nonce(schemas: list[dict[str, Any]], nonce: str, core_names: Sequence[str]) -> list[dict[str, Any]]:
+    """`schemas` with the run's marker where it makes the prefix new to the cache: on the first core tool, which is
+    always declared in full (a deferred tool may not be part of the cache key), else on the first tool."""
+    if core_names and any(t["name"] in set(core_names) for t in schemas):
+        return nonce_first_core(schemas, nonce, core_names)
+    return with_nonce(schemas, nonce)
 
 
 def _nonce_suffix(nonce: str) -> str:
@@ -1256,6 +1481,51 @@ def with_nonce(schemas: list[dict[str, Any]], nonce: str) -> list[dict[str, Any]
         return schemas
     first = {**schemas[0], "description": (schemas[0].get("description") or "") + _nonce_suffix(nonce)}
     return [first, *schemas[1:]]
+
+
+async def warm_selection(
+    core: BaselineCore,
+    settings: Settings,
+    first_prompt: str,
+    topic_prompt: str | None,
+    expected_prefix: str,
+    *,
+    wait_s: float = FINAL_WARMUP_SECONDS,
+    poll_s: float = 2.0,
+) -> SelectionCheck:
+    """Free (no API request): start the tool index's sync as `pincer run` does at startup and wait until a search
+    answers, then ask the selector for turn 1's list and for what the topic-change turn appends to it. A tool
+    index that is not built when a turn starts leaves the turn without the tool it needs (selection waits only
+    `tool_selection_timeout`), which would void the measurement for a reason that has nothing to do with the
+    feature; this finds out before anything is paid. `_ranked` is private, like `_head`: it is the one call that
+    says whether the index answers."""
+    selector = core.agent.tool_selector
+    schemas = core.tools.get_schemas()
+    if selector is None or not selector.applies(schemas):
+        return SelectionCheck(applies=False, detail="selection does not apply to this registry")
+    selector.start_sync(schemas)
+    deadline = asyncio.get_running_loop().time() + wait_s
+    while True:
+        try:
+            await selector._ranked(schemas, first_prompt, settings.tool_selection_max)
+            break
+        except Exception as e:  # not connected, still building, failed: every cause is "not ready yet"
+            reason = f"{type(e).__name__}: {e}"
+            if asyncio.get_running_loop().time() >= deadline:
+                return SelectionCheck(applies=True, detail=f"the tool index was not ready after {wait_s:g}s ({reason})")
+            await asyncio.sleep(min(poll_s, max(wait_s / 10, 0.01)))
+    first = await selector.select(schemas, first_prompt)
+    kept = [t["name"] for t in first.tools]
+    if topic_prompt is None:  # a run that stops before the topic change only needs a ready index
+        return SelectionCheck(True, True, len(kept), (), True, f"turn 1's list holds {len(kept)} tools")
+    later = await selector.select(schemas, topic_prompt, kept=kept)
+    offered = [t["name"] for t in later.tools]
+    found = any(name.startswith(expected_prefix) for name in offered)
+    detail = (
+        f"turn 1's list holds {len(kept)} tools; turn 3 appends {len(later.added)}: {', '.join(later.added) or '-'}; "
+        f"{'a tool starting' if found else 'no tool starting'} {expected_prefix!r} is offered"
+    )
+    return SelectionCheck(True, True, len(kept), tuple(later.added), found, detail)
 
 
 async def _canned_execute(name: str, arguments: dict[str, Any], context: dict[str, Any] | None = None) -> str:
@@ -1274,21 +1544,34 @@ async def run_baseline(
     nonce: str,
     prices: PriceTable,
     emit: Callable[[str], object] = print,
+    warmup_s: float = FINAL_WARMUP_SECONDS,
+    turns: int = len(BASELINE_TURNS),
 ) -> Baseline:
-    """The five baseline turns through the real agent loop; one record per request sent."""
+    """The first `turns` of the five baseline turns through the real agent loop; one record per request sent."""
+    script = BASELINE_TURNS[:turns]
     baseline = Baseline(census=await registry_census(core.tools, core.mcp_manager, core.agent.tool_selector))
     names = core.tools.list_tools()
-    for _prompt, expected in BASELINE_TURNS:
+    for _prompt, expected in script:
         if expected is not None and not any(name.startswith(expected) for name in names):
             raise BaselineRefused(
                 f"no registered tool starts with {expected!r}, so the topic-change turn cannot be answered"
             )
     real_execute, real_schemas = core.tools.execute, core.tools.get_schemas
     core.tools.execute = _canned_execute
-    core.tools.get_schemas = lambda: with_nonce(real_schemas(), nonce)
+    core.tools.get_schemas = lambda: mark_nonce(real_schemas(), nonce, baseline.census.always_included)
     try:
+        baseline.selection = await warm_selection(
+            core,
+            settings,
+            BASELINE_TURNS[0][0],
+            BASELINE_TURNS[2][0] if turns >= TOPIC_CHANGE_TURN else None,
+            BASELINE_TURNS[TOPIC_CHANGE_TURN - 1][1] or "",
+            wait_s=warmup_s,
+        )
+        if not baseline.selection.ok:
+            raise BaselineRefused(f"tool selection preflight failed before any request: {baseline.selection.detail}")
         with capture_requests(gate, settings.default_provider, prices) as calls:
-            for number, (prompt, _expected) in enumerate(BASELINE_TURNS, start=1):
+            for number, (prompt, _expected) in enumerate(script, start=1):
                 start = len(calls)
                 try:
                     await core.agent.handle_message(BASELINE_USER, BASELINE_CHANNEL, prompt, memory=False)
@@ -1309,8 +1592,9 @@ async def run_baseline(
     return baseline
 
 
-def baseline_plan(settings: Settings) -> list[PlannedRequest]:
-    """Every request a baseline sends, in order: the turns' paid requests, then the free token counts."""
+def baseline_plan(settings: Settings, turns: int = len(BASELINE_TURNS)) -> list[PlannedRequest]:
+    """Every request a baseline sends, in order: the paid requests of its first `turns` turns, then the free token
+    counts."""
     target = f"{settings.default_provider}:{BASELINE_MODEL}"
     effort, thinking = settings.reasoning_effort or "-", settings.thinking or "-"
 
@@ -1320,7 +1604,7 @@ def baseline_plan(settings: Settings) -> list[PlannedRequest]:
         )
 
     paid: list[PlannedRequest] = []
-    for number, (_prompt, expected) in enumerate(BASELINE_TURNS, start=1):
+    for number, (_prompt, expected) in enumerate(BASELINE_TURNS[:turns], start=1):
         paid.append(request(f"turn-{number}", "messages", BASELINE_MAX_TOKENS))
         if expected is not None:  # the turn calls a tool, and its result goes back in one more request
             paid.append(request(f"turn-{number}-tool-result", "messages", BASELINE_MAX_TOKENS))
@@ -1354,8 +1638,16 @@ def render_baseline(baseline: Baseline, settings: Settings, meta: dict[str, Any]
         f"source: HEAD {src['head']}, base {src['base']}, src/lock/config identical to base: "
         f"{'yes' if src['src_identical'] else 'NO'}",
     ]
+    if "prompt_cache_ttl" in meta:
+        lines.append(
+            f"settings: cache ttl {meta['prompt_cache_ttl']}, tool cap {meta['tool_selection_max']} / headroom "
+            f"{meta['tool_selection_headroom']}, tool changes on {meta['tool_changes_providers']}, "
+            f"{meta['turns']} turn(s)"
+        )
     if baseline.census is not None:
         lines += render_census(baseline.census)
+    if baseline.selection is not None:
+        lines.append(f"selection preflight: {baseline.selection.detail}")
     if baseline.requests:
         usage = baseline.requests[0].usage
         written = usage.cache_write_5m_tokens + usage.cache_write_1h_tokens
@@ -1392,7 +1684,7 @@ def render_baseline(baseline: Baseline, settings: Settings, meta: dict[str, Any]
     return lines
 
 
-def save_baseline(baseline: Baseline, meta: dict[str, Any], out_dir: Path) -> Path:
+def save_baseline(baseline: Baseline, meta: dict[str, Any], out_dir: Path, verdict: FinalVerdict | None = None) -> Path:
     """The run as JSON under `out_dir`, raw API usage included. No prompt text: lengths and hashes only."""
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"baseline-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
@@ -1404,7 +1696,11 @@ def save_baseline(baseline: Baseline, meta: dict[str, Any], out_dir: Path) -> Pa
         "census": asdict(baseline.census) if baseline.census else None,
         "split": {**asdict(split), "tools_tokens": split.tools_tokens, "nonce_tokens": split.nonce_tokens,
                   "system_tokens": split.system_tokens, "floor_tokens": split.floor_tokens,
-                  "always_tokens": split.always_tokens, "reconciliation": baseline.reconciliation} if split else None,
+                  "always_tokens": split.always_tokens, "additions_tokens": split.additions_tokens,
+                  "reconciliation": baseline.reconciliation} if split else None,
+        "selection": asdict(baseline.selection) if baseline.selection else None,
+        "final_targets": {"verdict": verdict.verdict, "invalid": verdict.invalid,
+                          "checks": [asdict(c) for c in verdict.checks]} if verdict else None,
         "requests": [asdict(r) for r in baseline.requests],
         "turn_costs": baseline.turn_costs,
         "total_cost": baseline.total_cost,
@@ -1449,18 +1745,20 @@ def scratch_database_problem(settings: Settings, out_dir: Path) -> str | None:
     return None
 
 
-async def build_real_core(settings: Settings, out_dir: Path) -> BaselineCore:
+async def build_real_core(settings: Settings, out_dir: Path, *, keep_compactor: bool = False) -> BaselineCore:
     """The app's own core, as `pincer run` builds it: the real registry (built-ins, every enabled MCP server,
     skills, the language tool, and send_file / send_image with no channel behind them), the real system-prompt
     builder and the real provider. Live glue: it starts the MCP servers (local subprocesses), so it is only
     exercised by a real run, never by the tests. `isolate_environment` has already pointed the database at a
-    scratch file. Background compaction is switched off: a request nobody planned must not leave the machine."""
+    scratch file. Background compaction is switched off (a request nobody planned must not leave the machine)
+    unless the run is the compaction pair, which plans it."""
     from pincer.cli.run import _build_core, _register_channel_bound_tools
     from pincer.db.engine import dispose_engines
 
     core = await _build_core(settings)
     _register_channel_bound_tools(core.tools, {})
-    core.agent._compactor = None
+    if not keep_compactor:
+        core.agent._compactor = None
 
     async def close() -> None:
         steps = [core.mcp_manager.stop if core.mcp_manager else None]
@@ -1487,12 +1785,33 @@ def baseline_target_problems(settings: Settings) -> list[str]:
     return problems
 
 
+def _load_reference(ap: argparse.ArgumentParser, spec: str) -> dict[str, Any]:
+    """The earlier baseline a run is judged against, read before anything else happens."""
+    path = Path(spec)
+    try:
+        if not path.is_absolute():
+            raise ValueError("an absolute path is required")
+        reference = json.loads(path.read_text())
+        reference["requests"][0]["usage"], reference["requests"][0]["cost_usd"], reference["total_cost"]  # noqa: B018
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+        ap.error(f"--compare: cannot use {spec!r} as a baseline ({type(e).__name__}: {e})")
+    return dict(reference)
+
+
 def _baseline_out_dir(ap: argparse.ArgumentParser, args: argparse.Namespace) -> Path | None:
     """The scratch directory of a live baseline, census or probe (a dry run needs none), or None."""
-    if not (args.cost_baseline or args.census or args.deferred_probe):
+    if not (
+        args.cost_baseline
+        or args.census
+        or args.selection_check
+        or args.deferred_probe
+        or args.compaction_pair
+        or args.rejection_probe
+    ):
         return None
-    if args.census and args.dry_run:
-        ap.error("--census starts the MCP servers and sends no request: it has no dry run")
+    for flag, name in ((args.census, "--census"), (args.selection_check, "--selection-check")):
+        if flag and args.dry_run:
+            ap.error(f"{name} starts the MCP servers and sends no request: it has no dry run")
     if args.dry_run:
         return None
     if not args.out_dir or not Path(args.out_dir).is_absolute():
@@ -1500,15 +1819,23 @@ def _baseline_out_dir(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
     return Path(args.out_dir)
 
 
-def _baseline_main(args: argparse.Namespace, settings: Settings, build_core: Any, out_dir: Path | None) -> int:
+def _baseline_main(
+    args: argparse.Namespace,
+    settings: Settings,
+    build_core: Any,
+    out_dir: Path | None,
+    reference: dict[str, Any] | None = None,
+) -> int:
     if problems := baseline_target_problems(settings):
         for problem in problems:
             print(f"  FAIL  baseline target: {problem}")
         return 1
-    planned = baseline_plan(settings)
+    turns = args.turns or len(BASELINE_TURNS)
+    max_cost = _max_cost(args)
+    planned = baseline_plan(settings, turns)
     footer = (
         f"{len(planned)} requests ({BASELINE_COUNT_CALLS} free token counts; bound: {MAX_LIVE_REQUESTS} requests); "
-        f"live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests or ${BASELINE_MAX_COST_USD:.2f}"
+        f"live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests or ${max_cost:.2f}"
     )
     if args.dry_run:
         for request in planned:
@@ -1522,28 +1849,56 @@ def _baseline_main(args: argparse.Namespace, settings: Settings, build_core: Any
     if (problem := scratch_database_problem(settings, out_dir)) is not None:
         print(f"  FAIL  database: {problem}")
         return 1
-    return asyncio.run(_baseline_live(args, settings, build_core, out_dir))
+    return asyncio.run(_baseline_live(args, settings, build_core, out_dir, reference))
 
 
-async def _baseline_live(args: argparse.Namespace, settings: Settings, build_core: Any, out_dir: Path) -> int:
+def _max_cost(args: argparse.Namespace) -> float:
+    """The spend cap of a live baseline: `--max-cost`, else the final measurement's cap when it is judged against a
+    reference, else the slice 1 cap."""
+    if args.max_cost is not None:
+        return float(args.max_cost)
+    return FINAL_MAX_COST_USD if args.compare else BASELINE_MAX_COST_USD
+
+
+async def _baseline_live(
+    args: argparse.Namespace,
+    settings: Settings,
+    build_core: Any,
+    out_dir: Path,
+    reference: dict[str, Any] | None = None,
+) -> int:
     core = await build_core(settings, out_dir)
+    turns = args.turns or len(BASELINE_TURNS)
     try:
         if args.census:
             census = await registry_census(core.tools, core.mcp_manager, core.agent.tool_selector)
             for line in render_census(census):
                 print(redact(line, settings))
             return 0
-        planned = baseline_plan(settings)
-        gate = RequestGate(len(planned) + BASELINE_SLACK_REQUESTS, BASELINE_MAX_COST_USD)
+        if args.selection_check:
+            check = await warm_selection(
+                core, settings, BASELINE_TURNS[0][0], BASELINE_TURNS[2][0], BASELINE_TURNS[2][1] or ""
+            )
+            print(redact(f"selection check: {check.detail}", settings))
+            return 0 if check.ok else 1
+        planned = baseline_plan(settings, turns)
+        gate = RequestGate(len(planned) + BASELINE_SLACK_REQUESTS, _max_cost(args))
         nonce = secrets.token_hex(8)
-        baseline = await run_baseline(
-            core,
-            settings,
-            gate=gate,
-            nonce=nonce,
-            prices=load_price_table(),
-            emit=lambda line: print(redact(line, settings)),
-        )
+        prices = load_price_table()
+        try:
+            baseline = await run_baseline(
+                core,
+                settings,
+                gate=gate,
+                nonce=nonce,
+                prices=prices,
+                emit=lambda line: print(redact(line, settings)),
+                warmup_s=FINAL_WARMUP_SECONDS,
+                turns=turns,
+            )
+        except BaselineRefused as e:
+            print(redact(f"  FAIL  preflight: {e}", settings))
+            return 1
     finally:
         await core.close()
     meta = {
@@ -1553,11 +1908,699 @@ async def _baseline_live(args: argparse.Namespace, settings: Settings, build_cor
         "nonce": nonce,
         "max_tokens": BASELINE_MAX_TOKENS,
         "source": source_state(Path(__file__).resolve().parents[1]),
+        "prompt_cache_ttl": settings.prompt_cache_ttl,
+        "tool_selection_max": settings.tool_selection_max,
+        "tool_selection_headroom": settings.tool_selection_headroom,
+        "tool_changes_providers": ",".join(settings.tool_changes_providers) or "none",
+        "turns": turns,
+        "max_cost_usd": gate.max_cost_usd,
     }
     for line in render_baseline(baseline, settings, meta):
         print(redact(line, settings))
-    print(f"saved: {save_baseline(baseline, meta, out_dir)}")
+    verdict = final_verdicts(baseline, reference, prices) if reference is not None else None
+    if verdict is not None:
+        for line in render_final(verdict):
+            print(redact(line, settings))
+    print(f"saved: {save_baseline(baseline, meta, out_dir, verdict)}")
+    if verdict is not None:
+        return verdict.exit_code
     return 0 if baseline.cold and not baseline.refused else 1
+
+
+# ── Final measurement: the baseline script on the finished branch, judged against the baseline (slice 11) ──
+
+
+@dataclass
+class FinalVerdict:
+    """The targets of D7 judged on a final run. `invalid` says why the run cannot be judged at all (it was not cold,
+    not deferred, or cut short); a check whose `passed` is None could not be decided (UNPROVEN)."""
+
+    invalid: str = ""
+    checks: list[Check] = field(default_factory=list)
+
+    @property
+    def verdict(self) -> str:
+        if self.invalid:
+            return "INVALID"
+        decisive = [c for c in self.checks if c.decisive]
+        if any(c.passed is False for c in decisive):
+            return "MISSED"
+        if any(c.passed is None for c in decisive):
+            return "UNPROVEN"
+        return "MET"
+
+    @property
+    def exit_code(self) -> int:
+        """0: every target met. 3: a target missed (a result). 4: nothing missed, something unproven. 1: invalid."""
+        return {"MET": 0, "MISSED": 3, "UNPROVEN": 4}.get(self.verdict, 1)
+
+
+def stable_prefix(previous: RequestRecord, current: RequestRecord) -> bool:
+    """Whether `current` kept the cached prefix of `previous`: it read the whole previous prompt (to within the
+    rounding of its uncached tail), and the declared tools and the system prompt are byte-identical. Writing its
+    own new turn is allowed: what must not be written again is the system prompt, the tools and the cached
+    history."""
+    return (
+        current.usage.cache_read_tokens >= previous.usage.prompt_tokens - PROBE_READ_SLACK
+        and current.tools_sha256 == previous.tools_sha256
+        and current.system_sha256 == previous.system_sha256
+    )
+
+
+def _input_side(usage: TokenUsage, prices: PriceTable, provider: str) -> float:
+    """What a request's tokens cost without its output: the output of a thinking turn is not what the tools save."""
+    return prices.cost(provider, BASELINE_MODEL, replace(usage, output_tokens=0))
+
+
+def _final_invalid(final: Baseline) -> str:
+    """Why a final run cannot be judged against the baseline, or ""."""
+    if not final.requests:
+        return "no request was sent"
+    if final.refused:
+        return f"the run stopped early: {final.refused}"
+    if not final.cold:
+        usage = final.requests[0].usage
+        return f"request 1 was not a cold start (it read {usage.cache_read_tokens} tokens)"
+    first = final.requests[0]
+    if first.tools_deferred == 0 or TOOL_CHANGES_BETA not in first.betas:
+        return "request 1 was not sent in deferred mode (no deferred tool, or no inline-tools beta): not the feature"
+    return ""
+
+
+def final_verdicts(
+    final: Baseline, reference: dict[str, Any], prices: PriceTable, *, provider: str = "anthropic"
+) -> FinalVerdict:
+    """The final run against the baseline JSON `reference` (D7): request 1 at a quarter of the baseline's or less,
+    the five turns at half or less, the right tool after the topic change, no thinking block dropped (and
+    thinking present, or the zero reads as vacuous), and the prefix kept on every later request."""
+    verdict = FinalVerdict(invalid=_final_invalid(final))
+    if verdict.invalid:
+        return verdict
+    first = final.requests[0]
+    ref_first = reference["requests"][0]
+    ref_usage = TokenUsage(**ref_first["usage"])
+    limit = FINAL_FIRST_REQUEST_SHARE * ref_first["cost_usd"]
+    here, there = _input_side(first.usage, prices, provider), _input_side(ref_usage, prices, provider)
+    verdict.checks.append(
+        Check(
+            "first request",
+            first.cost_usd <= limit,
+            f"request 1 cost ${first.cost_usd:.6f}, {first.cost_usd / ref_first['cost_usd']:.1%} of the baseline's "
+            f"${ref_first['cost_usd']:.6f} (target {FINAL_FIRST_REQUEST_SHARE:.1%}, ${limit:.6f}); input side "
+            f"${here:.6f} against ${there:.6f} ({here / there:.1%}); output {first.usage.output_tokens} tokens "
+            f"against {ref_usage.output_tokens}",
+        )
+    )
+    verdict.checks += [
+        _total_check(final, reference),
+        _topic_check(final),
+        _thinking_check(final),
+        _prefix_check(final),
+    ]
+    return verdict
+
+
+def render_final(verdict: FinalVerdict, title: str = "final targets") -> list[str]:
+    """What a judged run prints: the verdict, then one line per target (PASS, FAIL, UNPROVEN or SKIP)."""
+    lines = [f"{title}: {verdict.verdict}" + (f" ({verdict.invalid})" if verdict.invalid else "")]
+    for check in verdict.checks:
+        status = {True: "PASS", False: "FAIL"}.get(check.passed, "UNPROVEN" if check.decisive else "SKIP")  # type: ignore[call-overload]
+        lines.append(f"  {status}  {check.name}: {check.detail}")
+    return lines
+
+
+def _total_check(final: Baseline, reference: dict[str, Any]) -> Check:
+    turns = max(r.turn for r in final.requests)
+    if turns < len(BASELINE_TURNS):
+        return Check(
+            "five-turn total", None, f"not judged: the run covered {turns} of {len(BASELINE_TURNS)} turns", False
+        )
+    base = reference["total_cost"]
+    limit = FINAL_TOTAL_SHARE * base
+    return Check(
+        "five-turn total",
+        final.total_cost <= limit,
+        f"{len(BASELINE_TURNS)} turns cost ${final.total_cost:.6f}, {final.total_cost / base:.1%} of the "
+        f"baseline's ${base:.6f} (target {FINAL_TOTAL_SHARE:.1%}, ${limit:.6f})",
+    )
+
+
+def _topic_check(final: Baseline) -> Check:
+    expected = BASELINE_TURNS[2][1] or ""
+    turn = [r for r in final.requests if r.turn == 3]
+    if not turn:
+        return Check("topic change", None, "not judged: turn 3 was not run", False)
+    called = [name for r in turn for name in r.tools_called]
+    return Check(
+        "topic change",
+        any(name.startswith(expected) for name in called),
+        f"turn 3 called: {', '.join(called) or 'no tool'} (a tool starting {expected!r} is expected)",
+    )
+
+
+def _thinking_check(final: Baseline) -> Check:
+    dropped = sum(r.thinking_dropped for r in final.requests)
+    thought = sum(r.thinking_blocks for r in final.requests)
+    if dropped:
+        return Check("thinking dropped", False, f"the API dropped {dropped} thinking blocks")
+    if not thought:
+        return Check(
+            "thinking dropped",
+            None,
+            "0 dropped, but no reply carried a thinking block: there was nothing to drop, so this proves nothing",
+        )
+    return Check(
+        "thinking dropped", True, f"0 dropped across {len(final.requests)} requests, {thought} thinking blocks"
+    )
+
+
+def _prefix_check(final: Baseline) -> Check:
+    broken = [
+        f"request {number}"
+        for number, (before, now) in enumerate(zip(final.requests, final.requests[1:], strict=False), start=2)
+        if not stable_prefix(before, now)
+    ]
+    if broken:
+        return Check(
+            "stable prefix", False, f"the cached prefix was not kept (read less than the previous prompt, or the tools "
+            f"or system prompt changed): {', '.join(broken)}"
+        )  # fmt: skip
+    return Check("stable prefix", True, f"each of requests 2 to {len(final.requests)} read the whole previous prompt")
+
+
+# ── Compaction pair: does the API accept our re-surfacing addition beside the block's own `tool_changes` ──
+
+
+@dataclass
+class PairStep:
+    """One request of the pair. `record` is None for a request the API rejected (`error` says how)."""
+
+    label: str
+    record: RequestRecord | None
+    error: str = ""
+
+
+@dataclass
+class CompactionPair:
+    steps: list[PairStep] = field(default_factory=list)
+    selection: SelectionCheck | None = None
+    invalid: str = ""  # why nothing can be concluded (settings, no block returned); "" when the pair ran
+    refused: str = ""  # a spend or request ceiling was reached
+    block_keys: tuple[str, ...] = ()  # the fields of the compaction block the API returned
+    summary_chars: int = 0
+    tool_changes: Any = None  # the block's `tool_changes` as returned; None when the block carries none
+    block_first: bool | None = None  # the request after the compaction starts with the block
+    surfaced_before: tuple[str, ...] = ()  # what the conversation had surfaced when it was compacted
+    additions_after: tuple[tuple[str, ...], ...] = ()  # each addition message of the request after the block
+    accepted: bool | None = None  # the API accepted that request
+    rejection: str = ""  # its refusal, verbatim
+    retried: bool = False  # that request was sent again (an endpoint switched a feature off)
+    agent_error: str = ""
+
+
+def pair_settings_problems(settings: Settings) -> list[str]:
+    """Why the configured settings cannot show the pair: the reasoning turn has to think (effort high) and the
+    compaction has to fall due after a turn of a few thousand tokens."""
+    problems = []
+    if settings.reasoning_effort != PAIR_EFFORT:
+        problems.append(
+            f"reasoning_effort is {settings.reasoning_effort!r}; the pair needs {PAIR_EFFORT!r} so turn 1 thinks "
+            f"(PINCER_REASONING_EFFORT={PAIR_EFFORT})"
+        )
+    if settings.compact_at_tokens > PAIR_COMPACT_AT_MAX:
+        problems.append(
+            f"compact_at_tokens is {settings.compact_at_tokens}; the pair needs at most {PAIR_COMPACT_AT_MAX} so a "
+            "compaction falls due (PINCER_COMPACT_AT_TOKENS=2000 PINCER_COMPACT_TO_TOKENS=1000)"
+        )
+    return problems
+
+
+def _names_in(value: Any) -> set[str]:
+    """Every tool name in a JSON value (the `name` of each dict, at any depth): the shape of `tool_changes` is the
+    API's, so the names are read from wherever it puts them."""
+    if isinstance(value, dict):
+        found = {value["name"]} if isinstance(value.get("name"), str) else set()
+        return found.union(*(_names_in(v) for v in value.values()))
+    if isinstance(value, list):
+        return set().union(*(_names_in(v) for v in value))
+    return set()
+
+
+def _addition_names(messages: list[dict[str, Any]]) -> tuple[tuple[str, ...], ...]:
+    """The tools each addition message of a request names, in message order."""
+    return tuple(
+        tuple(b["tool"]["name"] for b in m["content"] if b.get("type") == "tool_addition")
+        for m in messages
+        if m["role"] == "system" and isinstance(m["content"], list)
+    )
+
+
+def _starts_with_block(messages: list[dict[str, Any]]) -> bool:
+    """The request's first message is, or starts with, the compaction block."""
+    content = messages[0]["content"] if messages else None
+    return isinstance(content, list) and bool(content) and content[0].get("type") == "compaction"
+
+
+def pair_plan(settings: Settings) -> list[PlannedRequest]:
+    """Every request the pair sends, in order."""
+    target = f"{settings.default_provider}:{BASELINE_MODEL}"
+    effort, thinking = PAIR_EFFORT, settings.thinking or "-"
+    return [
+        PlannedRequest(
+            target, f"compaction-pair/{label}", BASELINE_MODEL, PAIR_MAX_TOKENS, effort, thinking, False, "messages"
+        )
+        for label in PAIR_LABELS
+    ]
+
+
+async def run_compaction_pair(
+    core: BaselineCore,
+    settings: Settings,
+    *,
+    gate: RequestGate,
+    nonce: str,
+    prices: PriceTable,
+    emit: Callable[[str], object] = print,
+    warmup_s: float = FINAL_WARMUP_SECONDS,
+) -> CompactionPair:
+    """Turn 1 (a reasoning question), turn 2 (the topic change: a tool call and its answer), a server compaction
+    after turn 2, then turn 3: the request that carries the block and our re-surfacing addition. Through the real
+    agent and its own compactor; what is observed is whether the block carries `tool_changes`, what the request
+    after it sent, and whether the API accepted it. Turn 1 runs without a compactor, so the compaction falls due
+    once, after turn 2; it is switched off again before turn 3."""
+    pair = CompactionPair()
+    if problems := pair_settings_problems(settings):
+        pair.invalid = "; ".join(problems)
+        return pair
+    compactor = core.agent._compactor
+    if compactor is None:
+        pair.invalid = "the agent has no compactor (build the core with the compactor kept)"
+        return pair
+    census = await registry_census(core.tools, core.mcp_manager, core.agent.tool_selector)
+    real_execute, real_schemas = core.tools.execute, core.tools.get_schemas
+    core.tools.execute = _canned_execute
+    core.tools.get_schemas = lambda: mark_nonce(real_schemas(), nonce, census.always_included)
+    expected = BASELINE_TURNS[TOPIC_CHANGE_TURN - 1][1] or ""
+    try:
+        pair.selection = await warm_selection(core, settings, PAIR_TURNS[0], PAIR_TURNS[1], expected, wait_s=warmup_s)
+        if not pair.selection.ok:
+            raise BaselineRefused(f"tool selection preflight failed before any request: {pair.selection.detail}")
+        with capture_requests(gate, settings.default_provider, prices) as calls:
+            await _pair_turns(core, compactor, pair, calls, prices, settings.default_provider)
+    except LiveLimitReached as e:
+        pair.refused = str(e)
+    finally:
+        core.tools.execute, core.tools.get_schemas = real_execute, real_schemas
+        core.agent._compactor = compactor
+    return pair
+
+
+async def _pair_turns(
+    core: BaselineCore,
+    compactor: Any,
+    pair: CompactionPair,
+    calls: list[CapturedCall],
+    prices: PriceTable,
+    provider: str,
+) -> None:
+    agent = core.agent
+
+    async def turn(prompt: str) -> str:
+        try:
+            await agent.handle_message(BASELINE_USER, BASELINE_CHANNEL, prompt, memory=False)
+        except LiveLimitReached:
+            raise
+        except Exception as e:  # a rejected request surfaces here; the capture has its wording
+            return f"{type(e).__name__}: {e}"
+        return ""
+
+    agent._compactor = None  # turn 1 must not fall due: the compaction is for the conversation after turn 2
+    pair.agent_error = await turn(PAIR_TURNS[0])
+    agent._compactor = compactor
+    first_end = len(calls)
+    pair.agent_error = pair.agent_error or await turn(PAIR_TURNS[1])
+    await agent.wait_compactions()
+    agent._compactor = None  # the block is adopted by the next request; no second compaction may start
+    before = [c for c in calls if c.message is not None and "compaction" not in c.kwargs.get("extra_body", {})]
+    asking = next((c for c in calls[first_end:] if "compaction" in c.kwargs.get("extra_body", {})), None)
+    labels = iter(PAIR_LABELS[:3])
+    for call in calls[: calls.index(asking)] if asking is not None else calls:
+        label = next(labels, "turn-2-tool-result")
+        pair.steps.append(PairStep(label, _record(1 if label == "turn-1" else 2, call, provider, prices)))
+    if asking is None or asking.message is None:
+        pair.invalid = "no compaction request was made after turn 2 (the compaction was not due, or was refused)"
+        return
+    pair.steps.append(PairStep("compaction", _record(2, asking, provider, prices)))
+    block = next((b for b in asking.message.content if b.type == "compaction"), None)
+    if block is None:
+        pair.invalid = f"the compaction returned no compaction block (stop_reason {asking.message.stop_reason})"
+        return
+    dumped = block.model_dump(mode="json", exclude_none=True)
+    pair.block_keys = tuple(sorted(dumped))
+    pair.summary_chars = len(dumped.get("content") or "")
+    pair.tool_changes = dumped.get("tool_changes")
+    pair.surfaced_before = tuple(sorted({n for names in _addition_names(before[-1].kwargs["messages"]) for n in names}))
+    start = calls.index(asking) + 1
+    pair.agent_error = pair.agent_error or await turn(PAIR_TURNS[2])
+    after = calls[start:]
+    if not after:
+        pair.invalid = f"no request followed the compaction ({pair.agent_error or 'nothing was sent'})"
+        return
+    sent = after[0]
+    pair.block_first = _starts_with_block(sent.kwargs["messages"])
+    pair.additions_after = _addition_names(sent.kwargs["messages"])
+    pair.retried = len(after) > 1
+    pair.accepted = sent.message is not None
+    pair.rejection = sent.error
+    for call in after:
+        pair.steps.append(PairStep("turn-3", _record(3, call, provider, prices) if call.message else None, call.error))
+
+
+def pair_notes(pair: CompactionPair) -> list[str]:
+    """What the pair observed, apart from its verdict: the block's fields and whether it carries `tool_changes`."""
+    notes = [f"the block's fields: {', '.join(pair.block_keys) or '-'}; its summary is {pair.summary_chars} chars"]
+    ours = {n for names in pair.additions_after for n in names}
+    if pair.tool_changes is None:
+        notes.append("the block carries no tool_changes, so our addition repeats nothing it names")
+    else:
+        theirs = _names_in(pair.tool_changes)
+        notes.append(
+            f"the block carries tool_changes naming {len(theirs)} tools; our addition names {len(ours)} tools, "
+            f"{len(ours & theirs)} of them also in tool_changes"
+        )
+    if pair.retried:
+        notes.append("the request after the block was sent again (the endpoint switched a feature off)")
+    return notes
+
+
+def pair_verdict(pair: CompactionPair) -> FinalVerdict:
+    """The pair judged: the block came first, one addition named what the conversation had surfaced, the API
+    accepted the request, and no thinking block was dropped."""
+    verdict = FinalVerdict(invalid=pair.invalid or pair.refused)
+    if verdict.invalid:
+        return verdict
+    ours = set().union(*map(set, pair.additions_after))
+    verdict.checks += [
+        Check("block first", pair.block_first is True, f"the request after the compaction starts with the block: "
+              f"{pair.block_first}"),
+        Check(
+            "one addition",
+            len(pair.additions_after) == 1 and ours == set(pair.surfaced_before),
+            f"{len(pair.additions_after)} addition message(s) after the compaction naming {len(ours)} tools; "
+            f"{len(pair.surfaced_before)} were surfaced before it",
+        ),
+        Check(
+            "next request accepted",
+            pair.accepted,
+            "the API accepted it" if pair.accepted else f"the API refused it: {pair.rejection or pair.agent_error}",
+        ),
+        _thinking_check(Baseline(requests=[s.record for s in pair.steps if s.record is not None])),
+    ]  # fmt: skip
+    return verdict
+
+
+def render_pair(pair: CompactionPair, settings: Settings, meta: dict[str, Any]) -> list[str]:
+    """What the pair prints: its settings, the preflight, every request, what it observed and the verdict."""
+    lines = [
+        f"compaction pair: {meta['model']} effort={settings.reasoning_effort} thinking={settings.thinking or '-'} "
+        f"nonce={meta['nonce']} compact_at={settings.compact_at_tokens} max_tokens={meta['max_tokens']}",
+        f"source: HEAD {meta['source']['head']}, base {meta['source']['base']}",
+    ]
+    if pair.selection is not None:
+        lines.append(f"selection preflight: {pair.selection.detail}")
+    for step in pair.steps:
+        if step.record is None:
+            lines.append(f"step {step.label}: REJECTED {step.error}")
+            continue
+        r, u = step.record, step.record.usage
+        lines.append(
+            f"step {step.label}: input={u.input_tokens} write5m={u.cache_write_5m_tokens} "
+            f"write1h={u.cache_write_1h_tokens} read={u.cache_read_tokens} out={u.output_tokens} "
+            f"cost=${r.cost_usd:.6f} stop={r.stop_reason} dropped={r.thinking_dropped} "
+            f"thinking={r.thinking_blocks} deferred={r.tools_deferred} additions={r.additions}"
+        )
+    if pair.block_keys:
+        lines += pair_notes(pair)
+    lines.append(f"total: ${sum(s.record.cost_usd for s in pair.steps if s.record):.6f}")
+    if pair.refused:
+        lines.append(f"REFUSED: {pair.refused}")
+    return [*lines, *render_final(pair_verdict(pair), "compaction pair")]
+
+
+def save_pair(pair: CompactionPair, meta: dict[str, Any], out_dir: Path) -> Path:
+    """The pair as JSON under `out_dir`. The summary's text is not saved, only its length."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"pair-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+    document = {
+        "meta": meta,
+        "verdict": pair_verdict(pair).verdict,
+        "invalid": pair.invalid,
+        "refused": pair.refused,
+        "block_keys": pair.block_keys,
+        "summary_chars": pair.summary_chars,
+        "tool_changes": pair.tool_changes,
+        "block_first": pair.block_first,
+        "surfaced_before": pair.surfaced_before,
+        "additions_after": pair.additions_after,
+        "accepted": pair.accepted,
+        "rejection": pair.rejection,
+        "retried": pair.retried,
+        "agent_error": pair.agent_error,
+        "selection": asdict(pair.selection) if pair.selection else None,
+        "steps": [
+            {"label": s.label, "error": s.error, "record": asdict(s.record) if s.record else None} for s in pair.steps
+        ],
+        "total_cost": sum(s.record.cost_usd for s in pair.steps if s.record),
+    }
+    path.write_text(json.dumps(document, indent=2))
+    return path
+
+
+def _pair_main(args: argparse.Namespace, settings: Settings, build_core: Any, out_dir: Path | None) -> int:
+    problems = [*baseline_target_problems(settings), *pair_settings_problems(settings)]
+    if problems and not args.dry_run:
+        for problem in problems:
+            print(f"  FAIL  pair settings: {problem}")
+        return 1
+    planned = pair_plan(settings)
+    footer = (
+        f"{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); live stop at "
+        f"{len(planned) + BASELINE_SLACK_REQUESTS} requests or ${PAIR_MAX_COST_USD:.2f}"
+    )
+    if args.dry_run:
+        for request in planned:
+            print(redact(_plan_line(request), settings))
+        print(f"\n{footer}; nothing was sent")
+        return 0
+    assert out_dir is not None  # `_baseline_out_dir` requires it for a live run
+    if (problem := scratch_database_problem(settings, out_dir)) is not None:
+        print(f"  FAIL  database: {problem}")
+        return 1
+    return asyncio.run(_pair_live(settings, build_core, out_dir, len(planned)))
+
+
+async def _pair_live(settings: Settings, build_core: Any, out_dir: Path, planned: int) -> int:
+    core = await build_core(settings, out_dir, keep_compactor=True)
+    nonce = secrets.token_hex(8)
+    try:
+        gate = RequestGate(planned + BASELINE_SLACK_REQUESTS, PAIR_MAX_COST_USD)
+        try:
+            pair = await run_compaction_pair(
+                core,
+                settings,
+                gate=gate,
+                nonce=nonce,
+                prices=load_price_table(),
+                emit=lambda line: print(redact(line, settings)),
+                warmup_s=FINAL_WARMUP_SECONDS,
+            )
+        except BaselineRefused as e:
+            print(redact(f"  FAIL  preflight: {e}", settings))
+            return 1
+    finally:
+        await core.close()
+    meta = {
+        "model": BASELINE_MODEL,
+        "nonce": nonce,
+        "max_tokens": PAIR_MAX_TOKENS,
+        "source": source_state(Path(__file__).resolve().parents[1]),
+        "max_cost_usd": PAIR_MAX_COST_USD,
+        "compact_at_tokens": settings.compact_at_tokens,
+        "compact_to_tokens": settings.compact_to_tokens,
+        "prompt_cache_ttl": settings.prompt_cache_ttl,
+    }
+    for line in render_pair(pair, settings, meta):
+        print(redact(line, settings))
+    print(f"saved: {save_pair(pair, meta, out_dir)}")
+    return pair_verdict(pair).exit_code
+
+
+# ── Rejection probe: what Anthropic itself says when a request about tool changes is refused ──
+
+
+@dataclass
+class RejectionResult:
+    label: str
+    status: int  # 200 when the API took the request
+    message: str  # its refusal as it said it (status included), or "accepted"
+    learned: tuple[str, ...] = ()  # the features Pincer's matcher would switch off for the endpoint on this refusal
+    cost_usd: float = 0.0
+
+
+@dataclass
+class RejectionProbe:
+    results: list[RejectionResult] = field(default_factory=list)
+    invalid: str = ""  # the control was refused: nothing the probe says can be trusted
+    refused: str = ""  # a request or spend ceiling was reached
+    unknown_beta_format: bool | None = None  # Pincer's unknown-beta matcher reads the text the API gave
+
+    @property
+    def verdict(self) -> str:
+        if self.invalid:
+            return "INVALID"
+        if self.refused:
+            return "INCOMPLETE"
+        return "DONE"
+
+    @property
+    def exit_code(self) -> int:
+        return 0 if self.verdict == "DONE" else 1
+
+
+def _rejection_bodies(model: str) -> dict[str, tuple[dict[str, Any], tuple[str, ...]]]:
+    """The six one-token requests (body, betas) of the probe: one the API must take, then the five ways of getting it
+    wrong that an endpoint without the feature, or a request of ours with a bug in it, would hit."""
+    tools = [
+        {"name": "probe_core", "description": "A tool.", "input_schema": {"type": "object", "properties": {}}},
+        {
+            "name": "probe_deferred",
+            "description": "A deferred tool.",
+            "input_schema": {"type": "object", "properties": {}},
+            "defer_loading": True,
+        },
+    ]
+    user = {"role": "user", "content": "Say hi."}
+
+    def asking(*, names: tuple[str, ...] = ("probe_deferred",), model_: str = model) -> dict[str, Any]:
+        return {"model": model_, "max_tokens": 1, "tools": tools, "messages": [user, tool_addition(names)]}
+
+    return {
+        "control": (asking(), (TOOL_CHANGES_BETA,)),
+        "defer-no-beta": ({"model": model, "max_tokens": 1, "tools": tools, "messages": [user]}, ()),
+        "addition-no-beta": (asking(), ()),
+        "unknown-beta": (asking(), (REJECT_UNKNOWN_BETA,)),
+        "other-model": (asking(model_=REJECT_OTHER_MODEL), (TOOL_CHANGES_BETA,)),
+        "undeclared": (asking(names=(REJECT_UNDECLARED_TOOL,)), (TOOL_CHANGES_BETA,)),
+    }
+
+
+def rejection_plan(settings: Settings) -> list[PlannedRequest]:
+    target = f"{settings.default_provider}:{BASELINE_MODEL}"
+    return [
+        PlannedRequest(target, f"rejection-probe/{label}", BASELINE_MODEL, 1, "-", "-", False, "messages")
+        for label in REJECT_LABELS
+    ]
+
+
+async def run_rejection_probe(
+    provider: AnthropicCompatibleProvider,
+    settings: Settings,
+    *,
+    gate: RequestGate,
+    prices: PriceTable,
+    emit: Callable[[str], object] = print,
+) -> RejectionProbe:
+    """Send the six requests in order (the control first: if the API refuses it the probe stops) and record the
+    refusals verbatim. A refused request is not billed; one the API takes instead is priced. The bodies are tiny
+    (two small tools, one token out), so an unexpected 200 costs about a thousand input tokens."""
+    probe = RejectionProbe()
+    for label, (body, betas) in _rejection_bodies(BASELINE_MODEL).items():
+        try:
+            gate.admit()
+        except LiveLimitReached as e:
+            probe.refused = str(e)
+            return probe
+        try:
+            # streamed, like every request of the provider: the final message is the reply
+            api, extra = (
+                (provider._client.beta.messages, {"betas": list(betas)}) if betas else (provider._client.messages, {})
+            )
+            async with api.stream(**body, **extra) as stream:
+                reply = await stream.get_final_message()
+        except anthropic.APIStatusError as e:
+            result = RejectionResult(
+                label, e.status_code, _api_error(e), tuple(sorted(f.value for f in unsupported_features(e)))
+            )
+            if label == "unknown-beta":
+                probe.unknown_beta_format = _UNKNOWN_BETA.search(anthropic_error_field(e, "message")) is not None
+        else:
+            cost = prices.cost("anthropic", body["model"], TokenUsage(**_usage_counts(reply.usage)))
+            gate.add_cost(cost)
+            result = RejectionResult(label, 200, "accepted", (), cost)
+        probe.results.append(result)
+        emit(f"probe {label}: {result.message} -> Pincer switches off: {', '.join(result.learned) or 'nothing'}")
+        if label == "control" and result.status != 200:
+            probe.invalid = f"the control was refused ({result.message}): the rest says nothing about the feature"
+            return probe
+    return probe
+
+
+def save_rejection_probe(probe: RejectionProbe, meta: dict[str, Any], out_dir: Path) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"rejections-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+    document = {
+        "meta": meta,
+        "verdict": probe.verdict,
+        "invalid": probe.invalid,
+        "refused": probe.refused,
+        "unknown_beta_format": probe.unknown_beta_format,
+        "results": [asdict(r) for r in probe.results],
+    }
+    path.write_text(json.dumps(document, indent=2))
+    return path
+
+
+def _rejection_main(args: argparse.Namespace, settings: Settings, build: BuildFn, out_dir: Path | None) -> int:
+    if problems := baseline_target_problems(settings):
+        for problem in problems:
+            print(f"  FAIL  rejection probe target: {problem}")
+        return 1
+    planned = rejection_plan(settings)
+    footer = (
+        f"{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); live stop at "
+        f"{len(planned) + BASELINE_SLACK_REQUESTS} requests or ${REJECT_MAX_COST_USD:.2f}"
+    )
+    if args.dry_run:
+        for request in planned:
+            print(redact(_plan_line(request), settings))
+        print(f"\n{footer}; nothing was sent")
+        return 0
+    assert out_dir is not None  # `_baseline_out_dir` requires it for a live run
+    return asyncio.run(_rejection_live(settings, build, out_dir, len(planned)))
+
+
+async def _rejection_live(settings: Settings, build: BuildFn, out_dir: Path, planned: int) -> int:
+    provider = build(settings, "anthropic", BASELINE_MODEL)
+    try:
+        probe = await run_rejection_probe(
+            cast("AnthropicCompatibleProvider", provider),
+            settings,
+            gate=RequestGate(planned + BASELINE_SLACK_REQUESTS, REJECT_MAX_COST_USD),
+            prices=load_price_table(),
+            emit=lambda line: print(redact(line, settings)),
+        )
+    finally:
+        await provider.close()
+    meta = {
+        "model": BASELINE_MODEL,
+        "other_model": REJECT_OTHER_MODEL,
+        "source": source_state(Path(__file__).resolve().parents[1]),
+    }
+    why = f" ({probe.invalid or probe.refused})" if probe.invalid or probe.refused else ""
+    print(f"rejection probe: {probe.verdict}{why}")
+    print(f"unknown-beta text read by Pincer's matcher: {probe.unknown_beta_format}")
+    print(f"saved: {save_rejection_probe(probe, meta, out_dir)}")
+    return probe.exit_code
 
 
 # ── Deferred-tools probe: are deferred definitions billed, and does a tool addition keep the cache ──
@@ -2384,6 +3427,38 @@ async def _probe_live(
     return probe.exit_code
 
 
+def _metered_run(
+    settings: Settings,
+    targets: list[tuple[str, str]],
+    voice: tuple[str, str] | None,
+    switch: tuple[str, str] | None,
+    openai: list[tuple[str, str]],
+    only: frozenset[str],
+    build: BuildFn,
+) -> int:
+    """`run`, with its Anthropic requests priced and capped (`SMOKE_MAX_COST_USD`) and the spend printed; the
+    OpenAI-wire requests are not metered. Without a price table the run goes on, and says so."""
+
+    def go() -> int:
+        return asyncio.run(run(settings, targets, voice=voice, switch=switch, openai=openai, only=only, build=build))
+
+    try:
+        prices = load_price_table()
+    except PricingError:
+        failures = go()
+        print("unmetered: the price table could not be loaded, so the spend of this run is not known")
+        return failures
+    gate = RequestGate(MAX_LIVE_REQUESTS, SMOKE_MAX_COST_USD)
+    with meter_requests(gate, prices):
+        failures = go()
+    print(
+        f"spent ${gate.spent:.6f} on {gate.sent} Anthropic request(s) (cap ${SMOKE_MAX_COST_USD:.2f}); "
+        "OpenAI-wire requests are not metered"
+        + (f"; {gate.unpriced} request(s) have no price" if gate.unpriced else "")
+    )
+    return failures
+
+
 def _target_spec(ap: argparse.ArgumentParser, flag: str, spec: str) -> tuple[str, str]:
     provider_name, sep, model = spec.partition(":")
     if not sep or not provider_name or not model:
@@ -2436,6 +3511,26 @@ def main(
         help="with the cost baseline's setup, no API call: start the MCP servers and list what the registry holds",
     )
     ap.add_argument(
+        "--compaction-pair",
+        action="store_true",
+        help=f"live: a deferred conversation on {BASELINE_MODEL}, a server compaction, and the request after it, "
+        "which carries our re-surfacing addition: does the API accept it beside the block's tool_changes "
+        "(needs --out-dir, PINCER_REASONING_EFFORT=high and a low PINCER_COMPACT_AT_TOKENS)",
+    )
+    ap.add_argument(
+        "--rejection-probe",
+        action="store_true",
+        help=f"live, a few cents: six one-token requests on {BASELINE_MODEL} (a control the API must take, and five "
+        "ways of getting tool changes wrong) to record Anthropic's own wording of each refusal and what Pincer "
+        "would learn from it (needs --out-dir)",
+    )
+    ap.add_argument(
+        "--selection-check",
+        action="store_true",
+        help="no API call: start the MCP servers, wait for the tool index, and say what turn 1 and the topic-change "
+        "turn of the cost baseline would be offered (needs --out-dir)",
+    )
+    ap.add_argument(
         "--deferred-probe",
         action="store_true",
         help=f"live: do deferred tool definitions cost tokens, and does adding a tool mid-conversation keep the prompt "
@@ -2448,6 +3543,25 @@ def main(
         "--no-shape-gate",
         action="store_true",
         help="with --deferred-probe: send the paid requests even if the free count refused the addition's shape",
+    )
+    ap.add_argument(
+        "--turns",
+        type=int,
+        metavar="N",
+        help=f"with --cost-baseline: only the first N of the {len(BASELINE_TURNS)} turns (default: all)",
+    )
+    ap.add_argument(
+        "--compare",
+        metavar="BASELINE.json",
+        help="with --cost-baseline: an absolute path to an earlier baseline's JSON; the run is judged against it "
+        "(the targets of D7) and its spend capped at the final measurement's cap",
+    )
+    ap.add_argument(
+        "--max-cost",
+        type=float,
+        metavar="USD",
+        help="with --cost-baseline: the spend cap of a live run (default: the final measurement's cap with "
+        "--compare, else the baseline's)",
     )
     ap.add_argument(
         "--out-dir", metavar="DIR", help="absolute scratch directory for --cost-baseline / --census / --deferred-probe"
@@ -2466,14 +3580,29 @@ def main(
         ap.error("--count-only and --no-shape-gate go with --deferred-probe")
     if args.deferred_probe and (args.cost_baseline or args.census):
         ap.error("--deferred-probe is a measurement of its own: not together with --cost-baseline or --census")
+    if (args.turns is not None or args.compare or args.max_cost is not None) and not args.cost_baseline:
+        ap.error("--turns, --compare and --max-cost go with --cost-baseline")
+    if args.turns is not None and not 1 <= args.turns <= len(BASELINE_TURNS):
+        ap.error(f"--turns must be between 1 and {len(BASELINE_TURNS)}")
+    if (args.compaction_pair or args.rejection_probe) and (
+        args.cost_baseline or args.census or args.selection_check or args.deferred_probe
+    ):
+        ap.error("--compaction-pair and --rejection-probe are measurements of their own: not together with others")
+    reference = _load_reference(ap, args.compare) if args.compare else None
     out_dir = _baseline_out_dir(ap, args)
     if out_dir is not None:
         isolate_environment(out_dir)  # before Settings reads the environment
+        if args.compaction_pair:
+            os.environ["PINCER_MAX_TOKENS"] = str(PAIR_MAX_TOKENS)  # one reply, summary included, stays cheap
     settings = settings or Settings()  # type: ignore[call-arg]
     if args.deferred_probe:
         return _probe_main(args, settings, build, build_core or build_real_core, out_dir)
-    if args.cost_baseline or args.census:
-        return _baseline_main(args, settings, build_core or build_real_core, out_dir)
+    if args.rejection_probe:
+        return _rejection_main(args, settings, build, out_dir)
+    if args.compaction_pair:
+        return _pair_main(args, settings, build_core or build_real_core, out_dir)
+    if args.cost_baseline or args.census or args.selection_check:
+        return _baseline_main(args, settings, build_core or build_real_core, out_dir, reference)
     targets = [_target_spec(ap, "--model", spec) for spec in args.model] or default_targets(settings)
     voice: tuple[str, str] | None = (
         _target_spec(ap, "--voice-model", args.voice_model) if args.voice_model else voice_target(settings)
@@ -2505,9 +3634,7 @@ def main(
         print(f"Refusing to run: {footer}. Narrow it with --model or --check.", file=sys.stderr)
         return 2
 
-    failures = setup_failures + asyncio.run(
-        run(settings, targets, voice=voice, switch=switch, openai=openai, only=only, build=build)
-    )
+    failures = setup_failures + _metered_run(settings, targets, voice, switch, openai, only, build)
     print(f"\n{failures} check(s) failed" if failures else "\nAll checks passed")
     return 1 if failures else 0
 

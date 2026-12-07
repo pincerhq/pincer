@@ -454,14 +454,15 @@ async def test_tools_and_system_prompt_are_counted_separately_by_the_api(smoke, 
     names = tuple(t["name"] for t in sent["tools"])
     system_text = sent["system"][0]["text"]
     shapes = sorted(_shape(b) for b in llm.counts)
-    assert len(llm.counts) == 7
+    assert len(llm.counts) == 8
     assert shapes == sorted(
         [
             (False, False, ()),  # the message alone
             (False, True, names),  # tools as sent: never with the system prompt
             (False, True, names),  # the same tools without the nonce
             (True, False, ()),  # the system prompt: never with the tools
-            (True, True, names),  # both, as request 1 carried them
+            (True, True, names),  # both, with the first message alone
+            (True, True, names),  # the request as sent (its addition messages included; none in list mode)
             (False, True, ("noop",)),  # the fixed overhead of declaring any tool
             (False, True, ("memory__recall",)),  # the always-included set
         ]
@@ -474,9 +475,10 @@ async def test_tools_and_system_prompt_are_counted_separately_by_the_api(smoke, 
     assert split.system_tokens == len(system_text)
     registry_chars = sum(len(t["name"]) + len(t["description"]) for t in _registry(Handlers()).get_schemas())
     assert split.tools_tokens == 300 + registry_chars
-    assert split.nonce_tokens == len(sent["tools"][0]["description"]) - len(
-        _registry(Handlers()).get_schemas()[0]["description"]
-    )
+    # the memory tool is the first core tool, so it carries the nonce (not the registry's first tool)
+    (marked,) = [t for t in sent["tools"] if "n0nce" in t["description"]]
+    assert marked["name"] == "memory__recall"
+    assert split.nonce_tokens == len(marked["description"]) - len("Recall a memory")
     assert split.always_tokens == 300 + len("memory__recall") + len("Recall a memory")
     assert split.floor_tokens > 300  # the overhead, plus the one trivial tool
     assert baseline.reconciliation == split.full - 4312  # request 1's real prompt: 12 + 300 + 4000 + 0
@@ -497,8 +499,8 @@ def test_dry_run_lists_every_baseline_request_and_sends_nothing(smoke, capsys, m
     out = capsys.readouterr().out
     lines = [line for line in out.splitlines() if "check=cost-baseline" in line]
     assert code == 0
-    assert len(lines) == 13  # 5 turns + the tool result's follow-up on turn 3, then 7 free token counts
-    assert sum("kind=count_tokens" in line for line in lines) == 7
+    assert len(lines) == 14  # 5 turns + the tool result's follow-up on turn 3, then 8 free token counts
+    assert sum("kind=count_tokens" in line for line in lines) == 8
     paid = [line for line in lines if "kind=" not in line]
     assert len(paid) == 6 and all(line.startswith("anthropic:claude-sonnet-5-5 ") for line in paid)
     assert all("max_tokens=16000" in line for line in paid)
@@ -516,14 +518,15 @@ def test_dry_run_lists_every_baseline_request_and_sends_nothing(smoke, capsys, m
         "cost-baseline/count-tools-and-system-prompt",
         "cost-baseline/count-one-trivial-tool",
         "cost-baseline/count-always-included-tools",
+        "cost-baseline/count-request-as-sent",
     ]
-    assert "13 requests" in out and "nothing was sent" in out
+    assert "14 requests" in out and "nothing was sent" in out
 
 
 def test_a_baseline_plan_over_the_request_ceiling_is_refused_before_anything_is_built(
     smoke, capsys, monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(smoke, "MAX_LIVE_REQUESTS", 12)  # the plan is 13
+    monkeypatch.setattr(smoke, "MAX_LIVE_REQUESTS", 13)  # the plan is 14
 
     code = smoke.main(
         ["--cost-baseline", "--out-dir", str(tmp_path)], settings=_settings(), build_core=_never_build_core
@@ -531,17 +534,17 @@ def test_a_baseline_plan_over_the_request_ceiling_is_refused_before_anything_is_
 
     captured = capsys.readouterr()
     assert code == 2
-    assert "Refusing to run: 13 requests" in captured.err
+    assert "Refusing to run: 14 requests" in captured.err
     assert captured.out == ""
 
 
 def test_a_dry_run_over_the_request_ceiling_says_it_would_be_refused(smoke, capsys, monkeypatch):
-    monkeypatch.setattr(smoke, "MAX_LIVE_REQUESTS", 12)
+    monkeypatch.setattr(smoke, "MAX_LIVE_REQUESTS", 13)
 
     code = smoke.main(["--cost-baseline", "--dry-run"], settings=_settings(), build_core=_never_build_core)
 
     assert code == 2
-    assert "13 requests" in capsys.readouterr().out
+    assert "14 requests" in capsys.readouterr().out
 
 
 def test_a_live_run_is_refused_when_its_database_is_not_the_scratch_one(smoke, capsys, monkeypatch, tmp_path):
@@ -715,8 +718,8 @@ def test_a_run_cut_off_by_its_limits_fails_and_says_why(
 
     out = capsys.readouterr().out
     assert code == 1
-    assert "REFUSED: request limit of 16 reached" in out  # the plan's 13 + 3 slack
-    assert len(builder.llm.requests) == 16
+    assert "REFUSED: request limit of 17 reached" in out  # the plan's 14 + 3 slack
+    assert len(builder.llm.requests) == 17
 
 
 def _git(repo: Path, *args: str) -> str:

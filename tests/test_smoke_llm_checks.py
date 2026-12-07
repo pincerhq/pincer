@@ -573,7 +573,8 @@ def _as_planned(body: dict[str, Any]) -> tuple[Any, ...]:
     return body["model"], max_tokens, effort, body.get("thinking", {}).get("type", "-"), replays
 
 
-async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys):
+async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys, monkeypatch):
+    monkeypatch.setattr(smoke, "OPENAI_CACHE_WAIT_S", 0.0)  # the cache check pauses before asking again
     switch, basic = "anthropic:claude-sonnet-5-5", "anthropic:claude-opus-5-5"
     cut = ([thinking("long", _SIG), text("Kyiv has")], "max_tokens")
     pong = ([text("pong")], "end_turn")
@@ -582,8 +583,8 @@ async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys):
         _VOICE: [pong, pong, _STEP1, _ANSWER, _STEP1, 400, _STEP1, 400, _STEP1, _ANSWER, _STEP1]
         + [_STEP1, _ANSWER, _ANSWER, cut],
         switch: [_ANSWER],
-        _MINI: ["ok", "ok", "ok", 400],
-        _UNRECOGNISED: ["ok"],
+        _MINI: ["ok", "ok", "ok", 400, "ok", "ok", "ok"],  # the last three: the cache check (no cached tokens)
+        _UNRECOGNISED: ["ok", "ok", "ok", "ok"],
     }
     settings = _settings(**_foundry_openai())
     kwargs: dict[str, Any] = {
@@ -597,7 +598,7 @@ async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys):
     failures = await smoke.run(settings, [("anthropic", "claude-opus-5-5")], build=build, **kwargs)
 
     assert failures == 0, capsys.readouterr().out
-    assert len(planned) == len(build.order) == 4 + 16 + 4 + 1
+    assert len(planned) == len(build.order) == 4 + 16 + 4 + 1 + 3 + 3  # + the cache check on each OpenAI model
 
     def sent(value: str) -> str:  # a dropped setting is absent from the body
         return "-" if value.startswith("dropped(") else value
@@ -605,7 +606,9 @@ async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys):
     assert [(p.model, p.max_tokens, sent(p.effort), sent(p.thinking), p.replays_thinking) for p in planned] == [
         _as_planned(body) for body in build.order
     ]
-    assert [p.effort for p in planned if p.model == "voice-fast"] == ["dropped(unrecognised model)"]
+    assert [p.effort for p in planned if p.model == "voice-fast" and "cache" not in p.check] == [
+        "dropped(unrecognised model)"
+    ]
 
 
 def _many_models(n: int) -> list[str]:
@@ -720,15 +723,16 @@ def test_dry_run_of_the_live_gate_command(smoke, capsys):
     assert not [line for line in lines if line.startswith("anthropic:")]
     assert sum(line.startswith(f"{_AZURE} check=") for line in lines) == 4 + 15
     assert sum(line.startswith("azure:claude-sonnet-5-5 check=model-switch") for line in lines) == 1
-    assert sum(line.startswith(f"{_MINI} check=openai-") for line in lines) == 4
+    assert sum(line.startswith(f"{_MINI} check=openai-") for line in lines) == 4 + 3  # + the cache check's three
     # gpt-6.1-terra is recognised (issue #357): the four table checks, no unrecognised one
     assert [line.split(" thinking=")[0] for line in lines if line.startswith(f"{_TERRA} check=")] == [
         f"{_TERRA} check=openai-effort-low max_tokens=512 effort=low",
         f"{_TERRA} check=openai-disabled max_tokens=512 effort=none",
         f"{_TERRA} check=openai-xhigh max_tokens=512 effort=xhigh",
         f"{_TERRA} check=openai-minimal max_tokens=512 effort=minimal",
+        *[f"{_TERRA} check=openai-cache-key-order max_tokens=512 effort=-"] * 3,
     ]
-    assert "28 requests, largest max_tokens 1024" in out
+    assert "34 requests, largest max_tokens 1024" in out
 
 
 def test_openai_disabled_skips_a_model_that_cannot_turn_reasoning_off(smoke, capsys):
