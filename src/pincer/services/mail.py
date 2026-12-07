@@ -15,6 +15,8 @@ from email.message import EmailMessage
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import SecretStr
+
 from pincer.tools.attachments import Attachment, attachment_part
 
 if TYPE_CHECKING:
@@ -24,12 +26,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The env variables SMTP sending needs, by the settings field they fill.
-SMTP_ENV = {
-    "email_smtp_host": "PINCER_EMAIL_SMTP_HOST",
-    "email_username": "PINCER_EMAIL_USERNAME",
-    "email_password": "PINCER_EMAIL_PASSWORD",
-}
+# The settings SMTP sending needs; each is set by its env variable (smtp_env).
+SMTP_FIELDS = ("email_smtp_host", "email_username", "email_password")
 
 # For messages sent as bytes. aiosmtplib only negotiates 8BITMIME (and downgrades
 # to 7bit when the server lacks it) for a message object; raw bytes go straight to
@@ -51,14 +49,36 @@ class MailTransport:
     send: Callable[[str, str, str], Awaitable[object]]
 
 
+def smtp_env(field: str) -> str:
+    """The env variable that sets a settings field, e.g. PINCER_EMAIL_SMTP_HOST."""
+    from pincer.config import Settings
+
+    return f"{Settings.model_config.get('env_prefix', '')}{field}".upper()
+
+
 def smtp_missing(settings: Settings) -> list[str]:
     """The SMTP env variables that are not set; empty when SMTP is configured."""
-    values = {
-        "email_smtp_host": settings.email_smtp_host,
-        "email_username": settings.email_username,
-        "email_password": settings.email_password.get_secret_value(),
-    }
-    return [SMTP_ENV[field] for field, value in values.items() if not value]
+    missing = []
+    for field in SMTP_FIELDS:
+        value = getattr(settings, field)
+        if not (value.get_secret_value() if isinstance(value, SecretStr) else value):
+            missing.append(smtp_env(field))
+    return missing
+
+
+def single_address(value: str) -> str | None:
+    """`value` when it is exactly one bare email address, else None.
+
+    Rejects lists (``a@x.com,b@y.com``), display names and anything else that
+    could put a second recipient in the To header.
+    """
+    candidate = value.strip()
+    if not candidate or any(c.isspace() or c in ',;<>"' for c in candidate):
+        return None
+    if email.utils.parseaddr(candidate)[1] != candidate:
+        return None
+    local, at, domain = candidate.rpartition("@")
+    return candidate if at and local and "." in domain and "@" not in local else None
 
 
 def build_smtp_message(from_: str, to: str, subject: str, body: str, cc: str, files: list[Attachment]) -> EmailMessage:
@@ -107,8 +127,11 @@ async def send_smtp(
         port=port,
         username=settings.email_username,
         password=settings.email_password.get_secret_value(),
+        # 465 is implicit TLS and 587 requires STARTTLS; on any other port
+        # (25, 2525, …) upgrade whenever the server offers it — an explicit
+        # False would make aiosmtplib never upgrade, sending in clear text.
         use_tls=port == 465,
-        start_tls=port == 587,
+        start_tls=False if port == 465 else (True if port == 587 else None),
     )
 
     if files:

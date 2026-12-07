@@ -50,6 +50,9 @@ API_KEY_VISIBLE_SUFFIX = 4
 MIN_PASSWORD_LENGTH = 8
 #: Argon2 hashes any length, but the request body is attacker-sized.
 MAX_PASSWORD_LENGTH = 256
+#: Random bytes in a generated password: 144 bits, 24 URL-safe characters,
+#: well inside MIN/MAX_PASSWORD_LENGTH.
+GENERATED_PASSWORD_BYTES = 18
 
 JWT_ALGORITHM = "HS256"
 JWT_ISSUER = "pincer"
@@ -102,7 +105,7 @@ def validate_password(password: str) -> None:
 
 def new_password() -> str:
     """A random password for an identity whose admin gave none."""
-    return secrets.token_urlsafe(18)
+    return secrets.token_urlsafe(GENERATED_PASSWORD_BYTES)
 
 
 async def _in_argon_pool[T](fn: Any, *args: Any) -> T:

@@ -21,7 +21,8 @@ if TYPE_CHECKING:
 @pytest.fixture(autouse=True)
 def _scratch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.chdir(tmp_path)  # no .env of the developer's
-    for var in mail.SMTP_ENV.values():
+    monkeypatch.setenv("PINCER_DATA_DIR", str(tmp_path))
+    for var in map(mail.smtp_env, mail.SMTP_FIELDS):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(delivery, "console", Console(width=200, height=50))
     get_settings_relaxed.cache_clear()
@@ -29,8 +30,22 @@ def _scratch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     get_settings_relaxed.cache_clear()
 
 
-def _answer(monkeypatch: pytest.MonkeyPatch, answer: bool) -> None:
-    monkeypatch.setattr(delivery.typer, "confirm", lambda *args, **kwargs: answer)
+def _answer(monkeypatch: pytest.MonkeyPatch, answer: bool, kind: delivery.SecretKind) -> list[str]:
+    """Answer the console prompt with `answer`, checking it asks about `kind` and defaults to no."""
+    asked: list[str] = []
+
+    def confirm(question: str, default: bool) -> bool:
+        assert default is False, "Enter alone must not show a secret"
+        assert kind.noun in question
+        asked.append(question)
+        return answer
+
+    monkeypatch.setattr(delivery.typer, "confirm", confirm)
+    return asked
+
+
+def _mail_through(monkeypatch: pytest.MonkeyPatch, send: object) -> None:
+    monkeypatch.setattr(mail, "outgoing_mail", lambda settings: mail.MailTransport("SMTP", send))  # type: ignore[arg-type]
 
 
 async def test_a_failed_smtp_send_goes_to_the_console_not_to_gmail(
@@ -42,15 +57,19 @@ async def test_a_failed_smtp_send_goes_to_the_console_not_to_gmail(
     gmail = AsyncMock()
     monkeypatch.setattr(google, "get_google_factory", lambda: pytest.fail("Gmail must not be consulted"))
     monkeypatch.setattr(tools_gmail, "google__send_message", gmail)
-    _answer(monkeypatch, False)
+    asked = _answer(monkeypatch, False, delivery.PASSWORD)
 
     with patch("aiosmtplib.send", side_effect=ConnectionError("connection refused")):
-        await delivery.deliver("tamias", "tamias@example.com", delivery.PASSWORD, "s3cret-value")
+        delivered = await delivery.deliver("tamias", "tamias@example.com", delivery.PASSWORD, "s3cret-value")
 
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
+    assert delivered is False
+    assert asked
     assert "Could not email the credentials to tamias@example.com via SMTP: connection refused" in out
-    assert "To issue a new password, run: pincer identity set-password tamias" in out
-    assert "s3cret-value" not in out
+    assert "was neither emailed nor shown" in err
+    assert "pincer identity set-password tamias" in err
+    assert "Traceback" not in err  # an expected failure is one line, not a stack
+    assert "s3cret-value" not in out + err
     gmail.assert_not_awaited()
 
 
@@ -59,16 +78,61 @@ async def test_partly_configured_smtp_is_named_and_skipped(
 ) -> None:
     monkeypatch.setenv("PINCER_EMAIL_SMTP_HOST", "smtp.example.com")
     monkeypatch.setattr(google, "get_google_factory", lambda: None)
-    _answer(monkeypatch, False)
+    _answer(monkeypatch, False, delivery.API_KEY)
 
-    await delivery.deliver("tamias", "tamias@example.com", delivery.API_KEY, "pnc_secret")
+    assert await delivery.deliver("tamias", "tamias@example.com", delivery.API_KEY, "pnc_secret") is False
 
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
     assert (
         "SMTP is only partly configured, so it is not used: PINCER_EMAIL_USERNAME, PINCER_EMAIL_PASSWORD unset" in out
     )
     assert "No mail is configured (PINCER_EMAIL_SMTP_HOST, PINCER_EMAIL_USERNAME, PINCER_EMAIL_PASSWORD" in out
-    assert "To issue a new API key, run: pincer identity api-key tamias --force" in out
+    assert "pincer identity api-key tamias --force" in err
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        ("(550, 'bad [smtp.example.com]')", "(550, 'bad [smtp.example.com]')"),
+        ("see [/bold] x", "see [/bold] x"),
+    ],
+)
+async def test_an_error_with_markup_is_printed_as_is(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: str, shown: str
+) -> None:
+    async def broken(to: str, subject: str, body: str) -> None:
+        raise ConnectionError(error)
+
+    _mail_through(monkeypatch, broken)
+    _answer(monkeypatch, False, delivery.PASSWORD)
+
+    assert await delivery.deliver("tamias", "tamias@example.com", delivery.PASSWORD, "s3cret") is False
+    assert shown in capsys.readouterr().out
+
+
+async def test_a_stored_address_list_is_never_mailed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An address the CLI did not check (the TOML, an older install) still gets one recipient or none."""
+    send = AsyncMock()
+    _mail_through(monkeypatch, send)
+    _answer(monkeypatch, False, delivery.PASSWORD)
+
+    assert await delivery.deliver("carol", "a@x.com,evil@y.com", delivery.PASSWORD, "s3cret") is False
+    send.assert_not_awaited()
+    assert "'a@x.com,evil@y.com' is not a single email address" in capsys.readouterr().out
+
+
+async def test_a_password_the_admin_typed_is_not_offered_in_the_console(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(mail, "outgoing_mail", lambda settings: None)
+    monkeypatch.setattr(delivery.typer, "confirm", lambda *a, **k: pytest.fail("must not ask"))
+
+    assert await delivery.deliver("tamias", None, delivery.PASSWORD, "typed-by-admin", admin_knows=True) is True
+    out, err = capsys.readouterr()
+    assert "Pass the password you set on to 'tamias' yourself" in out
+    assert "typed-by-admin" not in out + err
 
 
 async def test_the_email_names_the_user_and_the_secret(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -77,8 +141,8 @@ async def test_the_email_names_the_user_and_the_secret(monkeypatch: pytest.Monke
     async def send(to: str, subject: str, body: str) -> None:
         sent.append((to, subject, body))
 
-    monkeypatch.setattr(mail, "outgoing_mail", lambda settings: mail.MailTransport("SMTP", send))
-    await delivery.deliver("tamias", "tamias@example.com", delivery.PASSWORD, "s3cret-value")
+    _mail_through(monkeypatch, send)
+    assert await delivery.deliver("tamias", " tamias@example.com ", delivery.PASSWORD, "s3cret-value") is True
 
     [(to, subject, body)] = sent
     assert to == "tamias@example.com"

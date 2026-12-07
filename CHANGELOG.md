@@ -17,10 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are set, otherwise through the Google Workspace integration's Gmail. A
   partly set SMTP config is named and skipped. `--email` stays optional.
 - Without an email, configured mail or a successful send, the CLI asks whether
-  to show the credentials in the console. Declining, or running without a
-  terminal to answer on, keeps the identity and prints how to issue a new secret.
+  to show the credentials in the console (default no). A password the admin
+  typed is not offered back.
+- A new secret that was neither emailed nor shown leaves the identity without a
+  usable one: the command says so on stderr, prints how to issue another, and
+  exits with code 3. The identity and the change are kept.
+- `--email` on `create` and `set` must be one bare address; a list such as
+  `a@x.com,b@y.com` is refused, so credentials never go to several people.
+- SMTP on a port other than 465 or 587 now upgrades to STARTTLS whenever the
+  server offers it, also for the `email_send` tool; it used to send in clear.
 - Behaviour change: an omitted password is generated instead of prompted for.
-  An API key is no longer printed without asking.
+  Scripts that read an API key (or a password) from stdout no longer get it
+  unless they answer `y` to the prompt and parse the `API key: …` /
+  `Password: …` line; without a terminal they get exit code 3 instead.
 
 #### Voice: email addresses said on a call are parsed and confirmed (#295)
 

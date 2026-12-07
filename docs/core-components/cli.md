@@ -422,9 +422,11 @@ A new password or API key goes to the identity's email through SMTP
 (`PINCER_EMAIL_SMTP_HOST` / `PINCER_EMAIL_USERNAME` / `PINCER_EMAIL_PASSWORD`),
 or through Gmail when SMTP is not configured and the Google Workspace
 integration is connected. Without an email, mail, or a successful send, the CLI
-asks whether to show the username and secret in the console; declining (or
-running without a terminal) keeps the identity, and `set-password` /
-`api-key --force` issue a new secret.
+asks whether to show the username and secret in the console (a password you
+typed is not offered back). If a new secret is neither emailed nor shown
+(declined, or no terminal), the identity is kept, the command exits with
+code 3, and `set-password` / `api-key --force` issue another. `--email` must be
+one bare address.
 
 `pincer doctor` warns while no identity has a password or a key.
 

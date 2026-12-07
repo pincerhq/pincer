@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 from async_typer import AsyncTyper
 
-from pincer.cli._credential_delivery import API_KEY, PASSWORD, deliver
+from pincer.cli._credential_delivery import API_KEY, PASSWORD, UNDELIVERED_EXIT, deliver
 from pincer.cli._shared import console
 
 if TYPE_CHECKING:
@@ -132,6 +132,18 @@ def _toml_channels(name: str) -> set[tuple[str, str]]:
     return {(ch, IdentityResolver._normalize_id(ch, cid)) for ch, cid in entry.channels}
 
 
+def _parse_email(email: str | None) -> str | None:
+    """`email` as one bare address, or a failure to print: it is where credentials get sent."""
+    from pincer.services.mail import single_address
+
+    if email is None:
+        return None
+    address = single_address(email)
+    if address is None:
+        raise _fail(f"'{email}' is not a single email address (e.g. alice@example.com).")
+    return address
+
+
 def _email_of(profile: dict[str, object] | None) -> str | None:
     """The profile's email, or None when there is no profile or no email."""
     email = profile.get("email") if profile else None
@@ -214,8 +226,7 @@ async def identity_create(
         raise _fail(f"'{name}' is a reserved name.")
     if name.startswith("usr_"):
         raise _fail("Names starting with 'usr_' are reserved for auto-generated identities.")
-    if email is not None and "@" not in email:
-        raise _fail(f"'{email}' is not an email address.")
+    email = _parse_email(email)
     if sum((api_key, no_password, password is not None)) > 1:
         raise _fail("Give one of a password, --api-key or --no-password.")
     channels = list(dict.fromkeys(_parse_channel_spec(spec) for spec in channel or []))
@@ -232,6 +243,7 @@ async def identity_create(
 
     new_key: str | None = None
     password_hash: str | None = None
+    admin_knows = password is not None
     if api_key:
         new_key = creds.new_api_key()
     elif not no_password:
@@ -260,9 +272,13 @@ async def identity_create(
     console.print(f"[green]Created identity '{name}'.[/green]")
     _warn_if_managed_by_toml(name, "cli")
     if new_key:
-        await deliver(name, email, API_KEY, new_key)
+        delivered = await deliver(name, email, API_KEY, new_key)
     elif password is not None:
-        await deliver(name, email, PASSWORD, password)
+        delivered = await deliver(name, email, PASSWORD, password, admin_knows=admin_knows)
+    else:
+        return
+    if not delivered:
+        raise typer.Exit(code=UNDELIVERED_EXIT)
 
 
 @identity_app.command(name="set-password")
@@ -278,6 +294,7 @@ async def identity_set_password(
     from pincer.services.auth import UnknownIdentityError
 
     identities, auth = await _services()
+    admin_knows = password is not None
     if password is None:
         password = creds.new_password()
     try:
@@ -294,7 +311,8 @@ async def identity_set_password(
             f"[yellow]'{email}' is shared with another identity, so it cannot be used to sign in. "
             f"Sign in as '{name}'.[/yellow]"
         )
-    await deliver(name, email, PASSWORD, password)
+    if not await deliver(name, email, PASSWORD, password, admin_knows=admin_knows):
+        raise typer.Exit(code=UNDELIVERED_EXIT)
 
 
 @identity_app.command(name="revoke")
@@ -330,7 +348,8 @@ async def identity_api_key(
         masked = f" ({existing.masked})" if existing else ""
         raise _fail(f"'{name}' already has an API key{masked}. Use --force to replace it.") from e
 
-    await deliver(name, _email_of(await identities.profile(name)), API_KEY, api_key)
+    if not await deliver(name, _email_of(await identities.profile(name)), API_KEY, api_key):
+        raise typer.Exit(code=UNDELIVERED_EXIT)
 
 
 def _check_timezone(timezone: str | None) -> None:
@@ -415,8 +434,7 @@ async def identity_set(
     from pincer.core.phone import normalize_e164
     from pincer.services.identity import PhoneTakenError
 
-    if email is not None and "@" not in email:
-        raise _fail(f"'{email}' is not an email address.")
+    email = _parse_email(email)
     _check_timezone(timezone)
     if preferred_channel is not None:
         try:

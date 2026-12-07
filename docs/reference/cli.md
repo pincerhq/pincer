@@ -208,10 +208,12 @@ Workspace integration is connected. A failed SMTP send does not retry over
 Gmail; if only some of the three are set, the CLI names the missing ones and
 does not use SMTP. When the identity has no email, no mail is configured, or
 the send fails, the CLI asks whether to show the username and secret in the
-console (default no). Declining keeps the identity; issue a new secret later
-with `set-password` or `api-key --force`. Without a terminal to answer on (a
-script, `docker compose exec -T`), nothing is shown and the command still
-succeeds.
+console (default no); a password you typed yourself is not offered back.
+`--email` must be one bare address (`alice@example.com`); lists and display
+names are refused. When a new secret is neither emailed nor shown, including
+without a terminal to answer on (a script, `docker compose exec -T`), the
+identity and the change are kept, stderr says how to issue another
+(`set-password` or `api-key --force`), and the command exits with code 3.
 
 These commands work in every `PINCER_IDENTITY_MANAGEMENT` mode (see
 [Identities](#identities)), and what they make is a `cli` identity, which no
