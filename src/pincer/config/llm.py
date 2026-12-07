@@ -156,6 +156,14 @@ class LLMSettings(BaseModel):
         "Anthropic-compatible name; 'none' (or an empty list in pincer.toml) = no endpoint, for a proxy that "
         "rejects the betas (issue #358)",
     )
+    tool_changes_providers: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["anthropic"],
+        description="Anthropic-wire providers sent their tools deferred when the model takes mid-conversation tool "
+        "changes (comma-separated names): every registered tool is declared once and a conversation's picks arrive "
+        "as messages. An endpoint listed here must also take Anthropic's betas (`server_compaction_providers`). One "
+        "that rejects the beta falls back to the conversation's tool list by itself. Every other compatible "
+        "endpoint, Foundry included, gets the list. 'none' (or an empty list in pincer.toml) = no endpoint",
+    )
     strict_thinking_binding: bool = Field(
         default=False,
         description="Test instrument: send prefix_mismatch_behavior 'error' instead of 'drop_block', so a thinking "
@@ -169,7 +177,7 @@ class LLMSettings(BaseModel):
             return split_csv(v)
         return v
 
-    @field_validator("responses_api_providers", "server_compaction_providers", mode="before")
+    @field_validator("responses_api_providers", "server_compaction_providers", "tool_changes_providers", mode="before")
     @classmethod
     def parse_provider_lists(cls, v: str | list[str] | None) -> list[str] | None:
         """Comma-separated names. An empty environment variable is ignored by the settings loader,

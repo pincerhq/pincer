@@ -2482,18 +2482,19 @@ def test_llm_features_lists_what_endpoints_lost_at_runtime():
     SWITCHES.switch_off("azure", Feature.RESPONSES_COMPACT, 404)
     SWITCHES.switch_off("foundry", Feature.SERVER_COMPACTION, 400)
     SWITCHES.switch_off("foundry", Feature.DROP_BLOCK, 400)
+    SWITCHES.switch_off("foundry", Feature.TOOL_CHANGES, 400)
     result = SecurityDoctor()._check_llm_features()
 
     assert result.status is CheckStatus.WARNING
     assert result.message == (
         "LLM features switched off at runtime: azure: /responses/compact (HTTP 404) -> summary model; "
         "foundry: drop_block (HTTP 400) -> off; foundry: server compaction (HTTP 400) -> summary model; "
-        "openai: Responses API (HTTP 404) -> Chat Completions"
+        "foundry: tool changes (HTTP 400) -> list mode; openai: Responses API (HTTP 404) -> Chat Completions"
     )
     assert result.fix_hint == (
-        "Remove the endpoint from PINCER_RESPONSES_API_PROVIDERS / PINCER_SERVER_COMPACTION_PROVIDERS, or fix it, "
-        "then restart to try again. This list is visible in /api/doctor of the running agent; `pincer doctor` "
-        "runs in its own process and always shows none"
+        "Remove the endpoint from PINCER_RESPONSES_API_PROVIDERS / PINCER_SERVER_COMPACTION_PROVIDERS / "
+        "PINCER_TOOL_CHANGES_PROVIDERS, or fix it, then restart to try again. This list is visible in /api/doctor "
+        "of the running agent; `pincer doctor` runs in its own process and always shows none"
     )
 
 

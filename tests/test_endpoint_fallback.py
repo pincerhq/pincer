@@ -24,6 +24,7 @@ from pincer.llm.capabilities import SWITCHES, Feature, endpoint_capabilities, re
 from pincer.llm.model_params import ReasoningWire
 
 _BASE = "https://api.example.test/v1"
+_TOOL_CHANGES = "inline-tools-2026-09-15"
 _PREFIX_CHECK = (
     "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different "
     'conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block".'
@@ -109,6 +110,58 @@ _ROWS: list[tuple[str, BaseException, frozenset[Feature]]] = [
         frozenset({Feature.SERVER_COMPACTION}),
     ),
     ("another extra input", _anthropic(400, "foo: Extra inputs are not permitted"), _NOTHING),
+    ("beta header: tool changes", _anthropic(400, _beta(_TOOL_CHANGES)), frozenset({Feature.TOOL_CHANGES})),
+    (
+        "beta header: tool changes beside binding",
+        _anthropic(400, _beta(_TOOL_CHANGES, "thinking-binding-controls-2026-08-01")),
+        frozenset({Feature.TOOL_CHANGES, Feature.DROP_BLOCK}),
+    ),
+    (
+        "beta header: tool changes beside an unknown beta",
+        _anthropic(400, _beta("invalid-beta-name", _TOOL_CHANGES)),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "defer_loading field",
+        _anthropic(400, "tools.3.defer_loading: Extra inputs are not permitted"),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "tool_addition field",
+        _anthropic(400, "messages.1.content.0.tool_addition: Extra inputs are not permitted"),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    # Our own mistakes, never an endpoint's missing feature: switching the feature off would hide a bug
+    (
+        "an addition naming an undeclared tool",
+        _anthropic(400, "tool_addition/tool_removal references unknown tool 'slack__gone'"),
+        _NOTHING,
+    ),
+    (
+        "a breakpoint on a deferred tool",
+        _anthropic(
+            400,
+            "Tool 'set_preferred_language' cannot have both defer_loading=true and cache_control set. "
+            "Tools with defer_loading cannot use prompt caching.",
+        ),
+        _NOTHING,
+    ),
+    (
+        "the word defer_loading in another 400",
+        _anthropic(400, "tools.0.defer_loading: Input should be a boolean"),
+        _NOTHING,
+    ),
+    (
+        "a tool_addition without the extra-input text",
+        _anthropic(400, "messages.1.content.0.tool_addition: invalid"),
+        _NOTHING,
+    ),
+    (
+        "tool changes field on a 500",
+        _anthropic(500, "tools.3.defer_loading: Extra inputs are not permitted", "api_error"),
+        _NOTHING,
+    ),
+    ("tool changes beta on a 429", _anthropic(429, _beta(_TOOL_CHANGES), "rate_limit_error"), _NOTHING),
     ("the prefix-check 400 names block_binding", _anthropic(400, _PREFIX_CHECK), _NOTHING),
     ("compaction_nothing_to_summarize", _anthropic(400, "compaction_nothing_to_summarize"), _NOTHING),
     ("an unrelated 400", _anthropic(400, "max_tokens: must be greater than 0"), _NOTHING),

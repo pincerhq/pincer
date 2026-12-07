@@ -9,12 +9,14 @@ request body that went over the wire; the agent's side is in `test_deferred_tool
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import pytest
-from anthropic_sse import ScriptedAnthropic, text
+from anthropic_sse import Reject, ScriptedAnthropic, text
 from openai_wire import ScriptedOpenAI, chat_completions_settings
 
+from pincer.exceptions import LLMError
 from pincer.llm.anthropic_common import AnthropicCompatibleProvider
 from pincer.llm.base import (
     BaseLLMProvider,
@@ -25,6 +27,7 @@ from pincer.llm.base import (
     ToolCall,
     ToolPlan,
 )
+from pincer.llm.capabilities import SWITCHES, Feature, endpoint_capabilities
 
 SONNET = "claude-sonnet-5-5"
 DEFAULT_TOOL = "t0"
@@ -489,3 +492,220 @@ def test_no_caller_of_the_converter_ever_sees_the_private_tag(settings, deferrab
         body = provider._build_kwargs(history, KEPT, SONNET, None, "sys", tool_plan=tool_plan)
         assert "_surfaced" not in json.dumps(body)
     assert "_surfaced" not in json.dumps(provider._validate_api_messages([{"role": "user", "content": "x"}]))
+
+
+# ── an endpoint that rejects the beta (slice 9): list mode, in the same call, remembered ──────────────────────
+
+
+def unknown_beta(*names: str) -> str:
+    """Anthropic's own wording of a beta header it does not know (the one Foundry uses too)."""
+    listed = ", ".join(f"`{n}`" for n in names)
+    return f"Unexpected value(s) {listed} for the `anthropic-beta` header. Please consult our documentation."
+
+
+async def test_a_rejected_tool_changes_beta_is_retried_in_list_mode_in_the_same_call(settings):
+    script = [Reject(400, unknown_beta(BETA)), ([text("ok")], "end_turn")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        response = await llm.provider.complete(
+            [user("alpha", "t5", "t6")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN
+        )
+
+    first, retry = llm.requests
+    assert response.content == "ok"  # the user gets an answer
+    assert BETA in betas(llm, 0) and roles(first) == ["user", "system"]  # precondition: the first was deferred
+    assert [t["name"] for t in retry["tools"]] == [t["name"] for t in KEPT]  # the kept list, not the registry
+    assert roles(retry) == ["user"]
+    assert BETA not in betas(llm, 1)
+    assert "defer_loading" not in llm.raw_requests[1]
+
+
+def _off_log(endpoint: str) -> str:
+    return (
+        f"Endpoint {endpoint} rejected the mid-conversation tool-changes beta (HTTP 400): deferred tools are off for "
+        "it from now on, so each request declares the conversation's tool list (until restart)"
+    )
+
+
+async def test_the_switch_is_remembered_and_logged_once_naming_the_endpoint(settings, caplog):
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    script = [
+        Reject(400, unknown_beta(BETA)),
+        ([text("1")], "end_turn"),
+        ([text("2")], "end_turn"),
+        ([text("3")], "end_turn"),
+    ]
+    async with ScriptedAnthropic(settings, script) as llm:
+        for _ in range(3):
+            await llm.provider.complete([user("alpha", "t5")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert len(llm.requests) == 4  # one rejected try, then one request per call and none rejected again
+    assert BETA in betas(llm, 0)  # precondition: the first try was deferred
+    assert all(BETA not in betas(llm, n) for n in (1, 2, 3))
+    assert all(roles(r) == ["user"] for r in llm.requests[1:])
+    assert not endpoint_capabilities(settings, "anthropic").tool_changes
+    # the agent asks per turn: it builds no plan for any spelling of the model once the endpoint is off
+    assert [llm.provider.defers_tools(m) for m in (None, SONNET, "claude-sonnet-5-5-20260301")] == [False] * 3
+    assert [s.feature for s in SWITCHES.listed()] == [Feature.TOOL_CHANGES]
+    assert [r.getMessage() for r in caplog.records] == [_off_log("anthropic")]
+
+
+async def test_a_rejected_tool_changes_beta_is_retried_in_list_mode_when_streaming_too(settings):
+    script = [Reject(400, unknown_beta(BETA)), ([text("ok")], "end_turn"), ([text("2")], "end_turn")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        events = []
+        for _ in range(2):
+            events.append(
+                [
+                    e
+                    async for e in llm.provider.stream_turn(
+                        [user("alpha", "t5", "t6")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN
+                    )
+                ]
+            )
+
+    assert BETA in betas(llm, 0) and roles(llm.requests[0]) == ["user", "system"]  # precondition: deferred first
+    assert len(llm.requests) == 3  # the rejected try, its retry, the second turn's single request
+    for n in (1, 2):
+        assert [t["name"] for t in llm.requests[n]["tools"]] == [t["name"] for t in KEPT]
+        assert roles(llm.requests[n]) == ["user"] and BETA not in betas(llm, n)
+    texts = [[e.text for e in turn if e.text] for turn in events]
+    assert texts == [["ok"], ["2"]]  # the text arrived once, from the retry
+
+
+def _listed(settings, *names: str):
+    """`settings` with a compatible endpoint `my-claude` that is listed for tool changes beside `names`."""
+    return settings.model_copy(
+        update={
+            "anthropic_compatible_provider": "my-claude",
+            "anthropic_compatible_base_url": "https://proxy.example/v1",
+            "anthropic_compatible_model": SONNET,
+            "tool_changes_providers": list(names),
+        }
+    )
+
+
+async def test_a_rejection_switches_off_that_endpoint_only(settings):
+    both = _listed(settings, "anthropic", "my-claude")
+    gateway = ScriptedAnthropic(
+        both, [Reject(400, unknown_beta(BETA)), ([text("ok")], "end_turn")], provider="my-claude"
+    )
+    direct = ScriptedAnthropic(both, [([text("ok")], "end_turn")], provider="anthropic")
+    async with gateway, direct:
+        messages = [user("alpha", "t5", "t6")]
+        await gateway.provider.complete(messages, tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+        await direct.provider.complete(messages, tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert BETA in betas(gateway, 0)  # precondition: the listed gateway was first sent deferred
+    assert roles(gateway.requests[1]) == ["user"] and BETA not in betas(gateway, 1)  # and then list mode
+    [request] = direct.requests
+    assert BETA in betas(direct) and [t["name"] for t in request["tools"]] == NAMES  # the other endpoint still defers
+    assert roles(request) == ["user", "system"]
+    assert [(s.endpoint, s.feature) for s in SWITCHES.listed()] == [("my-claude", Feature.TOOL_CHANGES)]
+    assert endpoint_capabilities(both, "anthropic").tool_changes
+    assert not endpoint_capabilities(both, "my-claude").tool_changes
+
+
+OWN_400S = [
+    "tool_addition/tool_removal references unknown tool 'slack__gone'",
+    "Tool 'google__get_message' cannot have both defer_loading=true and cache_control set. "
+    "Tools with defer_loading cannot use prompt caching.",
+]
+
+
+@pytest.mark.parametrize("message", OWN_400S, ids=["unknown tool", "breakpoint on a deferred tool"])
+async def test_our_own_400_fails_the_call_and_does_not_switch_the_feature_off(settings, caplog, message):
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    async with ScriptedAnthropic(settings, [Reject(400, message), ([text("ok")], "end_turn")]) as llm:
+        with pytest.raises(LLMError, match="400"):
+            await llm.provider.complete([user("alpha", "t5")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+        await llm.provider.complete([user("alpha", "t5")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert len(llm.requests) == 2  # no retry of the rejected one
+    assert BETA in betas(llm, 0) and roles(llm.requests[0]) == ["user", "system"]  # precondition: deferred
+    assert BETA in betas(llm, 1) and roles(llm.requests[1]) == ["user", "system"]  # and still deferred afterwards
+    assert endpoint_capabilities(settings, "anthropic").tool_changes
+    assert SWITCHES.listed() == [] and caplog.records == []
+
+
+BINDING = "thinking-binding-controls-2026-08-01"
+COMPACTION = "compact-2026-09-04"
+
+
+@pytest.mark.parametrize(
+    ("rejected", "retry_betas", "log_features"),
+    [
+        ((BETA,), {BINDING}, ["tool-changes"]),
+        ((BINDING,), {BETA}, ["drop-block"]),
+        ((BETA, BINDING), set(), ["drop-block", "tool-changes"]),
+    ],
+    ids=["tool changes only", "binding only", "both in one answer"],
+)
+async def test_each_beta_is_switched_off_on_its_own_and_one_answer_costs_one_retry(
+    settings, caplog, rejected, retry_betas, log_features
+):
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    script = [Reject(400, unknown_beta(*rejected)), ([text("ok")], "end_turn")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        await llm.provider.complete([user("alpha", "t5")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert betas(llm, 0) == {BETA, BINDING}  # precondition: the first try carried both
+    assert len(llm.requests) == 2  # one retry however many betas were named
+    assert betas(llm, 1) - {""} == retry_betas
+    assert ("thinking" in llm.requests[1] and "block_binding" in json.dumps(llm.requests[1]["thinking"])) == (
+        BINDING in retry_betas
+    )
+    assert (roles(llm.requests[1]) == ["user", "system"]) == (BETA in retry_betas)
+    assert sorted(s.feature for s in SWITCHES.listed()) == log_features
+    assert len([r for r in caplog.records]) == len(log_features)  # one line per feature
+
+
+async def test_a_stored_compaction_block_keeps_its_beta_when_tool_changes_are_switched_off(settings):
+    block = {"type": "compaction", "content": "S-UMMARY", "signature": "SIG"}
+    summary = LLMMessage(
+        role=MessageRole.SYSTEM,
+        content="[Previous conversation summary]\nS-UMMARY",
+        raw=[block],
+        wire=f"anthropic:{SONNET}",
+    )
+    script = [Reject(400, unknown_beta(BETA)), ([text("ok")], "end_turn")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        await llm.provider.complete(
+            [summary, LLMMessage(role=MessageRole.ASSISTANT, content="Reply 1"), user("beta", "t5")],
+            tools=KEPT,
+            model=SONNET,
+            system="sys",
+            tool_plan=PLAN,
+        )
+
+    assert {COMPACTION, BETA} <= betas(llm, 0)  # precondition: the block and the deferral went out together
+    assert COMPACTION in betas(llm, 1) and BETA not in betas(llm, 1)
+    assert llm.requests[1]["messages"][0]["content"][0]["type"] == "compaction"
+
+
+async def test_a_rejected_beta_is_handled_inside_the_leaf_and_never_fails_over(settings):
+    from pincer.llm.router import LLMRouter
+
+    class Failover(BaseLLMProvider):
+        calls = 0
+
+        async def complete(self, messages=None, **kwargs):  # type: ignore[override]
+            Failover.calls += 1
+            return LLMResponse(content="from the failover")
+
+        async def close(self) -> None:
+            return None
+
+    configured = settings.model_copy(update={"fallback_providers": ["other"], "anthropic_model": SONNET})
+    script = [Reject(400, unknown_beta(BETA)), ([text("ok")], "end_turn")]
+    async with ScriptedAnthropic(configured, script) as llm:
+        router = LLMRouter.__new__(LLMRouter)
+        router._settings = configured
+        router._pool = {"anthropic": llm.provider, "other": Failover()}
+        router._on_demand = {}
+        assert router.defers_tools() is True  # precondition: the router answers for a deferring primary
+
+        response = await router.complete([user("alpha", "t5")], tools=KEPT, tool_plan=PLAN)
+
+    assert response.content == "ok" and Failover.calls == 0  # the primary answered, on its second try
+    assert len(llm.requests) == 2 and roles(llm.requests[1]) == ["user"]
+    assert router.defers_tools() is False  # and the next turn of the agent builds no plan

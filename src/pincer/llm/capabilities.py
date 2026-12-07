@@ -26,7 +26,9 @@ TOOL_CHANGES_BETA = "inline-tools-2026-09-15"
 # The two message shapes that prove an Anthropic-wire endpoint lacks a beta (deliberately not the bare
 # words: the prefix-check 400 names `block_binding` and `compaction_*` codes name `compaction`)
 _UNKNOWN_BETA = re.compile(r"Unexpected value\(s\) (.+?) for the `anthropic-beta` header")
-_EXTRA_FIELD = re.compile(r"(?:^|[\s.`'\"])(block_binding|compaction): Extra inputs are not permitted")
+_EXTRA_FIELD = re.compile(
+    r"(?:^|[\s.`'\"])(block_binding|compaction|defer_loading|tool_addition): Extra inputs are not permitted"
+)
 # A 404 with one of these body codes says the model or deployment is missing, not the endpoint
 _MISSING_MODEL_CODES = frozenset({"model_not_found", "DeploymentNotFound"})
 _MISSING_ENDPOINT_STATUSES = frozenset({404, 405, 501})
@@ -39,10 +41,23 @@ class Feature(StrEnum):
     RESPONSES_COMPACT = "responses-compact"  # /responses/compact -> the summary model
     SERVER_COMPACTION = "server-compaction"  # Anthropic's compaction beta -> the summary model
     DROP_BLOCK = "drop-block"  # Anthropic's thinking-binding beta -> none
+    TOOL_CHANGES = "tool-changes"  # Anthropic's inline-tools beta (deferred tools) -> the conversation's tool list
 
 
+# The feature each request field stands for, when an endpoint answers "<field>: Extra inputs are not permitted"
+# (the wording for `defer_loading` and `tool_addition` is the same documented family, not yet measured live)
+_FIELD_FEATURES = {
+    "block_binding": Feature.DROP_BLOCK,
+    "compaction": Feature.SERVER_COMPACTION,
+    "defer_loading": Feature.TOOL_CHANGES,
+    "tool_addition": Feature.TOOL_CHANGES,
+}
 # The feature each beta name stands for
-_BETA_FEATURES = {COMPACTION_BETA: Feature.SERVER_COMPACTION, BINDING_BETA: Feature.DROP_BLOCK}
+_BETA_FEATURES = {
+    COMPACTION_BETA: Feature.SERVER_COMPACTION,
+    BINDING_BETA: Feature.DROP_BLOCK,
+    TOOL_CHANGES_BETA: Feature.TOOL_CHANGES,
+}
 # What the process logs once when an endpoint loses a feature, and what doctor lists
 _SWITCHED_OFF_LOG = {
     Feature.RESPONSES_API: "Endpoint %s answered %d on /responses: it has no Responses API, so it uses Chat "
@@ -54,12 +69,15 @@ _SWITCHED_OFF_LOG = {
     "from now on (until restart)",
     Feature.DROP_BLOCK: "Endpoint %s rejected the thinking-binding beta (HTTP %d): drop_block is off for it from "
     "now on (until restart)",
+    Feature.TOOL_CHANGES: "Endpoint %s rejected the mid-conversation tool-changes beta (HTTP %d): deferred tools are "
+    "off for it from now on, so each request declares the conversation's tool list (until restart)",
 }
 _SWITCHED_OFF_LABEL = {
     Feature.RESPONSES_API: "Responses API (HTTP %d) -> Chat Completions",
     Feature.RESPONSES_COMPACT: "/responses/compact (HTTP %d) -> summary model",
     Feature.SERVER_COMPACTION: "server compaction (HTTP %d) -> summary model",
     Feature.DROP_BLOCK: "drop_block (HTTP %d) -> off",
+    Feature.TOOL_CHANGES: "tool changes (HTTP %d) -> list mode",
 }
 
 
@@ -109,8 +127,8 @@ class EndpointCapabilities:
     drop_block: bool
     responses_api: bool = False
     responses_compact: bool = False
-    # Mid-conversation tool changes (`TOOL_CHANGES_BETA`): `anthropic` itself only for now. The compatible
-    # endpoints stay in list mode until a request they reject falls back by itself
+    # Mid-conversation tool changes (`TOOL_CHANGES_BETA`): the endpoints that take betas and are in
+    # `tool_changes_providers` (`anthropic` by default), until one rejects the beta and falls back to the list
     tool_changes: bool = False
 
 
@@ -132,7 +150,9 @@ def endpoint_capabilities(settings: Settings, provider: str) -> EndpointCapabili
         drop_block=takes_betas and not SWITCHES.is_off(provider, Feature.DROP_BLOCK),
         responses_api=responses_api,
         responses_compact=responses_api and not SWITCHES.is_off(provider, Feature.RESPONSES_COMPACT),
-        tool_changes=takes_betas and provider == "anthropic",
+        tool_changes=takes_betas
+        and provider in settings.tool_changes_providers
+        and not SWITCHES.is_off(provider, Feature.TOOL_CHANGES),
     )
 
 
@@ -143,7 +163,9 @@ def unsupported_features(error: BaseException) -> frozenset[Feature]:
     - OpenAI wire: 404, 405 or 501 on `/responses`; 404 on `/responses/compact`; in neither case a 404 whose
       body code names a missing model or deployment (`model_not_found`, `DeploymentNotFound`);
     - Anthropic wire, a 400 whose message is Anthropic's unknown-beta text naming a beta, or
-      `<field>: Extra inputs are not permitted` for `block_binding` or `compaction`.
+      `<field>: Extra inputs are not permitted` for `block_binding`, `compaction`, `defer_loading` or
+      `tool_addition`. Our own 400s about deferred tools (an addition naming an undeclared tool, a breakpoint on a
+      deferred tool) are bugs in a request, not a missing feature, and prove nothing.
     """
     if isinstance(error, openai.APIStatusError):
         if _error_code(error) in _MISSING_MODEL_CODES:
@@ -161,7 +183,7 @@ def unsupported_features(error: BaseException) -> frozenset[Feature]:
             named = re.findall(r"`([^`]+)`", beta.group(1))
             features |= {_BETA_FEATURES[name] for name in named if name in _BETA_FEATURES}
         if (field := _EXTRA_FIELD.search(message)) is not None:
-            features.add(Feature.DROP_BLOCK if field.group(1) == "block_binding" else Feature.SERVER_COMPACTION)
+            features.add(_FIELD_FEATURES[field.group(1)])
         return frozenset(features)
     return frozenset()
 

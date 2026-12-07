@@ -41,18 +41,46 @@ def test_an_explicit_list_replaces_the_default(listed, expected):
     assert {name: endpoint_capabilities(settings, name).server_compaction for name in expected} == expected
 
 
-def test_tool_changes_are_anthropic_itself_for_now_and_follow_the_list_of_endpoints_taking_betas():
+def test_tool_changes_are_anthropic_itself_by_default_and_follow_the_list_of_endpoints_taking_betas():
     settings = _settings(anthropic_compatible_provider="foundry")
 
+    assert settings.tool_changes_providers == ["anthropic"]  # precondition: nothing configured
     assert endpoint_capabilities(settings, "anthropic").tool_changes
     assert endpoint_capabilities(settings, "foundry").drop_block  # precondition: it does take the other betas
-    assert not endpoint_capabilities(settings, "foundry").tool_changes  # but no fallback exists for this one yet
+    assert not endpoint_capabilities(settings, "foundry").tool_changes  # but it is not listed for this one
     assert not endpoint_capabilities(settings, "openai").tool_changes
     unlisted = _settings(server_compaction_providers="none")
     assert not endpoint_capabilities(unlisted, "anthropic").tool_changes  # an operator who lists no betas gets none
 
 
-@pytest.mark.parametrize("field", ["responses_api_providers", "server_compaction_providers"])
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        ("anthropic, foundry", {"anthropic": True, "foundry": True}),
+        ("foundry", {"anthropic": False, "foundry": True}),
+        ("none", {"anthropic": False, "foundry": False}),
+        ([], {"anthropic": False, "foundry": False}),
+    ],
+    ids=["both", "only the compatible one", "none is off", "empty list is off"],
+)
+def test_an_endpoint_is_deferred_when_it_is_listed_and_takes_betas(listed, expected):
+    settings = _settings(anthropic_compatible_provider="foundry", tool_changes_providers=listed)
+
+    assert {name: endpoint_capabilities(settings, name).tool_changes for name in expected} == expected
+
+
+def test_a_listed_endpoint_that_takes_no_betas_is_not_deferred():
+    settings = _settings(
+        anthropic_compatible_provider="foundry",
+        tool_changes_providers="anthropic, foundry",
+        server_compaction_providers="anthropic",
+    )
+
+    assert settings.tool_changes_providers == ["anthropic", "foundry"]  # precondition: it is listed
+    assert not endpoint_capabilities(settings, "foundry").tool_changes
+
+
+@pytest.mark.parametrize("field", ["responses_api_providers", "server_compaction_providers", "tool_changes_providers"])
 @pytest.mark.parametrize(
     ("given", "parsed"),
     [

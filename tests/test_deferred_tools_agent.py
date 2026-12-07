@@ -612,3 +612,56 @@ async def test_a_provider_double_that_answers_with_a_mock_is_not_taken_for_one_t
 
     assert "tool_plan" not in llm.complete.call_args.kwargs
     assert [t["name"] for t in llm.complete.call_args.kwargs["tools"]] == [DEFAULT_TOOL, "t5", "t6", MEMORY_TOOL]
+
+
+# ── an endpoint that rejects the beta (slice 9): the conversation goes on with its list ──────────────────────────
+
+
+def _reject_beta():
+    from anthropic_sse import Reject
+
+    return Reject(400, f"Unexpected value(s) `{BETA}` for the `anthropic-beta` header. Please consult our docs.")
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
+async def test_a_conversation_that_started_deferred_continues_in_list_mode_when_the_endpoint_rejects_the_beta(
+    deferred_settings, session_manager, cost_tracker, streaming
+):
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(deferred_settings, [_reject_beta(), *_replies(2)])
+    async with llm:
+        agent = _agent(deferred_settings, llm, session_manager, cost_tracker)
+        for words in ("alpha", "beta"):
+            if streaming:
+                [c async for c in agent.handle_message_stream("user1", "test", words, memory=False)]
+            else:
+                await _turns(agent, words)
+
+    rejected, retry, second = llm.requests
+    assert BETA in _betas(llm, 0) and _declared(rejected) == NAMES  # precondition: the first try was deferred
+    assert _roles(rejected) == ["user", "system"]
+    # the retry of the same turn and the next turn send the conversation's list, appended to, and no addition
+    assert _declared(retry) == [DEFAULT_TOOL, "t5", "t6", MEMORY_TOOL]
+    assert _declared(second) == [*_declared(retry), "t8", "t2"]
+    assert _deferred(retry) == _deferred(second) == []
+    assert _roles(retry) == ["user"] and _roles(second) == ["user", "assistant", "user"]
+    assert BETA not in _betas(llm, 1) and BETA not in _betas(llm, 2)
+    assert "defer_loading" not in llm.raw_requests[1] + llm.raw_requests[2]
+    # the next turn's prompt follows the tools it sends again, not the whole registry
+    assert "google__" in _system(rejected) and "google__" not in _system(second)
+    session = await session_manager.get_or_create("user1", "test")
+    assert [m.tool_additions for m in session.messages if m.role == MessageRole.USER] == [["t5", "t6"], ["t8", "t2"]]
+
+
+async def test_a_skill_loaded_in_the_turn_that_fell_back_adds_its_tools_to_the_list(
+    deferred_settings, session_manager, cost_tracker
+):
+    replies = [_reject_beta(), _load(), *_replies(1)]
+    llm = await _skill_turn(deferred_settings, session_manager, cost_tracker, replies=replies)
+
+    rejected, retry, after = llm.requests
+    assert _roles(rejected) == ["user", "system"] and BETA in _betas(llm, 0)  # precondition: deferred first
+    assert _roles(retry) == ["user"]
+    assert _declared(after)[: len(_declared(retry))] == _declared(retry)
+    assert {"t9", "t3"} <= set(_declared(after)) - set(_declared(retry))  # the skill's tools joined the list
+    assert "system" not in _roles(after) and BETA not in _betas(llm, 2)
