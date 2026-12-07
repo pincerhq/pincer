@@ -178,18 +178,18 @@ API access. See [REST API → Authentication](rest-api.md#authentication).
 | Command | Description |
 |---------|-------------|
 | `pincer identity list` | Identities with status (active/inactive), source (config/cli/auto), email, channels, whether a password is set, and the masked API key |
-| `pincer identity create <name> [password] [--api-key \| --no-password] [--channel CH:ID …] [--email EMAIL] [--display-name NAME] [--timezone TZ]` | Create an identity with its channels and what it signs in with: a password (prompted for, hidden and confirmed, when omitted), `--api-key` (printed once), or `--no-password` (chat only; needs a `--channel`). Names are letters, digits and underscores; `me` and names starting with `usr_` are reserved |
+| `pincer identity create <name> [password] [--api-key \| --no-password] [--channel CH:ID …] [--email EMAIL] [--display-name NAME] [--timezone TZ]` | Create an identity with its channels and what it signs in with: a password (generated when omitted), `--api-key`, or `--no-password` (chat only; needs a `--channel`). The password or key is delivered as described below. Names are letters, digits and underscores; `me` and names starting with `usr_` are reserved |
 | `pincer identity add-channel <name> <channel> <id>` | Link a channel id. Telegram ids must be numeric; a WhatsApp phone is swapped for its LID on the first message. A channel id that belongs to another identity is refused |
 | `pincer identity remove-channel <name> <channel> <id>` | Unlink a channel id |
 | `pincer identity set <name> [--display-name] [--email] [--timezone] [--preferred-channel] [--add-phone +E164 …] [--remove-phone +E164 …]` | Set profile fields and confirmed phones |
 | `pincer identity deactivate <name>` | Switch an identity off without deleting it: its messages are handled as a guest's, its phones no longer identify it on calls, it gets no proactive messages, and it cannot sign in. Its sessions end; its password and API key are kept. A running app sees it at once |
 | `pincer identity activate <name>` | Switch it back on |
-| `pincer identity set-password <name> [password]` | Reset a password, or give one to an identity that has none (8–256 characters). Prompts, hidden and confirmed, when the password is omitted — which keeps it out of the shell history. Signs the identity out everywhere |
-| `pincer identity api-key <name> [--force]` | Generate an API key (`pnc_…`) and print it once; afterwards only a masked form is shown. `--force` replaces an existing key, which stops working immediately |
+| `pincer identity set-password <name> [password]` | Reset a password, or give one to an identity that has none (8–256 characters). Generates one when the password is omitted — which keeps it out of the shell history — and delivers it as described below. Signs the identity out everywhere |
+| `pincer identity api-key <name> [--force]` | Generate an API key (`pnc_…`) and deliver it once, as described below; afterwards only a masked form is shown. `--force` replaces an existing key, which stops working immediately |
 | `pincer identity revoke <name>` | Remove the identity's password and API key and end its sessions. The identity, its channels and its history stay |
 
 ```bash
-pincer identity create alice --email alice@example.com   # prompts for the password; sign in as "alice" or the email
+pincer identity create alice --email alice@example.com   # generates a password and emails it; sign in as "alice" or the email
 pincer identity api-key alice                            # for the web chat widget / scripts
 pincer identity create widget --api-key                  # a key-only identity
 pincer identity create bob --no-password --channel telegram:123456 --channel whatsapp:+4915100000001
@@ -199,6 +199,21 @@ pincer identity deactivate bob                           # bob's next message is
 
 A forgotten password is reset with `set-password`. An email signs in for one
 identity only: `create` refuses an email that already belongs to another.
+
+**Delivering credentials.** A new password or API key (`create`,
+`set-password`, `api-key`) is emailed with the username to the identity's
+email: through SMTP when `PINCER_EMAIL_SMTP_HOST`, `PINCER_EMAIL_USERNAME` and
+`PINCER_EMAIL_PASSWORD` are set, otherwise through Gmail when the Google
+Workspace integration is connected. A failed SMTP send does not retry over
+Gmail; if only some of the three are set, the CLI names the missing ones and
+does not use SMTP. When the identity has no email, no mail is configured, or
+the send fails, the CLI asks whether to show the username and secret in the
+console (default no); a password you typed yourself is not offered back.
+`--email` must be one bare address (`alice@example.com`); lists and display
+names are refused. When a new secret is neither emailed nor shown, including
+without a terminal to answer on (a script, `docker compose exec -T`), the
+identity and the change are kept, stderr says how to issue another
+(`set-password` or `api-key --force`), and the command exits with code 3.
 
 These commands work in every `PINCER_IDENTITY_MANAGEMENT` mode (see
 [Identities](#identities)), and what they make is a `cli` identity, which no

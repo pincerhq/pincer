@@ -9,11 +9,14 @@ from argon2 import PasswordHasher
 from rich.console import Console
 from typer.testing import CliRunner
 
+from pincer.cli import _credential_delivery as delivery
 from pincer.cli import identity as identity_cli
+from pincer.cli._credential_delivery import UNDELIVERED_EXIT
 from pincer.cli.main import app
 from pincer.config import get_settings_relaxed
 from pincer.db.engine import dispose_engines, get_database_url
 from pincer.security import credentials
+from pincer.services import mail
 from pincer.services.auth import build_auth_service
 from pincer.services.identity import IdentityService
 
@@ -33,14 +36,45 @@ def _scratch_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(credentials, "_hasher", PasswordHasher(time_cost=1, memory_cost=8, parallelism=1))
     # A fixed size, so rich neither wraps messages nor truncates table cells, whatever the worker's terminal state.
     # Both dimensions are needed: with only a width, rich still falls back to 80 columns on a dumb terminal.
-    monkeypatch.setattr(identity_cli, "console", Console(width=200, height=50))
+    console = Console(width=200, height=50)
+    monkeypatch.setattr(identity_cli, "console", console)
+    monkeypatch.setattr(delivery, "console", console)
+    # No mail unless a test asks for the mailbox: whatever the developer's env configures is never used.
+    for var in map(mail.smtp_env, mail.SMTP_FIELDS):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(mail, "outgoing_mail", lambda settings: None)
     get_settings_relaxed.cache_clear()
     yield
     get_settings_relaxed.cache_clear()
 
 
-def _run(*args: str, input: str | None = None):
+class Mailbox(list[tuple[str, str, str]]):
+    """The (to, subject, body) of every email the CLI sent."""
+
+    def secret(self, label: str) -> str:
+        """The `<label>: <secret>` line of the last email."""
+        return _shown(self[-1][2], label)
+
+
+@pytest.fixture
+def mailbox(monkeypatch: pytest.MonkeyPatch) -> Mailbox:
+    sent = Mailbox()
+
+    async def send(to: str, subject: str, body: str) -> None:
+        sent.append((to, subject, body))
+
+    monkeypatch.setattr(mail, "outgoing_mail", lambda settings: mail.MailTransport("SMTP", send))
+    return sent
+
+
+def _run(*args: str, input: str | None = "n\n"):
+    """Run `pincer identity ...`; by default it answers no when asked to show a secret in the console."""
     return runner.invoke(app, ["identity", *args], input=input)
+
+
+def _shown(output: str, label: str) -> str:
+    """The secret printed as `<label>: <secret>`."""
+    return next(line.split(": ", 1)[1] for line in output.splitlines() if line.startswith(f"{label}: "))
 
 
 async def _login(name: str, password: str):
@@ -50,11 +84,17 @@ async def _login(name: str, password: str):
         await dispose_engines()
 
 
-def test_create_with_a_password_then_sign_in(tmp_path: Path) -> None:
+def test_create_with_a_password_then_sign_in(tmp_path: Path, mailbox: Mailbox) -> None:
     created = _run("create", "tamias", PASSWORD, "--email", "tamias@example.com", "--display-name", "Tamias")
     assert created.exit_code == 0, created.output
     assert "Created identity 'tamias'" in created.output
+    assert "emailed to tamias@example.com via SMTP" in created.output
+    assert PASSWORD not in created.output
     assert "set-password" not in created.output  # nothing left to do
+    to, _subject, body = mailbox[0]
+    assert to == "tamias@example.com"
+    assert "Username: tamias" in body
+    assert mailbox.secret("Password") == PASSWORD
 
     import asyncio
 
@@ -62,26 +102,120 @@ def test_create_with_a_password_then_sign_in(tmp_path: Path) -> None:
     assert asyncio.run(_login("tamias@example.com", PASSWORD)).pincer_user_id == "tamias"
 
 
-def test_create_prompts_hidden_and_confirms_when_the_password_is_omitted() -> None:
-    mismatch = _run("create", "tamias", input="first password\nsecond password\n")
-    assert mismatch.exit_code != 0
-    assert "tamias" not in _run("list").output
-
-    result = _run("create", "tamias", input=f"{PASSWORD}\n{PASSWORD}\n")
-    assert result.exit_code == 0, result.output
-    assert PASSWORD not in result.output  # hidden input is not echoed
-
+def test_create_generates_a_password_when_it_is_omitted(mailbox: Mailbox) -> None:
     import asyncio
 
-    assert asyncio.run(_login("tamias", PASSWORD)).pincer_user_id == "tamias"
+    result = _run("create", "tamias", "--email", "tamias@example.com")
+    assert result.exit_code == 0, result.output
+    password = mailbox.secret("Password")
+    assert len(password) >= credentials.MIN_PASSWORD_LENGTH
+    assert password not in result.output
+    assert asyncio.run(_login("tamias", password)).pincer_user_id == "tamias"
+
+    assert _run("create", "other", "--email", "other@example.com").exit_code == 0
+    assert mailbox.secret("Password") != password
+
+
+def test_without_an_email_the_secret_is_shown_only_when_asked() -> None:
+    import asyncio
+
+    declined = _run("create", "tamias")
+    assert declined.exit_code == UNDELIVERED_EXIT, declined.output
+    assert "has no email" in declined.output
+    assert "Password: " not in declined.output
+    assert "neither emailed nor shown" in declined.stderr
+    assert "pincer identity set-password tamias" in declined.stderr
+    assert "tamias" in _run("list").output  # declining keeps the identity
+
+    shown = _run("create", "other", input="y\n")
+    assert shown.exit_code == 0, shown.output
+    assert "Username: other" in shown.output
+    assert "not shown again" in shown.output
+    assert asyncio.run(_login("other", _shown(shown.output, "Password"))).pincer_user_id == "other"
+
+
+def test_enter_alone_does_not_show_the_secret() -> None:
+    result = _run("create", "widget", "--api-key", input="\n")
+    assert result.exit_code == UNDELIVERED_EXIT, result.output
+    assert "Show the username and API key in the console? [y/N]" in result.output
+    assert "pnc_" not in result.stdout
+    assert "pincer identity api-key widget --force" in result.stderr
+
+
+def test_without_a_terminal_nothing_is_shown_and_the_exit_code_says_so() -> None:
+    """A script has nobody to answer the prompt: the identity is made, nothing is shown, and the exit code tells."""
+    created = _run("create", "widget", "--api-key", input=None)
+    assert created.exit_code == UNDELIVERED_EXIT, created.output
+    assert "No answer, so nothing is shown" in created.output
+    assert "pnc_" not in created.stdout
+    assert "To issue another, run: pincer identity api-key widget --force" in created.stderr
+    assert "widget" in _run("list").output
+
+    reset = _run("set-password", "widget", input=None)
+    assert reset.exit_code == UNDELIVERED_EXIT, reset.output
+    assert "Password: " not in reset.stdout
+
+
+def test_a_password_the_admin_typed_is_not_offered_back() -> None:
+    """The admin knows it: no prompt, no "not shown", and the command succeeds."""
+    created = _run("create", "tamias", PASSWORD, input=None)
+    assert created.exit_code == 0, created.output
+    assert "Show the username" not in created.output
+    assert "Pass the password you set on to 'tamias' yourself" in created.output
+    assert PASSWORD not in created.output
+
+    reset = _run("set-password", "tamias", PASSWORD, input=None)
+    assert reset.exit_code == 0, reset.output
+    assert "Show the username" not in reset.output
+
+
+def test_without_mail_configured_the_secret_is_offered_in_the_console() -> None:
+    result = _run("create", "tamias", "--email", "tamias@example.com", input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "No mail is configured" in result.output
+    assert _shown(result.output, "Username") == "tamias"
+
+
+def test_a_failed_send_falls_back_to_the_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def broken(to: str, subject: str, body: str) -> None:
+        raise ConnectionError("(550, 'bad [smtp.example.com]')")
+
+    monkeypatch.setattr(mail, "outgoing_mail", lambda settings: mail.MailTransport("SMTP", broken))
+    result = _run("create", "tamias", "--email", "tamias@example.com", input="y\n")
+    assert result.exit_code == 0, result.output
+    assert (
+        "Could not email the credentials to tamias@example.com via SMTP: (550, 'bad [smtp.example.com]')"
+        in result.output
+    )
+    assert len(_shown(result.output, "Password")) >= credentials.MIN_PASSWORD_LENGTH
+
+    declined = _run("set-password", "tamias")
+    assert declined.exit_code == UNDELIVERED_EXIT, declined.output
+    assert "Password: " not in declined.stdout
+    assert "To issue another, run: pincer identity set-password tamias" in declined.stderr
+
+
+@pytest.mark.parametrize("bad", ["a@x.com,evil@y.com", "Alice <a@x.com>", "a@x.com evil@y.com", "not-an-email"])
+def test_an_email_must_be_one_bare_address(bad: str) -> None:
+    """Credentials go to it: a list would send a new password to several people."""
+    created = _run("create", "carol", PASSWORD, "--email", bad)
+    assert created.exit_code == 1
+    assert "is not a single email address" in created.output
+    assert "carol" not in _run("list").output
+
+    _run("create", "dave", PASSWORD)
+    updated = _run("set", "dave", "--email", bad)
+    assert updated.exit_code == 1
+    assert "is not a single email address" in updated.output
 
 
 def test_create_with_an_api_key_prints_a_key_that_works() -> None:
     import asyncio
 
-    created = _run("create", "widget", "--api-key")
+    created = _run("create", "widget", "--api-key", input="y\n")
     assert created.exit_code == 0, created.output
-    key = next(line for line in created.output.splitlines() if line.startswith("pnc_"))
+    key = _shown(created.output, "API key")
+    assert key.startswith("pnc_")
     assert "not shown again" in created.output
 
     async def who() -> tuple[str, str]:
@@ -116,7 +250,7 @@ def test_a_created_identity_survives_the_startup_pruning(tmp_path: Path) -> None
     import asyncio
 
     assert _run("create", "tamias", PASSWORD).exit_code == 0
-    assert _run("create", "widget", "--api-key").exit_code == 0
+    assert _run("create", "widget", "--api-key", input="y\n").exit_code == 0
 
     async def restart() -> list[str]:
         try:
@@ -154,21 +288,21 @@ def test_a_config_identity_that_can_sign_in_survives_the_startup_pruning(tmp_pat
     assert asyncio.run(_login("with_password", PASSWORD)).pincer_user_id == "with_password"
 
 
-def test_set_password_resets_and_prompts_hidden_when_omitted() -> None:
-    _run("create", "tamias", PASSWORD)
+def test_set_password_generates_one_when_omitted_and_emails_it(mailbox: Mailbox) -> None:
+    _run("create", "tamias", PASSWORD, "--email", "tamias@example.com")
 
-    mismatch = _run("set-password", "tamias", input="first password\nsecond password\n")
-    assert mismatch.exit_code != 0
-
-    result = _run("set-password", "tamias", input="a brand new password\na brand new password\n")
+    result = _run("set-password", "tamias")
     assert result.exit_code == 0, result.output
-    assert "a brand new password" not in result.output  # hidden input is not echoed
+    new_password = mailbox.secret("Password")
+    assert new_password != PASSWORD
+    assert new_password not in result.output
+    assert mailbox[-1][0] == "tamias@example.com"
 
     import asyncio
 
     from pincer.services.auth import InvalidCredentialsError
 
-    assert asyncio.run(_login("tamias", "a brand new password")).pincer_user_id == "tamias"
+    assert asyncio.run(_login("tamias", new_password)).pincer_user_id == "tamias"
     with pytest.raises(InvalidCredentialsError):
         asyncio.run(_login("tamias", PASSWORD))
 
@@ -213,9 +347,9 @@ def test_create_refuses_a_duplicate_and_a_bad_email() -> None:
 def test_api_key_is_printed_once_and_replaced_only_with_force() -> None:
     _run("create", "widget", PASSWORD)
 
-    first = _run("api-key", "widget")
+    first = _run("api-key", "widget", input="y\n")
     assert first.exit_code == 0, first.output
-    key = next(line for line in first.output.splitlines() if line.startswith("pnc_"))
+    key = _shown(first.output, "API key")
     assert "not shown again" in first.output
 
     again = _run("api-key", "widget")
@@ -224,14 +358,26 @@ def test_api_key_is_printed_once_and_replaced_only_with_force() -> None:
     assert key not in again.output
     assert key[-4:] in again.output  # the masked form says which key is meant
 
-    forced = _run("api-key", "widget", "--force")
+    forced = _run("api-key", "widget", "--force", input="y\n")
     assert forced.exit_code == 0
-    replacement = next(line for line in forced.output.splitlines() if line.startswith("pnc_"))
+    replacement = _shown(forced.output, "API key")
     assert replacement != key
 
     unknown = _run("api-key", "ghost")
     assert unknown.exit_code == 1
     assert "pincer identity create ghost --api-key" in unknown.output
+
+
+def test_api_key_is_emailed_to_the_identity(mailbox: Mailbox) -> None:
+    _run("create", "widget", PASSWORD, "--email", "widget@example.com")
+
+    result = _run("api-key", "widget")
+    assert result.exit_code == 0, result.output
+    key = mailbox.secret("API key")
+    assert key.startswith("pnc_")
+    assert key not in result.output
+    assert mailbox[-1][0] == "widget@example.com"
+    assert "Username and API key emailed to widget@example.com via SMTP" in result.output
 
 
 def test_list_shows_who_can_sign_in_without_showing_secrets(tmp_path: Path) -> None:
@@ -240,8 +386,7 @@ def test_list_shows_who_can_sign_in_without_showing_secrets(tmp_path: Path) -> N
     assert "No identities" in empty.output
 
     _run("create", "tamias", PASSWORD, "--email", "tamias@example.com")
-    key_output = _run("create", "widget", "--api-key").output
-    key = next(line for line in key_output.splitlines() if line.startswith("pnc_"))
+    key = _shown(_run("create", "widget", "--api-key", input="y\n").output, "API key")
 
     listed = _run("list")
     assert listed.exit_code == 0
