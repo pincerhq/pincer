@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from pincer.core.approval import ApprovalOutcome, approval_tool_message, as_outcome
 from pincer.mcp.calendar_alias import CALENDAR_TODAY, DESCRIPTION, MCP_TOOL_CONTEXT, CalendarTodayAlias
 from pincer.mcp.config import missing_export_log_level
+from pincer.mcp.schema_tool import InvalidToolSchema, add_schema_tool
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
     from pincer.mcp.security import MCPSecurityGate
-    from pincer.tools.registry import ToolRegistry
+    from pincer.tools.registry import ToolDef, ToolRegistry
 
 logger = logging.getLogger("pincer.mcp.exporter")
 
@@ -86,7 +87,8 @@ class PincerToolExporter:
             if pincer_name == CALENDAR_TODAY and pincer_name not in registered_tools:
                 self._register_calendar_today(server)
                 continue
-            if pincer_name not in registered_tools:
+            tool_def = self._registry.get(pincer_name)
+            if tool_def is None:
                 logger.log(
                     missing_export_log_level(pincer_name),
                     "MCP export: tool '%s' not in registry — skipping",
@@ -101,8 +103,13 @@ class PincerToolExporter:
                 # MCP client crosses a trust boundary and must not inherit it.
                 or self._registry.declares_approval(pincer_name)
             )
-            self._wrap_tool(server, pincer_name, mcp_name, needs_approval)
-            self._registered.append(mcp_name)
+            try:
+                registered = self._wrap_tool(server, pincer_name, mcp_name, needs_approval, tool_def)
+            except InvalidToolSchema as exc:
+                logger.error("MCP export: skipping tool '%s': %s", pincer_name, exc)
+                continue
+            if registered:
+                self._registered.append(mcp_name)
 
         # pincer_ask_user is always exposed
         self._register_ask_user(server)
@@ -126,8 +133,12 @@ class PincerToolExporter:
         pincer_name: str,
         mcp_name: str,
         needs_approval: bool,
-    ) -> None:
-        """Create an async handler for *pincer_name* and register it on *server*."""
+        tool_def: ToolDef,
+    ) -> bool:
+        """Register an async handler for *pincer_name* that advertises its registry schema.
+
+        Returns False if *server* already has a tool called *mcp_name*.
+        """
         registry = self._registry
         approval_cb = self._approval_callback
 
@@ -149,12 +160,7 @@ class PincerToolExporter:
             return await self._guarded(pincer_name, mcp_name, lambda: _call(kwargs))
 
         _handler.__name__ = mcp_name
-        _handler.__doc__ = (
-            self._registry._tools[pincer_name].description  # noqa: SLF001
-            if pincer_name in self._registry._tools  # noqa: SLF001
-            else mcp_name
-        )
-        server.add_tool(_handler, name=mcp_name)
+        return add_schema_tool(server, _handler, name=mcp_name, tool=tool_def)
 
     def _register_calendar_today(self, server: MCPServer) -> None:
         """The MCP-only ``pincer_calendar_today`` alias (read-only, no approval)."""

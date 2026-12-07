@@ -63,6 +63,10 @@ class ToolRegistry:
         """Return names of all registered tools."""
         return list(self._tools.keys())
 
+    def get(self, name: str) -> ToolDef | None:
+        """The definition registered as *name*, or None."""
+        return self._tools.get(name)
+
     def register(
         self,
         name: str,
@@ -180,6 +184,8 @@ class ToolRegistry:
         for param_name, param in sig.parameters.items():
             if param_name in ("self", "cls", "context"):
                 continue
+            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                continue  # *args / **kwargs name no argument the caller could send
             param_type = hints.get(param_name, str)
             json_type = _TYPE_MAP.get(param_type, "string")
             properties[param_name] = {"type": json_type}

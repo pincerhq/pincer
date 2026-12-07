@@ -107,3 +107,50 @@ class FakeClientSession:
 
     async def send_ping(self) -> None:
         return None
+
+
+# ── Tools served through a real MCPServer ─────────────────────────────────────
+
+ECHO_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "message": {"type": "string", "description": "Text to echo"},
+        "count": {"type": "integer", "description": "Repeat count"},
+        "tags": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["message"],
+}
+
+
+def register_recording_tool(
+    registry: Any,
+    name: str,
+    *,
+    schema: dict[str, Any] = ECHO_SCHEMA,
+    require_approval: bool = False,
+) -> list[dict[str, Any]]:
+    """Register *name* on *registry* with *schema*; returns the list its calls' kwargs are appended to.
+
+    The tool answers with its arguments as sorted JSON.
+    """
+    import json
+
+    calls: list[dict[str, Any]] = []
+
+    async def _tool(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return json.dumps(kwargs, sort_keys=True)
+
+    registry.register(
+        name=name,
+        description=f"Recording tool {name}",
+        handler=_tool,
+        parameters=schema,
+        require_approval=require_approval,
+    )
+    return calls
+
+
+def served_text(result: Any) -> str:
+    """The text blocks of a `CallToolResult`, joined by newlines."""
+    return "\n".join(getattr(block, "text", "") for block in result.content)

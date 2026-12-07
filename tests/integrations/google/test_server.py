@@ -4,7 +4,11 @@ Tests for Google Workspace tool registration and server setup.
 
 from __future__ import annotations
 
+import json
+import logging
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from pincer.integrations.google import get_google_factory, register_all_tools
 from pincer.tools.registry import ToolRegistry
@@ -144,3 +148,70 @@ def test_get_google_factory_returns_factory_when_configured(tmp_path):
 
         factory = get_google_factory()
         assert factory is not None
+
+
+# ── _build_server: what MCP clients are served (#466) ─────────────────────────
+
+
+def _google_auth():
+    from pincer.integrations.google.auth import SERVICE_SCOPES, GoogleAuth
+
+    auth = MagicMock(spec=GoogleAuth)
+    auth.services = list(SERVICE_SCOPES)
+    return auth
+
+
+async def test_build_server_advertises_registry_schemas():
+    pytest.importorskip("mcp")
+    from pincer.integrations.google.server import _build_server
+    from pincer.integrations.google.service_factory import GoogleServiceFactory
+
+    auth = _google_auth()
+    registry = ToolRegistry()
+    register_all_tools(registry, GoogleServiceFactory(auth))
+
+    served = {t.name: t.input_schema for t in await _build_server(auth).list_tools()}
+    assert served == {name: tool.parameters for name, tool in registry._tools.items()}
+
+
+async def test_build_server_call_with_real_arguments_reaches_handler(monkeypatch):
+    pytest.importorskip("mcp")
+    from mcp import Client
+    from mcp_fakes import register_recording_tool, served_text
+
+    from pincer.integrations.google.server import _build_server
+
+    recorded: list[list[dict]] = []
+
+    def _register_one(registry, _factory):
+        recorded.append(register_recording_tool(registry, "google__fake_echo"))
+        return 1
+
+    monkeypatch.setattr("pincer.integrations.google.register_all_tools", _register_one)
+    async with Client(_build_server(_google_auth())) as client:
+        [tool] = (await client.list_tools()).tools
+        result = await client.call_tool("google__fake_echo", {"message": "hi", "tags": '["a"]'})
+
+    assert tool.name == "google__fake_echo"
+    assert json.loads(served_text(result)) == {"message": "hi", "tags": ["a"]}
+    assert recorded[0] == [{"message": "hi", "tags": ["a"]}]
+
+
+async def test_build_server_skips_a_tool_whose_schema_cannot_be_served(monkeypatch, caplog):
+    pytest.importorskip("mcp")
+    from mcp_fakes import register_recording_tool
+
+    from pincer.integrations.google.server import _build_server
+
+    def _register_two(registry, _factory):
+        register_recording_tool(registry, "google__broken", schema={"type": "array"})
+        register_recording_tool(registry, "google__fake_echo")
+        return 2
+
+    monkeypatch.setattr("pincer.integrations.google.register_all_tools", _register_two)
+    with caplog.at_level(logging.INFO, logger="pincer.integrations.google.server"):
+        server = _build_server(_google_auth())
+
+    assert [t.name for t in await server.list_tools()] == ["google__fake_echo"]
+    assert "skipping tool 'google__broken'" in caplog.text
+    assert "1 of 2 tools registered" in caplog.text
