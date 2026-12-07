@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
     from pincer.mcp.security import MCPSecurityGate
-    from pincer.tools.registry import ToolRegistry
+    from pincer.tools.registry import ToolDef, ToolRegistry
 
 logger = logging.getLogger("pincer.mcp.exporter")
 
@@ -101,8 +101,14 @@ class PincerToolExporter:
                 # MCP client crosses a trust boundary and must not inherit it.
                 or self._registry.declares_approval(pincer_name)
             )
-            self._wrap_tool(server, pincer_name, mcp_name, needs_approval)
-            self._registered.append(mcp_name)
+            tool_def = self._registry._tools[pincer_name]  # noqa: SLF001 — membership checked above
+            try:
+                registered = self._wrap_tool(server, pincer_name, mcp_name, needs_approval, tool_def)
+            except Exception:
+                logger.exception("MCP export: tool '%s' could not be registered — skipping", pincer_name)
+                continue
+            if registered:
+                self._registered.append(mcp_name)
 
         # pincer_ask_user is always exposed
         self._register_ask_user(server)
@@ -126,8 +132,12 @@ class PincerToolExporter:
         pincer_name: str,
         mcp_name: str,
         needs_approval: bool,
-    ) -> None:
-        """Create an async handler for *pincer_name* and register it on *server*."""
+        tool_def: ToolDef,
+    ) -> bool:
+        """Register an async handler for *pincer_name* that advertises its registry schema.
+
+        Returns False if *server* already has a tool called *mcp_name*.
+        """
         registry = self._registry
         approval_cb = self._approval_callback
 
@@ -148,13 +158,10 @@ class PincerToolExporter:
         async def _handler(**kwargs: Any) -> str:
             return await self._guarded(pincer_name, mcp_name, lambda: _call(kwargs))
 
+        from pincer.mcp.schema_tool import add_schema_tool  # needs the optional `mcp` package
+
         _handler.__name__ = mcp_name
-        _handler.__doc__ = (
-            self._registry._tools[pincer_name].description  # noqa: SLF001
-            if pincer_name in self._registry._tools  # noqa: SLF001
-            else mcp_name
-        )
-        server.add_tool(_handler, name=mcp_name)
+        return add_schema_tool(server, _handler, name=mcp_name, tool=tool_def)
 
     def _register_calendar_today(self, server: MCPServer) -> None:
         """The MCP-only ``pincer_calendar_today`` alias (read-only, no approval)."""

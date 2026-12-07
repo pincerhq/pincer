@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+import json
+from unittest.mock import AsyncMock
 
 import pytest
 
-from pincer.core.approval import ApprovalOutcome
-from pincer.mcp.exporter import PincerToolExporter
+pytest.importorskip("mcp", reason="mcp package not installed")
+
+from mcp import Client  # noqa: E402
+from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp_fakes import register_recording_tool, served_text  # noqa: E402
+
+from pincer.core.approval import ApprovalOutcome  # noqa: E402
+from pincer.mcp.exporter import PincerToolExporter  # noqa: E402
+from pincer.tools.registry import ToolRegistry  # noqa: E402
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
 def _make_registry(tool_names: list[str] | None = None):
-    from pincer.tools.registry import ToolRegistry
-
     reg = ToolRegistry()
     for name in tool_names or []:
 
@@ -30,15 +36,17 @@ def _make_registry(tool_names: list[str] | None = None):
 
 
 def _make_fmcp():
-    """Return a mock FastMCP that records add_tool calls."""
-    fmcp = MagicMock()
-    fmcp._registered: list[tuple] = []
+    """Return a real MCPServer whose ``_registered`` lists every (name, fn) passed to add_tool."""
+    server = MCPServer("test")
+    server._registered = []
+    add_tool = server.add_tool
 
     def _add_tool(fn, name=None, **kwargs):
-        fmcp._registered.append((name or fn.__name__, fn))
+        server._registered.append((name or fn.__name__, fn))
+        add_tool(fn, name=name, **kwargs)
 
-    fmcp.add_tool.side_effect = _add_tool
-    return fmcp
+    server.add_tool = _add_tool
+    return server
 
 
 # ── export_to ─────────────────────────────────────────────────────────────────
@@ -249,3 +257,97 @@ async def test_ask_user_callback_exception_returns_error():
     handler = next(fn for name, fn in fmcp._registered if name == "pincer_ask_user")
     result = await handler(question="Hello?")
     assert "[Error" in result
+
+
+# ── What MCP clients are served (#466) ────────────────────────────────────────
+
+
+def _served_echo(*, require_approval: bool = False, approval_callback=None):
+    """A real MCPServer exporting the recording tool ``echo``; returns (server, calls)."""
+    reg = ToolRegistry()
+    calls = register_recording_tool(reg, "echo", require_approval=require_approval)
+    server = MCPServer("test")
+    PincerToolExporter(reg, expose_tools=["echo"], approval_callback=approval_callback).export_to(server)
+    return server, calls
+
+
+async def test_client_sees_registry_schema_and_calls_with_real_arguments():
+    from mcp_fakes import ECHO_SCHEMA
+
+    server, calls = _served_echo()
+    async with Client(server) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        assert tools["pincer_echo"].input_schema == ECHO_SCHEMA
+        assert tools["pincer_echo"].description == "Recording tool echo"
+
+        result = await client.call_tool("pincer_echo", {"message": "hi"})
+
+    assert not result.is_error
+    assert json.loads(served_text(result)) == {"message": "hi"}
+    assert calls == [{"message": "hi"}]  # an omitted optional argument is not invented
+
+
+async def test_array_argument_sent_as_json_text_is_decoded():
+    server, calls = _served_echo()
+    async with Client(server) as client:
+        result = await client.call_tool("pincer_echo", {"message": "hi", "tags": '["a", "b"]'})
+
+    assert not result.is_error
+    assert calls == [{"message": "hi", "tags": ["a", "b"]}]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({}, "'message' is a required property"),
+        ({"message": 5}, "message: 5 is not of type 'string'"),
+        ({"message": "hi", "tags": "not json"}, "tags: 'not json' is not of type 'array'"),
+    ],
+)
+async def test_arguments_not_matching_the_schema_are_rejected(arguments, expected):
+    server, calls = _served_echo()
+    async with Client(server) as client:
+        result = await client.call_tool("pincer_echo", arguments)
+
+    assert result.is_error
+    assert expected in served_text(result)
+    assert calls == []
+
+
+async def test_approval_tool_prompts_with_real_arguments():
+    approval_cb = AsyncMock(return_value=True)
+    server, calls = _served_echo(require_approval=True, approval_callback=approval_cb)
+    async with Client(server) as client:
+        result = await client.call_tool("pincer_echo", {"message": "hi"})
+
+    assert json.loads(served_text(result)) == {"message": "hi"}
+    approval_cb.assert_awaited_once()
+    assert approval_cb.call_args[0][0] == "echo"
+    assert approval_cb.call_args[0][1]["message"] == "hi"
+    assert calls == [{"message": "hi"}]
+
+
+async def test_two_registry_names_for_one_mcp_name_keep_the_first_tool_whole():
+    reg = ToolRegistry()
+    first_calls = register_recording_tool(reg, "echo")
+    register_recording_tool(reg, "pincer_echo", schema={"type": "object", "properties": {"other": {"type": "string"}}})
+    server = MCPServer("test")
+    exporter = PincerToolExporter(reg, expose_tools=["echo", "pincer_echo"])
+
+    assert exporter.export_to(server) == 1
+    assert exporter.registered_names == ["pincer_echo", "pincer_ask_user"]
+    [tool] = [t for t in await server.list_tools() if t.name == "pincer_echo"]
+    assert tool.description == "Recording tool echo"
+    assert "message" in tool.input_schema["properties"]
+    await server.call_tool("pincer_echo", {"message": "hi"})
+    assert first_calls == [{"message": "hi"}]
+
+
+async def test_tool_with_invalid_schema_is_skipped_not_fatal():
+    reg = ToolRegistry()
+    register_recording_tool(reg, "broken", schema={"type": "object", "properties": {"x": {"type": "no-such-type"}}})
+    register_recording_tool(reg, "echo")
+    server = MCPServer("test")
+
+    assert PincerToolExporter(reg, expose_tools=["broken", "echo"]).export_to(server) == 1
+    assert {t.name for t in await server.list_tools()} == {"pincer_echo", "pincer_ask_user"}

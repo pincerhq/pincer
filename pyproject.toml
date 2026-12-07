@@ -89,6 +89,7 @@ image = [
 ]
 mcp = [
     "mcp>=2.3.0,<3",
+    "jsonschema>=4.20.0",  # pincer.mcp.schema_tool checks tool arguments
     "httpx2>=2.10.0",
     "PyJWT[crypto]>=2.8.0",
     "pomodoro-mcp",

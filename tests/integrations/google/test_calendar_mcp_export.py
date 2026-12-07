@@ -21,6 +21,8 @@ from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
+from mcp.server.mcpserver import MCPServer
+from mcp_fakes import served_text
 
 from integrations.google.fake_calendar import FakeCalendarFactory, FakeCalendarService
 from pincer.integrations.google.calendar_render import EDIT_HINT, EDIT_HINT_KEY
@@ -58,21 +60,16 @@ def _seed_today(fake: FakeCalendarService) -> None:
     fake.seed_event("primary", "Tomorrow's call", tomorrow.isoformat(), (tomorrow + timedelta(hours=1)).isoformat())
 
 
-def _fmcp() -> MagicMock:
-    """A FastMCP stand-in that keeps each registered handler so a test can call it directly.
+def _exported(registry: ToolRegistry, expose_tools: list[str]) -> MCPServer:
+    """A real MCPServer with *expose_tools* exported from *registry*."""
+    server = MCPServer("test")
+    PincerToolExporter(registry, expose_tools=expose_tools).export_to(server)
+    return server
 
-    Direct calls, not FastMCP's call_tool: the exporter registers registry tools as
-    ``_handler(**kwargs)``, which FastMCP turns into one required "kwargs" argument, so
-    real call_tool cannot reach them (pre-existing; an out-of-scope follow-up in the PRD).
-    """
-    fmcp = MagicMock()
-    fmcp.tools = {}
 
-    def _add_tool(fn, name=None, **_kwargs):
-        fmcp.tools[name or fn.__name__] = fn
-
-    fmcp.add_tool.side_effect = _add_tool
-    return fmcp
+async def _call(server: MCPServer, name: str, **arguments: object) -> str:
+    """Call *name* the way an MCP client does; returns the served text."""
+    return served_text(await server.call_tool(name, arguments))
 
 
 def _agent(registry: ToolRegistry) -> MagicMock:
@@ -86,12 +83,10 @@ def _agent(registry: ToolRegistry) -> MagicMock:
 
 async def test_exporter_keeps_pincer_calendar_today_by_default(registry, fake) -> None:
     _seed_today(fake)
-    fmcp = _fmcp()
-    PincerToolExporter(registry, expose_tools=MCPServerExportConfig().expose_tools).export_to(fmcp)
+    server = _exported(registry, MCPServerExportConfig().expose_tools)
 
-    assert "pincer_calendar_today" in fmcp.tools
-    # Calls the exporter's handler directly (see _fmcp for why not FastMCP's call_tool).
-    text = await fmcp.tools["pincer_calendar_today"]()
+    assert "pincer_calendar_today" in {t.name for t in await server.list_tools()}
+    text = await _call(server, "pincer_calendar_today")
     assert "Lunch with Ana" in text
     assert "Tomorrow's call" not in text
     assert "calendar_today" not in registry.list_tools()  # MCP-only, never offered to the model
@@ -105,11 +100,7 @@ async def test_alias_day_is_the_calendar_zone_day_not_the_clock_day(registry, fa
     fake.seed_event("primary", "Kyiv 13th", kyiv_13th.isoformat(), (kyiv_13th + timedelta(hours=1)).isoformat())
     kyiv_12th = datetime(2026, 11, 12, 18, 0, tzinfo=KYIV)
     fake.seed_event("primary", "Kyiv 12th", kyiv_12th.isoformat(), (kyiv_12th + timedelta(hours=1)).isoformat())
-    fmcp = _fmcp()
-    PincerToolExporter(registry, expose_tools=["calendar_today"]).export_to(fmcp)
-
-    # Calls the exporter's handler directly (see _fmcp for why not FastMCP's call_tool).
-    text = await fmcp.tools["pincer_calendar_today"]()
+    text = await _call(_exported(registry, ["calendar_today"]), "pincer_calendar_today")
 
     assert "Kyiv 13th" in text
     assert "Kyiv 12th" not in text
@@ -145,7 +136,7 @@ async def test_default_exports_missing_from_the_registry_log_no_warning(caplog) 
     shell = EmbeddedMCPShell(agent=agent, mcp_config=SimpleNamespace(enabled=True, servers=[], server=server))
     with caplog.at_level(logging.DEBUG, logger="pincer.mcp"):
         await shell.start()
-        PincerToolExporter(ToolRegistry(), expose_tools=server.expose_tools).export_to(_fmcp())
+        _exported(ToolRegistry(), server.expose_tools)
     await shell.stop()
     missing = [r for r in caplog.records if "not in registry" in r.getMessage()]
     assert missing, "precondition: the default tools really were missing"
@@ -203,13 +194,9 @@ def no_network(monkeypatch):
     monkeypatch.setattr("uvicorn.Server.serve", _serve_forever)
 
 
-def _served_text(result) -> str:
-    return "\n".join(getattr(b, "text", "") for b in result.content)
-
-
-async def _served(fmcp) -> tuple[set[str], str]:
-    names = {t.name for t in await fmcp.list_tools()}
-    text = _served_text(await fmcp.call_tool("pincer_calendar_today", {})) if "pincer_calendar_today" in names else ""
+async def _served(server: MCPServer) -> tuple[set[str], str]:
+    names = {t.name for t in await server.list_tools()}
+    text = await _call(server, "pincer_calendar_today") if "pincer_calendar_today" in names else ""
     return names, text
 
 
@@ -259,15 +246,14 @@ async def test_pincer_run_export_strips_the_edit_hint(registry, fake) -> None:
     _seed_today(fake)
     llm_text = await registry.execute("google__search_events", {"query": "Lunch"})
     assert llm_text.splitlines()[-1] == EDIT_HINT  # the model still gets it
-    fmcp = _fmcp()
-    expose = ["calendar_today", "google__list_events", "google__search_events", "google__get_event"]
-    PincerToolExporter(registry, expose_tools=expose).export_to(fmcp)
-    # Calls the exporter's handler directly (see _fmcp for why not FastMCP's call_tool).
+    server = _exported(
+        registry, ["calendar_today", "google__list_events", "google__search_events", "google__get_event"]
+    )
     texts = {
-        "list": await fmcp.tools["pincer_google__list_events"](time_min=datetime.now(KYIV).date().isoformat()),
-        "search": await fmcp.tools["pincer_google__search_events"](query="Lunch"),
-        "get": await fmcp.tools["pincer_google__get_event"](event_id="evt1"),
-        "alias": await fmcp.tools["pincer_calendar_today"](),
+        "list": await _call(server, "pincer_google__list_events", time_min=datetime.now(KYIV).date().isoformat()),
+        "search": await _call(server, "pincer_google__search_events", query="Lunch"),
+        "get": await _call(server, "pincer_google__get_event", event_id="evt1"),
+        "alias": await _call(server, "pincer_calendar_today"),
     }
     for name, text in texts.items():
         assert "Lunch with Ana" in text, (name, text)
@@ -305,11 +291,9 @@ async def test_a_truncated_listing_leaks_no_part_of_the_edit_hint_to_mcp(registr
     llm_text = await registry.execute("google__list_events", {"time_min": day, "time_max": day})
     assert len(body) + 1 + len(EDIT_HINT) > 8000 and EDIT_HINT[:30] in llm_text  # precondition: the cut is in the hint
     assert EDIT_HINT not in llm_text
-    fmcp = _fmcp()
-    PincerToolExporter(registry, expose_tools=["google__list_events"]).export_to(fmcp)
+    server = _exported(registry, ["google__list_events"])
 
-    # Calls the exporter's handler directly (see _fmcp for why not FastMCP's call_tool).
-    text = await fmcp.tools["pincer_google__list_events"](time_min=day, time_max=day)
+    text = await _call(server, "pincer_google__list_events", time_min=day, time_max=day)
 
     assert "Event 34" in text, text[-300:]
     assert EDIT_HINT[:30] not in text, text[-300:]
@@ -319,12 +303,10 @@ async def test_alias_without_a_factory_is_not_connected(registry, fake, monkeypa
     """A failed Google setup is cached for the process: never fall back to the clock's day."""
     monkeypatch.setattr("pincer.integrations.google.calendar_source._resolve", lambda: (None, "setup failed"))
     _seed_today(fake)
-    fmcp = _fmcp()
-    PincerToolExporter(registry, expose_tools=["calendar_today"]).export_to(fmcp)
+    server = _exported(registry, ["calendar_today"])
 
     assert "google__list_events" in registry.list_tools()
-    # Calls the exporter's handler directly (see _fmcp for why not FastMCP's call_tool).
-    assert await fmcp.tools["pincer_calendar_today"]() == NOT_CONNECTED
+    assert await _call(server, "pincer_calendar_today") == NOT_CONNECTED
 
 
 def test_shipped_pincer_toml_exports_only_todays_calendar() -> None:

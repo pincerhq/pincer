@@ -3489,6 +3489,7 @@ all = [
     { name = "fpdf2" },
     { name = "google-genai" },
     { name = "httpx2" },
+    { name = "jsonschema" },
     { name = "mcp" },
     { name = "microsoft-teams-apps", extra = ["graph"] },
     { name = "ms365-mcp" },
@@ -3536,6 +3537,7 @@ local = [
 mcp = [
     { name = "doctr-mcp" },
     { name = "httpx2" },
+    { name = "jsonschema" },
     { name = "mcp" },
     { name = "ms365-mcp" },
     { name = "pincer-mcps" },
@@ -3617,6 +3619,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "httpx2", marker = "extra == 'mcp'", specifier = ">=2.10.0" },
+    { name = "jsonschema", marker = "extra == 'mcp'", specifier = ">=4.20.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3.0,<3" },
     { name = "microsoft-teams-apps", extras = ["graph"], marker = "extra == 'teams'", specifier = ">=2.0.13.4" },
     { name = "ms365-mcp", marker = "extra == 'mcp'", editable = "src/ms365-mcp" },

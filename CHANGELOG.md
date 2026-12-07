@@ -1307,6 +1307,14 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
+- **MCP clients see the real parameters of exported tools (#466).** Every tool
+  exported by `pincer mcp serve` / the embedded MCP server, and every tool of the
+  standalone Google Workspace server, advertised one required `kwargs` parameter,
+  and a call with the tool's real arguments was rejected before it ran. They now
+  advertise the tool's JSON Schema, and calls are checked against it: a mismatch
+  comes back as a tool error naming the argument. Array and object arguments sent
+  as JSON text are decoded first. An exported tool whose schema is invalid is
+  skipped with an error in the log instead of stopping the export.
 - **An error inside an OpenAI-wire stream now fails over (#432).** When a
   Chat Completions stream sent an `{"error": ...}` chunk, the openai SDK's raw
   `APIError` escaped the provider, so the router neither failed over nor gave

@@ -24,6 +24,8 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from mcp.server.mcpserver import MCPServer
 
     from pincer.integrations.google.auth import GoogleAuth
@@ -50,25 +52,27 @@ def _build_server(auth: GoogleAuth) -> MCPServer:
 
     server = MCPServer("Pincer Google Workspace")
 
-    # Wrap each registered tool as an MCP tool.
+    from pincer.mcp.schema_tool import add_schema_tool
+
+    # Wrap each registered tool as an MCP tool advertising the registry's JSON Schema.
     for name, tool_def in registry._tools.items():
-        handler = tool_def.handler
-        description = tool_def.description
-
-        def _make_tool(tool_name: str, tool_handler: Any, tool_desc: str) -> None:
-            @server.tool(name=tool_name, description=tool_desc)
-            async def _tool(**kwargs: Any) -> str:
-                try:
-                    result = await tool_handler(**kwargs)
-                    return str(result)
-                except Exception as exc:
-                    logger.error("Tool %s failed: %s", tool_name, exc)
-                    return f"Error: {exc}"
-
-        _make_tool(name, handler, description)
+        add_schema_tool(server, _call_and_report(name, tool_def.handler), name=name, tool=tool_def)
 
     logger.info("Google Workspace MCP server: %d tools registered", count)
     return server
+
+
+def _call_and_report(tool_name: str, handler: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[str]]:
+    """Wrap *handler* so a failure reaches the MCP client as ``Error: …`` text."""
+
+    async def _tool(**kwargs: Any) -> str:
+        try:
+            return str(await handler(**kwargs))
+        except Exception as exc:
+            logger.error("Tool %s failed: %s", tool_name, exc)
+            return f"Error: {exc}"
+
+    return _tool
 
 
 async def _serve_http(server: MCPServer, *, host: str, port: int, path: str) -> None:
