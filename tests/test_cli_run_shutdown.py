@@ -1,9 +1,8 @@
 """A real `pincer run`, stopped by a real signal, must finish its whole graceful shutdown.
 
 The agent runs in a subprocess, isolated from the developer's own config: a scratch HOME,
-cwd and data dir, a dummy API key, and a Signal channel in poll mode aimed at a local HTTP
-stub (an agent with no channel exits before it starts its API server, and the API server
-is part of what is being tested here).
+cwd and data dir, a dummy API key, and (where channel shutdown is under test) a Signal channel
+in poll mode aimed at a local HTTP stub.
 """
 
 from __future__ import annotations
@@ -76,6 +75,44 @@ def test_a_signal_runs_the_whole_graceful_shutdown(tmp_path: Path, signal_stub: 
     assert "Shutting down..." in output
     # The channels are stopped near the end of the `finally`, the banner is its last line.
     assert "SignalChannel stopped" in output, output
+    assert "Shutdown complete" in output, output
+    assert "Traceback" not in output, output
+    assert exit_code == 0
+
+
+def test_an_agent_with_no_channel_serves_the_api(tmp_path: Path) -> None:
+    """No messaging channel is no reason to stay down: the web chat reaches the agent through the API."""
+    import urllib.error
+    import urllib.request
+
+    port = free_port()
+    home, cwd, data = tmp_path / "home", tmp_path / "cwd", tmp_path / "data"
+    for path in (home, cwd, data):
+        path.mkdir()
+    write_test_pricing(cwd)
+    env = scratch_env(
+        home, data, PYTHONUNBUFFERED="1", PINCER_DASHBOARD_HOST="127.0.0.1", PINCER_DASHBOARD_PORT=str(port)
+    )
+    out_path = tmp_path / "pincer.out"
+    with out_path.open("wb") as out:
+        proc = subprocess.Popen(pincer_command("run"), cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        wait_for_output(proc, out_path, "is running!", STARTUP_TIMEOUT, "pincer")
+        try:
+            status = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10).status
+        except urllib.error.HTTPError as e:
+            status = e.code  # any HTTP answer means the API server is up
+        proc.send_signal(signal.SIGTERM)
+        exit_code = proc.wait(timeout=SHUTDOWN_TIMEOUT)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    output = out_path.read_text(errors="replace")
+
+    assert status > 0
+    assert "No messaging channels configured" in output, output
+    assert "Channels: none (API / web chat only)" in output, output
     assert "Shutdown complete" in output, output
     assert "Traceback" not in output, output
     assert exit_code == 0

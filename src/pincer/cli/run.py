@@ -1054,7 +1054,7 @@ async def _run_agent(settings: Settings, lease: DaemonLease | None = None) -> No
         console.print("\n[yellow]Shutting down...[/yellow]")
         await _shut_down_agent(shutdown, lease)
     if not serving:
-        return
+        await _shut_down_agent(shutdown, lease, nothing_to_serve=True)
     try:
         while True:
             await asyncio.sleep(1)
@@ -1158,7 +1158,8 @@ def _stop_channels_on_shutdown(shutdown: _Shutdown, router: Any) -> None:
 
 async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: _Shutdown) -> bool:
     """Bring the agent up, registering each part's stop with `shutdown` as soon as it is up; False
-    if there is nothing to serve (no channel configured)."""
+    if there is nothing to serve (no messaging channel and no API server). With no channel the agent
+    still runs: the web chat and dashboard reach it through the API server."""
     # Pincer's folders under the storage root, and the one-time move of legacy
     # content, come before anything that reads skills or saves files.
     workspace = await _prepare_storage_or_exit(settings, migrate=True)
@@ -1782,8 +1783,7 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
         console.print("[dim]Teams skipped (no PINCER_TEAMS_APP_ID / PINCER_TEAMS_APP_PASSWORD)[/dim]")
 
     if not router.channels:
-        console.print("[yellow]No channels configured. Set PINCER_TELEGRAM_BOT_TOKEN.[/yellow]")
-        return False
+        console.print("[yellow]No messaging channels configured — serving web chat / API only.[/yellow]")
 
     # normalize identity map in through router
     await router.rebuild_identity_map()
@@ -2006,9 +2006,12 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
         _print_voice_webhook_urls(settings, console)
 
     active = [ch.name for ch in router.channels.values()]
+    if not active and api_server is None:
+        console.print("[red]Nothing to serve: no channels configured and the API server did not start.[/red]")
+        return False
     console.print(
         f"\n[bold green]{settings.agent_name} is running![/bold green] "
-        f"Channels: {', '.join(active)}. Press Ctrl+C to stop.\n"
+        f"Channels: {', '.join(active) or 'none (API / web chat only)'}. Press Ctrl+C to stop.\n"
     )
     if lease is not None:
         lease.mark_ready(active)
@@ -2032,11 +2035,14 @@ async def _stop_api_server(api_server: Any, api_task: asyncio.Task[Any]) -> None
         await asyncio.wait_for(api_task, timeout=3.0)
 
 
-async def _shut_down_agent(shutdown: _Shutdown, lease: DaemonLease | None) -> NoReturn:
+async def _shut_down_agent(
+    shutdown: _Shutdown, lease: DaemonLease | None, *, nothing_to_serve: bool = False
+) -> NoReturn:
     """Run every registered stop action (last started first), then end the process.
 
-    The process exits 1 if any action failed, 0 otherwise. (`pincer stop` doesn't read the code;
-    it waits for the lease. The code is for whoever ran the process: a supervisor, a shell.)
+    The process exits 1 if any action failed or startup found nothing to serve, 0 otherwise.
+    (`pincer stop` doesn't read the code; it waits for the lease. The code is for whoever ran the
+    process: a supervisor, a shell.)
     """
     import signal as _signal
 
@@ -2054,7 +2060,7 @@ async def _shut_down_agent(shutdown: _Shutdown, lease: DaemonLease | None) -> No
     # os._exit never leaves the daemon child's `with DaemonLease`; its lock goes with the process.
     if lease is not None:
         lease.remove_record()
-    os._exit(1 if shutdown.failed else 0)
+    os._exit(1 if shutdown.failed or nothing_to_serve else 0)
 
 
 async def _run_tasks_worker(settings: Settings) -> None:

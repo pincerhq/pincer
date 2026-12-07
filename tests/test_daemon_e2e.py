@@ -3,7 +3,7 @@
 Opt-in (`PINCER_TEST_DAEMON_E2E=1`): it starts real Pincer processes. Each command runs from a
 scratch HOME, cwd and data dir with an environment built from nothing (no developer shell
 variables, no `.env`), a dummy API key, and a Signal channel in poll mode aimed at a local HTTP
-stub, since an agent with no channel never starts. The tasks-worker case also needs
+stub, so `status` has a channel to report. The tasks-worker case also needs
 `PINCER_TEST_REDIS_URL`.
 """
 
