@@ -334,16 +334,20 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
         """Ask the server to summarize `messages` (on-demand compaction).
 
         The request is the one a normal turn sends for the same arguments (model, thinking,
-        system, tools, messages) plus the `compaction` parameter and its beta, so the prompt is
-        a cache read and the thinking in the turns kept after the block stays valid. The call
+        system, tools, tool plan, messages) plus the `compaction` parameter and its beta, so the prompt is
+        a cache read and the thinking in the turns kept after the block stays valid. A deferred turn's plan
+        gives the same declared tools and additions (when the endpoint and model still take them). The call
         runs with the provider's default `max_tokens` (it caps the summary and any thinking
         before it). A summary comes back as `stop_reason == "compaction"` with the block in `raw`.
         """
-        kwargs = self._build_kwargs(messages, tools, model, None, system, reasoning_effort, thinking)
+        kwargs = self._build_kwargs(
+            messages, tools, model, None, system, reasoning_effort, thinking, tool_plan=tool_plan
+        )
         kwargs["betas"] = [COMPACTION_BETA, *(b for b in kwargs.get("betas", []) if b != COMPACTION_BETA)]
         kwargs["extra_body"] = dict(_COMPACTION_PARAMETER)
         caps = endpoint_capabilities(self._settings, self._provider_name)

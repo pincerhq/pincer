@@ -1104,12 +1104,16 @@ class Agent:
         *,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> None:
         """Remember what the request `response` answers sent and how: the turn's last one decides
-        compaction, and a server compaction repeats it."""
+        compaction, and a server compaction repeats it (its tool plan too, when the turn declared its tools
+        deferred)."""
         _log_thinking_dropped(session.session_id, response)
         overhead = len(system or "") + (len(json.dumps(tools)) if tools else 0)
-        request = SentRequest(response.provider, response.request_model, system, tools, reasoning_effort, thinking)
+        request = SentRequest(
+            response.provider, response.request_model, system, tools, reasoning_effort, thinking, tool_plan
+        )
         session.last_request = LastRequest.measure(
             response.usage.prompt_tokens, session.messages, overhead, request=request
         )
@@ -1334,7 +1338,7 @@ class Agent:
                 )
                 last_response = response
                 recovery.settled(session)
-                self._note_request(session, response, system_prompt, tool_schemas)
+                self._note_request(session, response, system_prompt, tool_schemas, tool_plan=tool_plan)
                 # The image stays in the history for good (see `_image_contents`): dropping
                 # it would change the history under the turn's thinking blocks.
             except LLMError as e:
@@ -1892,7 +1896,7 @@ class Agent:
                     break
                 response = step
                 recovery.settled(session)
-                self._note_request(session, response, system_prompt, tool_schemas)
+                self._note_request(session, response, system_prompt, tool_schemas, tool_plan=tool_plan)
                 total_cost += await self._record_cost(response, session.session_id)
                 turn_usage += response.usage
                 turn_requests += 1
