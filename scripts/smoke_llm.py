@@ -2805,7 +2805,7 @@ def _cacheprobe_registry(prefix: str = "full") -> list[dict[str, Any]]:
     small = prefix == "small"
     count = CACHEPROBE_SMALL_CORE_COUNT if small else CACHEPROBE_CORE_COUNT
     core = [tool(f"probe_core_{i:02d}", CACHEPROBE_SMALL_CORE_REPEATS if small else 7) for i in range(count)]
-    deferred = [tool(f"probe_tool_{i:02d}", 5) for i in range(CACHEPROBE_TOOL_COUNT)]
+    deferred = [tool(f"probe_tool_{i:02d}", 2 if small else 5) for i in range(CACHEPROBE_TOOL_COUNT)]
     return [*core[:-1], *deferred, core[-1]]
 
 

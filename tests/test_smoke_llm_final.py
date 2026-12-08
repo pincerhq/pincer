@@ -1954,7 +1954,7 @@ async def test_the_gate_uses_the_5_minute_write_rate_when_the_cache_lifetime_is_
     smoke, deferred_settings, prices
 ):
     settings = deferred_settings.model_copy(update={"prompt_cache_ttl": "5m"})
-    # 12,900 tokens and 100 reply tokens: $0.0333 at the 5m rate (it would be $0.0526 at 1h, over this cap): A is admitted
+    # 12,900 tokens and 100 reply tokens: $0.0333 at the 5m rate ($0.0526 at 1h, over this cap): A is admitted
     probe, llm, _ = await _cache_probe(
         smoke,
         settings,
