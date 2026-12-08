@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The key goes only to the endpoint's own origin. Redirects are followed as before, but the HTTP layer strips
   `Authorization` when a redirect leaves the origin and would copy `X-Api-Key` along, so Pincer drops the key on
   every hop that is not the endpoint's origin (and it does not come back if a later hop returns to it).
+- The origin includes the scheme, on purpose (it fails safe): an `http` base URL whose endpoint redirects to `https`
+  on the same host is another origin, so the key is dropped on the `https` hop and the request is refused as
+  unauthenticated. Configure the `https` base URL.
 - Not yet verified against a real gateway: the tests use a mock transport. Pass one live request to each
   compatible endpoint after upgrading; the final measurement of the tool-selection work does so for the endpoints
   a deployment configures.
@@ -248,6 +251,8 @@ Always on, without setting anything:
   compaction) takes its record with it and the next turn surfaces what is missing, and a list built before this
   change, or on the OpenAI wire, is surfaced whole by its first deferred turn (about 350 tokens per tool, once).
   The record is written on every wire, so a conversation can fail over to another provider and keeps its list.
+  A request retried after a history cut surfaces, in the same request, the tools the cut messages had surfaced (the
+  tests exercise a history cut, not the repair of an unpaired tool call).
 - The conversation's list in the session metadata is unchanged and still drives OpenAI-wire requests and a failover
   to them. Every other model and endpoint keeps the list as before. The documentation also names Opus 4.8, 5 and
   5.5, Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2 and Haiku 5.5 for this beta; they are not measured here, so not
@@ -256,8 +261,12 @@ Always on, without setting anything:
   thinking-binding: an answer that names `inline-tools-2026-09-15` as an unknown beta, or says
   `defer_loading` / `tool_addition: Extra inputs are not permitted`, or that `tool_addition` blocks require the
   `anthropic-beta: inline-tools-2026-09-15` header (what a gateway that strips the header gets; the wording was
-  measured live on Anthropic direct), switches the feature off for that endpoint (not
-  for the others, not per model), logs one WARNING naming it, and the same call is retried in list mode: the
+  measured live on Anthropic direct), or the schema's own 400 to a `tool_addition` message from an endpoint that
+  does not know the beta (`messages.N.role: Input should be 'user' or 'assistant'`, or `Input tag 'tool_addition'
+  found using 'type'`; these two wordings are unmeasured live: no such endpoint was available), switches the
+  feature off for that endpoint (not for the others, not per model), logs one WARNING naming it and quoting the
+  matched text of the endpoint's answer (at most 200 characters, never the rest of its message), and the same call
+  is retried in list mode: the
   conversation's list, no additions, no beta. Later requests go straight to list mode and the next turn's prompt
   follows the tools sent again; `pincer doctor` (`/api/doctor` of the running agent) lists it. The switch lasts until
   restart, so a restart costs one rejected request per endpoint. Our own 400s about deferred tools (an addition
@@ -278,13 +287,22 @@ Always on, without setting anything:
   same before and after, the size estimate that decides when to compact ignores the records, and a conversation
   fails over to an OpenAI-wire provider with its list in the same order and comes back to Claude with its additions
   unchanged. A compaction the endpoint rejects for the tool-changes beta switches deferred tools off for it like any
-  other request and is tried again, list-shaped, after the next turn.
+  other request and is tried again, list-shaped, after the next turn: `compact()` is not retried within its call.
 - Not yet verified live: the tests use a scripted Anthropic transport. The final measurement of the tool-selection
   work checks the first-request cost, the prompt cache and the dropped thinking blocks against the real API, and the
   real wording of a compatible endpoint's rejection. Known limit, to be settled by a live pair: the API may report
   the tools a compacted range surfaced in the compaction block's `tool_changes` (Pincer sends the block back
   unchanged), and Pincer's own addition after a compaction names the same tools again; whether the API accepts the
   repeat is not measured.
+- A turn whose core set is empty (no default tool or memory server tool is registered for it, for example a
+  headless `allowed_tools` subset) is sent in list mode, because the API wants a tool declared normally; unverified
+  live.
+- Deferred mode is decided by the primary provider alone. A turn that fails over from Claude to an OpenAI-wire
+  provider sends the conversation's list, about `MAX - HEADROOM` tools, with the whole-registry system prompt built
+  for the deferred request, so the prompt names tools that request does not carry (the model may call the nearest
+  sent tool, issue #300). A conversation whose primary is an OpenAI-wire provider and whose failover is Claude
+  sends Claude the appending list, so a tool addition re-writes its prompt cache as before this change. Both are
+  bounded to the failed-over request and accepted.
 
 #### Tool selection runs on every provider, with a cap of 50 and a headroom of 15
 
@@ -295,7 +313,12 @@ Always on, without setting anything:
   later turns append the tools they need at the end, so the tools already sent stay a cached prefix.
 - Defaults change: `PINCER_TOOL_SELECTION_MAX` 127 to 50, `PINCER_TOOL_SELECTION_HEADROOM` 27 to 15 (35 tools on
   a fresh conversation). 127 stays the upper bound on `MAX`, which keeps OpenAI's 128-tool limit out of reach on
-  any wire, including after a failover. The values are provisional until the final measurement.
+  any wire, including after a failover. The values are provisional until the final measurement. This applies to
+  every deployment, an Anthropic-only one included.
+- To go back: `PINCER_TOOL_SELECTION_MAX=127` and `PINCER_TOOL_SELECTION_HEADROOM=27` restore the old sizes, but not
+  the old gating (an Anthropic-only deployment with more than 127 tools still selects).
+  `PINCER_TOOL_SELECTION_ENABLED=false` turns selection off on every provider (every tool is sent, in list mode);
+  `PINCER_TOOL_CHANGES_PROVIDERS=none` keeps selection but sends no tool deferred.
 - A deployment that sets only `PINCER_TOOL_SELECTION_HEADROOM` to 50 or more (it was valid below 127) now fails at
   startup with `tool_selection_headroom (N) must be below tool_selection_max (50)`: set `PINCER_TOOL_SELECTION_MAX`
   above it. A deployment that sets only `MAX` gets a headroom of 15, not 27.
@@ -304,17 +327,25 @@ Always on, without setting anything:
   not use the selector.
 - A conversation stored before this change has no tool list on the Anthropic wire: its next turn selects a list
   and stores it, which costs one prompt-cache write. A list that names tools that no longer exist drops them.
-- The selector's answer now names the tools a turn added, apart from the whole list (internal).
 - When the always-sent tools (default, memory, recently called) are more than a fresh list fills, they are all
   sent and a warning says so (once per episode), naming the remedy: raise `MAX` or shorten
   `PINCER_TOOL_SELECTION_DEFAULT`. When they exceed `MAX`, the cut is made from the tail (recent tools first, then
-  memory tools, then default tools) and a warning names what was dropped, once per distinct set; before, it
-  warned on every turn.
+  memory tools, then default tools) and a warning names what was dropped, once per distinct dropped set for the
+  life of the process (a set seen before warns again only after a restart); before, it warned on every turn.
 - The standalone `pincer serve` has no memory server, so it cannot rank: it builds a selector only when an
-  OpenAI-wire provider is reachable, as before, and sends every tool otherwise. Under `pincer run` the web agent
-  is the full one and selects.
+  OpenAI-wire provider is reachable, as before, so a serve-only Anthropic deployment above the cap still sends every
+  tool, declared as a list (no deferred mode: that needs the selector). That is the slice 6 ruling of this work
+  (selection there would only cut by registry order). Under `pincer run` the web agent is the full one and selects.
 - Not yet verified live: the tests use a scripted Anthropic transport. The final measurement of the
   tool-selection work checks the prompt cache and the dropped thinking blocks against the real API.
+
+#### `scripts/smoke_llm.py` and its tests: measurement tooling
+
+- The live smoke script grew the cost baseline, the deferred-tools probe, the final comparison and the probes
+  (`--cost-baseline`, `--compare`, `--deferred-probe`, `--selection-check`, `--compaction-pair`, `--cache-probe`,
+  `--rejection-probe`), with tests in `tests/test_smoke_llm_*.py`. It is not part of the product: nothing under
+  `src/` imports it. A run makes real paid calls, `--dry-run` prints every request and sends nothing, and a run above
+  its request ceiling is refused. A release does not depend on it.
 
 #### BREAKING: `openai` 3.x SDK: OS trust store, shorter error messages, `OPENAI_CUSTOM_HEADERS`
 
@@ -326,7 +357,10 @@ Always on, without setting anything:
 - The SDK's error message now holds only the server's `error.message`, and a bare `Error code: 422` when the body
   has none (a `detail`, a string `error`, plain text). Pincer adds the body (or its `code`) back to the error
   text of an HTTP error, because the agent recognises a history that is too long from that text; without this
-  the history-shrink retry silently stopped for gateways that answer in those shapes.
+  the history-shrink retry silently stopped for gateways that answer in those shapes. The body is cut at 500
+  characters. The error text reaches the logs and, as before, the signed-in caller of the web chat API (the `502`
+  detail and the stream's `error` event), never a messaging channel; Anthropic's own error text still carries the
+  whole body of an error, unbounded (unchanged).
 - The environment variable `OPENAI_CUSTOM_HEADERS` is now read by the SDK, and an `Authorization` line in it
   replaced the key Pincer passed. Pincer sends its configured key (and for transcription too) whatever the
   variable holds; its other headers are still sent. `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID` are read as before.
@@ -354,6 +388,9 @@ Always on, without setting anything:
   key set gets the placeholder `none` as its bearer token). A compatible endpoint or gateway that reads
   only `X-Api-Key` rejects Pincer's requests: set `PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER=true`
   for it (below), and pass one live request to each Anthropic-compatible endpoint after upgrading.
+- The 2.x SDK reads the environment variable `ANTHROPIC_CUSTOM_HEADERS`; an `Authorization` line in it replaced
+  the key Pincer passed and an `X-Api-Key` line went out beside it (two credentials). Pincer sends its configured
+  key as the only credential whatever the variable holds; its other lines are still sent.
 - Requests that use an Anthropic beta (thinking binding, server compaction) no longer carry `?beta=true` in
   the URL: the 2.x SDK sends the `anthropic-beta` header alone. Three tests that asserted the
   parameter absent (a request without a beta) now check the header only.
