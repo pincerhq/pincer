@@ -246,3 +246,24 @@ async def test_list_connected_clients_empty():
     core = _make_core()
     result = await core.list_connected_clients()
     assert result == []
+
+
+async def test_start_server_keeps_file_path_params_for_approval_display():
+    """Approval prompts on a core-based server show attachment paths resolved, as in `pincer run` (#323)."""
+    core = _make_core(server_enabled=True)
+
+    async def handler(**kwargs):
+        return "ok"
+
+    core.register_tool(
+        name="pincer_email_send",
+        handler=handler,
+        schema={"type": "object", "properties": {}},
+        file_path_params=("attachments",),
+    )
+
+    with patch("pincer.mcp.core.PincerMCPServer", return_value=AsyncMock()) as server_cls:
+        await core.start_server()
+
+    registry = server_cls.call_args.kwargs["tool_registry"]
+    assert registry.get("pincer_email_send").file_path_params == ("attachments",)
