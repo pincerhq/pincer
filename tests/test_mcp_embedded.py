@@ -202,3 +202,15 @@ async def test_embedded_skips_missing_tools():
     assert "pincer_nonexistent_tool" not in core._server_tools
 
     await shell.stop()
+
+
+async def test_embedded_export_keeps_file_path_params():
+    agent = _make_agent(expose_tools=["email_send"])
+    agent.tool_registry._tools["email_send"].file_path_params = ("attachments",)
+    shell = EmbeddedMCPShell(agent=agent, mcp_config=_make_mcp_config(expose_tools=["email_send"]))
+
+    await shell.start()
+    try:
+        assert shell.core._server_tools["pincer_email_send"].file_path_params == ("attachments",)
+    finally:
+        await shell.stop()

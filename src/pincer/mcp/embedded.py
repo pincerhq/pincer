@@ -24,7 +24,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from pincer.mcp.calendar_alias import CALENDAR_TODAY
-from pincer.mcp.config import missing_export_log_level
+from pincer.mcp.config import mcp_tool_name, missing_export_log_level
 
 if TYPE_CHECKING:
     from pincer.core.agent import Agent
@@ -145,7 +145,7 @@ class EmbeddedMCPShell:
             if tool_def is None:
                 continue
 
-            mcp_name = tool_name if tool_name.startswith("pincer_") else f"pincer_{tool_name}"
+            mcp_name = mcp_tool_name(tool_name)
             approval = agent.tool_registry.declares_approval(tool_name)
 
             self._core.register_tool(
@@ -154,6 +154,7 @@ class EmbeddedMCPShell:
                 schema=tool_def.parameters,
                 approval_required=approval,
                 description=tool_def.description,
+                file_path_params=tool_def.file_path_params,
             )
             logger.debug("EmbeddedMCPShell: exported tool '%s' → '%s'", tool_name, mcp_name)
 

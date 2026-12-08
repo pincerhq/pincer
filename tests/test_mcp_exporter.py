@@ -343,6 +343,38 @@ async def test_two_registry_names_for_one_mcp_name_keep_the_first_tool_whole():
     assert first_calls == [{"message": "hi"}]
 
 
+# ── Core-based registries (MCPServiceCore keys tools by MCP name, #323) ──────
+
+
+async def test_bare_export_name_is_served_from_a_registry_keyed_by_mcp_name(caplog):
+    reg = ToolRegistry()
+    calls = register_recording_tool(reg, "pincer_echo")
+    server = MCPServer("test")
+    exporter = PincerToolExporter(reg, expose_tools=["echo"])
+
+    with caplog.at_level("DEBUG", logger="pincer.mcp.exporter"):
+        assert exporter.export_to(server) == 1
+    assert exporter.registered_names == ["pincer_echo", "pincer_ask_user"]
+    assert not [r for r in caplog.records if "not in registry" in r.getMessage()]
+    assert json.loads(served_text(await server.call_tool("pincer_echo", {"message": "hi"}))) == {"message": "hi"}
+    assert calls == [{"message": "hi"}]
+
+
+@pytest.mark.parametrize("name", ["custom_tool", "file_write"], ids=["declared", "default_list"])
+async def test_registry_keyed_by_mcp_name_keeps_approval(name):
+    reg = ToolRegistry()
+    calls = register_recording_tool(reg, f"pincer_{name}", require_approval=name == "custom_tool")
+    server = MCPServer("test")
+    approval_cb = AsyncMock(return_value=False)
+    PincerToolExporter(reg, expose_tools=[name], approval_callback=approval_cb).export_to(server)
+
+    result = served_text(await server.call_tool(f"pincer_{name}", {"message": "hi"}))
+
+    assert result.startswith("[Denied]")
+    assert approval_cb.call_args[0][1] == {"message": "hi"}
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "schema",
     [
