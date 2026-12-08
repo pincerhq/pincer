@@ -35,6 +35,24 @@ _API_VERSIONS: dict[str, tuple[str, str]] = {
 _CACHE_TTL = 1800  # 30 minutes
 
 
+def _per_request_http(credentials: Any) -> Any:
+    """A ``requestBuilder`` giving each request its own ``httplib2.Http``.
+
+    One factory serves the tools and every background calendar reader, and they run
+    ``.execute()`` in worker threads at the same time. ``httplib2.Http`` is not thread-safe,
+    so the service's own shared connection must not carry those requests (Google's
+    "Thread safety" guide for google-api-python-client recommends exactly this builder).
+    """
+    import google_auth_httplib2
+    import httplib2
+    from googleapiclient.http import HttpRequest
+
+    def build_request(_http: Any, *args: Any, **kwargs: Any) -> HttpRequest:
+        return HttpRequest(google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http()), *args, **kwargs)
+
+    return build_request
+
+
 class GoogleServiceFactory:
     """Build and cache Google API service objects.
 
@@ -69,7 +87,14 @@ class GoogleServiceFactory:
 
         from googleapiclient.discovery import build
 
-        svc = await asyncio.to_thread(build, api, version, credentials=creds, cache_discovery=False)
+        svc = await asyncio.to_thread(
+            build,
+            api,
+            version,
+            credentials=creds,
+            cache_discovery=False,
+            requestBuilder=_per_request_http(creds),
+        )
         self._cache[service_name] = (svc, time.monotonic())
         logger.debug("Built Google API service: %s %s", api, version)
         return svc

@@ -241,6 +241,69 @@ def test_token_covering_no_configured_service_returns_none(env):
     assert google_status()["status"] == "disabled"
 
 
+# ── One shared factory per token state ────────────────────────────────────────
+
+
+def _rewrite_token(oauth_dir, **changes):
+    token = oauth_dir / "google_workspace_token.json"
+    token.write_text(json.dumps({**json.loads(token.read_text()), **changes}))
+
+
+def test_factory_is_shared_while_the_token_state_is_unchanged(env, caplog):
+    """Tools, readers and GET /api/integrations all call get_google_factory: one instance for all,
+    and "token loaded" is logged once, not on every call."""
+    oauth_dir, _ = env
+    _write_files(oauth_dir, ALL_SCOPES)
+    with caplog.at_level(logging.INFO, logger="pincer.integrations.google"):
+        first = get_google_factory()
+        second = get_google_factory()
+    assert first is not None
+    assert second is first
+    assert [r.getMessage() for r in caplog.records].count(
+        f"Google Workspace token loaded from {oauth_dir / 'google_workspace_token.json'}"
+    ) == 1
+
+
+def test_an_access_token_refresh_keeps_the_shared_factory(env):
+    oauth_dir, _ = env
+    _write_files(oauth_dir, ALL_SCOPES)
+    first = get_google_factory()
+    _rewrite_token(oauth_dir, token="ya29.refreshed", expiry="2099-02-01T00:00:00Z")
+    assert get_google_factory() is first
+
+
+def test_a_re_auth_builds_a_new_factory(env):
+    """A new grant (pincer google setup) is picked up by the next caller."""
+    oauth_dir, _ = env
+    _write_files(oauth_dir, ALL_SCOPES)
+    first = get_google_factory()
+    _rewrite_token(oauth_dir, refresh_token="1//re-authed")
+    second = get_google_factory()
+    assert second is not None and second is not first
+
+
+def test_changed_services_build_a_new_factory(env):
+    oauth_dir, cfg = env
+    _write_files(oauth_dir, ALL_SCOPES)
+    first = get_google_factory()
+    cfg.services = ["calendar"]
+    second = get_google_factory()
+    assert second is not None and second is not first
+    assert second.auth.services == ["calendar"]
+
+
+def test_switching_off_drops_the_shared_factory(env):
+    """Off is None every call; back on is a fresh factory, not the one from before the switch."""
+    oauth_dir, cfg = env
+    _write_files(oauth_dir, ALL_SCOPES)
+    first = get_google_factory()
+    cfg.enabled = False
+    assert get_google_factory() is None
+    cfg.enabled = True
+    second = get_google_factory()
+    assert second is not None and second is not first
+
+
 def test_google_status_partial_lists_missing_scopes(env):
     oauth_dir, _ = env
     _write_files(oauth_dir, _NO_MEET)
@@ -490,3 +553,22 @@ def test_legacy_token_hint_does_not_say_delete(tmp_path):
     hint = GoogleAuth(token_path=str(tmp_path / "google_token.json"))._reauth_hint()
     assert "Delete" not in hint
     assert "keep google_token.json" in hint
+
+
+async def test_each_request_gets_its_own_http_connection():
+    """The shared factory's services run requests from several worker threads at once (tools,
+    reminders, briefing, MCP alias); httplib2.Http is not thread-safe, so no two requests share one."""
+    from google.oauth2.credentials import Credentials
+
+    from pincer.integrations.google.service_factory import GoogleServiceFactory
+
+    auth = MagicMock()
+    auth.get_credentials.return_value = Credentials(token="ya29.fake")
+    svc = await GoogleServiceFactory(auth).get("calendar")
+
+    first = svc.calendars().get(calendarId="primary")
+    second = svc.calendars().get(calendarId="primary")
+
+    assert first.http is not second.http
+    assert first.http.http is not second.http.http  # the underlying httplib2.Http
+    assert first.http.credentials is second.http.credentials  # one token, refreshed once
