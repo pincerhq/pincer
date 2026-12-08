@@ -324,6 +324,16 @@ class GoogleAuth:
         basis = data.get("refresh_token") or json.dumps(data, sort_keys=True)
         return hashlib.sha256(str(basis).encode()).hexdigest()[:16]
 
+    def client_fingerprint(self) -> str:
+        """A short digest of the OAuth client the token refreshes with ("" if there is no
+        readable token): its id, secret and token URI. Changes when the secret is rotated,
+        including an env token whose client is filled in from ``google_credentials.json``."""
+        data = self._token_data()
+        if data is None:
+            return ""
+        basis = json.dumps([data.get("client_id"), data.get("client_secret"), data.get("token_uri")])
+        return hashlib.sha256(basis.encode()).hexdigest()[:16]
+
     def granted_services(self) -> list[str]:
         """Return the services in ``SERVICE_SCOPES`` whose scopes are all in the cached token.
 

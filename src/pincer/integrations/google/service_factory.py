@@ -42,13 +42,15 @@ def _per_request_http(credentials: Any) -> Any:
     ``.execute()`` in worker threads at the same time. ``httplib2.Http`` is not thread-safe,
     so the service's own shared connection must not carry those requests (Google's
     "Thread safety" guide for google-api-python-client recommends exactly this builder).
+    Each connection comes from ``build_http``, like the service's own: it has the client's
+    default timeout (a stalled Google call cannot hold a worker thread forever) and does not
+    follow the 308s that resumable uploads (Drive, Gmail) answer with.
     """
     import google_auth_httplib2
-    import httplib2
-    from googleapiclient.http import HttpRequest
+    from googleapiclient.http import HttpRequest, build_http
 
     def build_request(_http: Any, *args: Any, **kwargs: Any) -> HttpRequest:
-        return HttpRequest(google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http()), *args, **kwargs)
+        return HttpRequest(google_auth_httplib2.AuthorizedHttp(credentials, http=build_http()), *args, **kwargs)
 
     return build_request
 

@@ -65,6 +65,7 @@ class _FactoryKey(NamedTuple):
     """The token state a shared factory was built for: a new state gets a new factory."""
 
     token: _TokenIdentity
+    client: str  # GoogleAuth.client_fingerprint: a rotated client secret needs a new GoogleAuth
     services: tuple[str, ...]
 
 
@@ -185,12 +186,12 @@ def get_google_factory() -> GoogleServiceFactory | None:
 
     The switch and the token file are re-read on every call (that is what keeps the switch
     live), but the factory is shared within the process: while the token state (source, path,
-    grant, services) is unchanged every caller gets the same instance, so the tools, the
+    grant, OAuth client, services) is unchanged every caller gets the same instance, so the tools, the
     background calendar readers, the MCP alias and Gmail send share one ``GoogleAuth`` (one
     credentials load and refresh), one service cache and one zone cache. "Token loaded" is
     logged once per state, not per call.
 
-    A changed state (re-auth, other services) builds a new factory for later callers; callers
+    A changed state (re-auth, rotated client secret, other services) builds a new factory for later callers; callers
     that already hold the old one (the registered tools, readers that resolved at startup) keep
     it until a restart, as before. A disabled integration returns None and drops the shared
     factory. Another process (``pincer mcp serve``, the standalone server) has its own.
@@ -226,7 +227,7 @@ def _shared_factory(auth: GoogleAuth) -> GoogleServiceFactory:
     from pincer.integrations.google.service_factory import GoogleServiceFactory
 
     global _shared
-    key = _FactoryKey(_token_identity(auth), tuple(auth.services))
+    key = _FactoryKey(_token_identity(auth), auth.client_fingerprint(), tuple(auth.services))
     with _shared_lock:
         if _shared is not None and _shared[0] == key:
             return _shared[1]

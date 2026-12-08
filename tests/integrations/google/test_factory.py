@@ -292,6 +292,40 @@ def test_changed_services_build_a_new_factory(env):
     assert second.auth.services == ["calendar"]
 
 
+def test_a_rotated_client_secret_in_the_token_file_builds_a_new_factory(env):
+    oauth_dir, _ = env
+    _write_files(oauth_dir, ALL_SCOPES)
+    first = get_google_factory()
+    _rewrite_token(oauth_dir, client_secret="rotated")
+    second = get_google_factory()
+    assert second is not None and second is not first
+
+
+def test_a_rotated_client_file_secret_reaches_an_env_token_without_its_own(env):
+    """An env token lacking client_secret takes it from google_credentials.json on each resolve:
+    rotating that file must reach later callers, not stay behind in the shared factory."""
+    from pincer.config import get_settings_relaxed
+    from pincer.integrations.google.token_source import decode_json_blob, encode_json_blob
+
+    oauth_dir, _ = env
+    _write_files(oauth_dir, ALL_SCOPES)
+    (oauth_dir / "google_workspace_token.json").unlink()
+    token = decode_json_blob(_env_token(ALL_SCOPES))
+    del token["client_secret"]
+    get_settings_relaxed().google_token_json = SecretStr(encode_json_blob(token))
+    first = get_google_factory()
+    assert first is not None and first.auth.get_credentials().client_secret == "secret"
+
+    client_file = oauth_dir / "google_credentials.json"
+    client = json.loads(client_file.read_text())
+    client["installed"]["client_secret"] = "rotated"
+    client_file.write_text(json.dumps(client))
+    second = get_google_factory()
+
+    assert second is not None and second is not first
+    assert second.auth.get_credentials().client_secret == "rotated"
+
+
 def test_switching_off_drops_the_shared_factory(env):
     """Off is None every call; back on is a fresh factory, not the one from before the switch."""
     oauth_dir, cfg = env
@@ -572,3 +606,20 @@ async def test_each_request_gets_its_own_http_connection():
     assert first.http is not second.http
     assert first.http.http is not second.http.http  # the underlying httplib2.Http
     assert first.http.credentials is second.http.credentials  # one token, refreshed once
+
+
+async def test_each_request_connection_has_the_google_client_defaults():
+    """Per-request connections come from build_http: a timeout (a stalled Google call cannot block
+    its worker thread forever) and no 308 redirects (resumable Drive/Gmail uploads answer 308)."""
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.http import DEFAULT_HTTP_TIMEOUT_SEC
+
+    from pincer.integrations.google.service_factory import GoogleServiceFactory
+
+    auth = MagicMock()
+    auth.get_credentials.return_value = Credentials(token="ya29.fake")
+    svc = await GoogleServiceFactory(auth).get("calendar")
+
+    http = svc.calendars().get(calendarId="primary").http.http
+    assert http.timeout == DEFAULT_HTTP_TIMEOUT_SEC
+    assert 308 not in http.redirect_codes
