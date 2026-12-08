@@ -260,8 +260,8 @@ Always on, without setting anything:
   conversation's list with a system prompt that names tools that request lacks (issue #300), and a conversation
   whose primary is OpenAI-wire and whose failover is Claude re-writes Claude's prompt cache on a tool addition; both
   are bounded to the failed-over request.
-- Measured live on Anthropic direct, Sonnet 5.5, 234 tools: the first request costs $0.046 against $0.208 (22.3%); the
-  five-turn script $0.086 against $0.241 (35.7%); no thinking block was dropped; the tools and system prompt were
+- Measured live on Anthropic direct, Sonnet 5.5, 234 tools: the first request costs $0.046 against $0.208 (22.3%, from unrounded
+  totals); the five-turn script $0.086 against $0.241 (35.7%); no thinking block was dropped; the tools and system prompt were
   read from the cache on every request. Known limit: with adaptive thinking the addition of the previous turn is
   written again by the next request (`thinking: between_tools` reads it back), which raises the second request from
   $0.007 to $0.014; Pincer does not change the thinking setting for it. The compaction pair showed that the server's
@@ -274,7 +274,7 @@ Always on, without setting anything:
 #### Tool selection runs on every provider, with a cap of 50 and a headroom of 15
 
 - Selection used to apply only with an OpenAI-wire default or failover provider. It now applies whenever the
-  registry holds more than `PINCER_TOOL_SELECTION_MAX` tools and it can rank (the memory MCP server is configured)
+  registry holds more than `PINCER_TOOL_SELECTION_MAX` tools and it can rank (the memory MCP server is connected)
   or an OpenAI-wire provider can be reached, on Anthropic too: each conversation sends its own append-only tool list
   (the default tools, every tool of the memory MCP server, tools already called, and the best ranked matches)
   instead of every registered tool. A conversation's first turn sends `MAX - HEADROOM` tools; later turns append the
@@ -283,10 +283,12 @@ Always on, without setting anything:
   a fresh conversation). 127 stays the upper bound on `MAX`, which keeps OpenAI's 128-tool limit out of reach on
   any wire, including after a failover. Measured: the 20 always-included tools are 5,278 tokens and each surfaced
   tool about 208 tokens ($0.0005 at the 5-minute write rate); the defaults 50 and 15 stay.
-- Without the memory MCP server nothing can be ranked, and a selector would only cut the registry in registry
-  order, so an Anthropic-only `pincer run` or `pincer serve` without it keeps sending every tool, as a list (no
-  deferred mode: that needs the selector). An OpenAI-wire provider in the failover chain still gets the selector,
-  as before.
+- Without the memory MCP server connected nothing can be ranked, and a selector would only cut the registry in
+  registry order, so an Anthropic-only `pincer run` or `pincer serve` without it (not configured, or down at
+  startup) keeps sending every tool, as a list (no deferred mode: that needs the selector). This is decided on
+  every turn: a memory server that connects later turns selection on from then, and once it has been seen
+  connected a drop does not switch it off under a conversation. An OpenAI-wire provider in the failover chain still
+  gets the selector, as before.
 - To go back: `PINCER_TOOL_SELECTION_MAX=127` and `PINCER_TOOL_SELECTION_HEADROOM=27` restore the old sizes, but not
   the old gating (a deployment with the memory MCP server and more than 127 tools still selects).
   `PINCER_TOOL_SELECTION_ENABLED=false` turns selection off on every provider (every tool is sent, in list mode);

@@ -417,14 +417,17 @@ An explicit `PINCER_TOOL_SELECTION_HEADROOM` must stay below `MAX`: with the
 default `MAX` of 50, a headroom of 50 or more fails at startup unless you also
 raise `MAX`.
 
-Without the memory server (the standalone `pincer serve`, or a `pincer run`
-that does not configure it) there is nothing to rank on and no memory tools, so
+Without the memory server connected (the standalone `pincer serve`, or a
+`pincer run` that does not configure it or whose server is down) there is nothing to rank on and no memory tools, so
 a selector could only cut the registry in registry order. There it only selects
 (default and recent tools first, then registry order) when an OpenAI-wire
 provider is reachable, whose 128-tool limit can bite, and sends every tool
 otherwise: an Anthropic-only deployment keeps sending its whole list, with no
-deferred mode (that needs the selector). With the memory server configured,
-`pincer run` always selects above the cap, and the web chat shares that agent.
+deferred mode (that needs the selector). Pincer asks on every turn, so a memory
+server that connects later turns selection on from then, and once it has been
+seen connected a drop does not switch selection off under a conversation. With
+the memory server connected, `pincer run` selects above the cap, and the web chat
+shares that agent.
 
 **Deferred tools (`anthropic` with `claude-sonnet-5-5`).** On the built-in
 `anthropic` provider and that model (no other, and no compatible endpoint unless
@@ -510,7 +513,7 @@ Measured live on Anthropic direct, `claude-sonnet-5-5`, 234 tools, cold cache:
 deferred definitions are not billed (a probe counted 9,443 prompt tokens against
 51,810 with every tool declared) and a turn that appends tools cost 6.5 times less
 than editing the tool list; the first request of a conversation costs $0.046
-against $0.208 (22.3%) with `PINCER_PROMPT_CACHE_TTL=1h` and $0.033 against $0.131
+against $0.208 (22.3%, from unrounded totals) with `PINCER_PROMPT_CACHE_TTL=1h` and $0.033 against $0.131
 at `5m`; a five-turn script costs $0.086 against $0.241 (35.7%) at `1h`; no thinking
 block was dropped and the tools and the system prompt were read from the cache on
 every request. Known limit: with adaptive thinking the addition of the previous
