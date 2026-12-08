@@ -10,12 +10,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
 import anthropic
-from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
+from anthropic import AsyncAnthropic
 
 from pincer.exceptions import LLMError, LLMRateLimitError
+from pincer.llm.anthropic_http import key_header_client
 from pincer.llm.base import (
     LLMMessage,
     LLMResponse,
@@ -44,7 +44,6 @@ from pincer.llm.replay import replayable_raw, wire_tag
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable
 
-    import httpx2
     from anthropic.types import Message, Usage
     from anthropic.types.beta import BetaMessage, BetaUsage
     from anthropic.types.beta.beta_compaction_iteration_usage import BetaCompactionIterationUsage
@@ -62,8 +61,6 @@ _THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
 _ONE_HOUR: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
 _AUTOMATIC: dict[str, str] = {"type": "ephemeral"}
 _BREAKPOINTS: dict[str, dict[str, str]] = {"5m": _AUTOMATIC, "1h": _ONE_HOUR}
-# Ports of the schemes an Anthropic-wire endpoint is reached by, for comparing origins
-_DEFAULT_PORTS = {"http": 80, "https": 443}
 # On-demand compaction (issue #358): the request that asks for a summary carries the beta of
 # `COMPACTION_BETA`; `thinking.block_binding` (thinking-block binding controls) is accepted with `BINDING_BETA`
 _COMPACTION_PARAMETER = {"compaction": {"type": "summarize"}}
@@ -73,33 +70,6 @@ _TRANSIENT_ERROR_TYPES = frozenset({"overloaded_error", "api_error", "rate_limit
 # validator (a dropped message takes it along, a merge unions it) and `_place_additions` turns it into a system
 # message after the merged run; it never reaches a request body.
 _SURFACED = "_surfaced"
-
-
-def _origin(url: str) -> tuple[str, str, int | None]:
-    """Scheme, host and port of a URL, the scheme's default port filled in."""
-    parts = urlsplit(url)  # lower-cases the scheme and the host
-    return parts.scheme, parts.hostname or "", parts.port or _DEFAULT_PORTS.get(parts.scheme)
-
-
-def _key_header_client(base_url: str) -> httpx2.AsyncClient:
-    """The SDK's own default HTTP client (timeouts, limits, redirects, proxies) plus a request hook that sends the
-    key as `X-Api-Key` to the endpoint's origin and to no other.
-
-    The hook runs on every hop of a redirect. The SDK's `Authorization: Bearer <key>` becomes `X-Api-Key: <key>`;
-    where a hop has left the endpoint's origin the header is dropped (the HTTP layer drops `Authorization` there
-    by itself, but copies any other header, so the key would follow the redirect to the other host).
-    """
-    origin = _origin(base_url)
-
-    async def send_key_as_x_api_key(request: httpx2.Request) -> None:
-        if _origin(str(request.url)) != origin:
-            request.headers.pop("X-Api-Key", None)
-            return
-        bearer = request.headers.pop("Authorization", None)
-        if bearer is not None:
-            request.headers["X-Api-Key"] = bearer.removeprefix("Bearer ")
-
-    return DefaultAsyncHttpxClient(event_hooks={"request": [send_key_as_x_api_key]})
 
 
 class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
@@ -127,7 +97,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             model = settings.anthropic_compatible_model or settings.default_model
             # Only this endpoint, only when asked: the default client sends the key as a bearer token
             client_options = (
-                {"http_client": _key_header_client(base_url)} if settings.anthropic_compatible_x_api_key_header else {}
+                {"http_client": key_header_client(base_url)} if settings.anthropic_compatible_x_api_key_header else {}
             )
 
         # One explicit credential (the SDK then reads none from the environment), sent as `Authorization: Bearer`.
