@@ -612,6 +612,20 @@ def _adopt_reselection(
     return reselected, False
 
 
+def _resurface_after_recovery(
+    plan: ToolPlan | None,
+    tools: list[dict[str, Any]] | None,
+    carrier: LLMMessage,
+    view: list[LLMMessage],
+) -> None:
+    """Before a request is retried on the history `view` a recovery made (a cut, a pair repair): the messages
+    it dropped took their records with them, and the retry would declare tools no message surfaces. Add to the
+    record of `carrier` (the turn's user message, which the recovery never drops) what `view` lacks; what the
+    carrier already holds stays. No plan, nothing deferred, nothing to do."""
+    if plan is not None:
+        _record_surfaced(plan.core, _schema_names(tools), carrier, view)
+
+
 def _prompt_tools(plan: ToolPlan | None, tools: list[dict[str, Any]] | None) -> list[str]:
     """The tools the system prompt advertises: every registered tool when the turn declares its tools deferred
     (the model is given them all, and the prompt must not change as a conversation picks more), else the
@@ -1366,6 +1380,7 @@ class Agent:
             except LLMError as e:
                 outcome = await self._recover_from_rejected_history(session, e, recovery)
                 if outcome is _PairRecovery.RETRY:
+                    _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
                     continue
                 if _asks_for_resend(outcome, call_sids):
                     final_text = _SESSION_CLEARED_TEXT
@@ -1887,6 +1902,7 @@ class Agent:
                     if isinstance(e, LLMError) and not step_text:
                         outcome = await self._recover_from_rejected_history(session, e, recovery)
                         if outcome is _PairRecovery.RETRY:
+                            _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
                             continue
                         if _asks_for_resend(outcome, call_sids):
                             yield StreamChunk(StreamEventType.DONE, _SESSION_CLEARED_TEXT, cost_usd=total_cost)

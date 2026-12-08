@@ -665,3 +665,59 @@ async def test_a_skill_loaded_in_the_turn_that_fell_back_adds_its_tools_to_the_l
     assert _declared(after)[: len(_declared(retry))] == _declared(retry)
     assert {"t9", "t3"} <= set(_declared(after)) - set(_declared(retry))  # the skill's tools joined the list
     assert "system" not in _roles(after) and BETA not in _betas(llm, 2)
+
+
+# ── a request retried after a history cut (review fix B3) ────────────────────────────────────────────────────
+
+TOO_LONG = "prompt is too long: 250000 tokens > 200000 maximum"
+
+
+async def _say(agent: Agent, words: str, streaming: bool) -> None:
+    if streaming:
+        [c async for c in agent.handle_message_stream("user1", "test", words, memory=False)]
+    else:
+        await _turns(agent, words)
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
+async def test_the_request_retried_after_a_cut_surfaces_the_tools_the_cut_turn_had_surfaced(
+    deferred_settings, session_manager, cost_tracker, streaming
+):
+    from anthropic_sse import Reject
+
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(deferred_settings, [*_replies(1), Reject(400, TOO_LONG), *_replies(2)])
+    async with llm:
+        agent = _agent(deferred_settings, llm, session_manager, cost_tracker)
+        await _say(agent, "alpha", streaming)  # surfaces t5, t6 on its user message
+        await _say(agent, "beta", streaming)  # ranks t8, t2; its first request is too long, the cut drops turn 1
+        await _say(agent, "beta", streaming)  # nothing new
+
+    first, rejected, retry, third = llm.requests
+    assert _additions(first) == [(1, ["t5", "t6"])]  # precondition: the tools turn 1 surfaced
+    assert _additions(rejected) == [(1, ["t5", "t6"]), (4, ["t8", "t2"])]  # precondition: both turns were sent
+    assert _roles(retry) == ["user", "system"]  # precondition: the cut dropped turn 1
+    # the cut turn's tools are in the retry, after the turn's own, in one addition
+    assert _additions(retry) == [(1, ["t8", "t2", "t5", "t6"])]
+    assert _declared(retry) == NAMES
+    # and the next turn has them in place, once, with nothing new to add
+    assert _additions(third) == [(1, ["t8", "t2", "t5", "t6"])]
+    assert _roles(third) == ["user", "system", "assistant", "user"]
+
+
+async def test_the_retry_after_a_cut_does_not_surface_again_what_the_kept_turns_still_hold(
+    deferred_settings, session_manager, cost_tracker
+):
+    from anthropic_sse import Reject
+
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(deferred_settings, [*_replies(2), Reject(400, TOO_LONG), *_replies(1)])
+    async with llm:
+        agent = _agent(deferred_settings, llm, session_manager, cost_tracker)
+        await _turns(agent, "alpha", "beta", "alpha again")  # turn 3 picks nothing new; its first request is too long
+
+    *_, rejected, retry = llm.requests
+    assert _additions(rejected) == [(1, ["t5", "t6"]), (4, ["t8", "t2"])]  # precondition: turn 3 adds nothing
+    assert _roles(retry) == ["user", "system", "assistant", "user", "system"]  # precondition: turn 1 is gone
+    # turn 2's tools stay where they are; turn 3, which had no record, gains turn 1's and nothing else
+    assert _additions(retry) == [(1, ["t8", "t2"]), (4, ["t5", "t6"])]
