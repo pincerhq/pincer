@@ -56,6 +56,13 @@ _REDACT_RULES: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+def redact_sensitive(text: str) -> str:
+    """Scrub API keys, tokens, and passwords from a string."""
+    for pattern, replacement in _REDACT_RULES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 # ── Rate limiter ──────────────────────────────────────────────────────────────
 
 
@@ -143,9 +150,7 @@ class MCPSecurityGate:
 
     def redact_sensitive(self, text: str) -> str:
         """Scrub API keys, tokens, and passwords from a string."""
-        for pattern, replacement in _REDACT_RULES:
-            text = pattern.sub(replacement, text)
-        return text
+        return redact_sensitive(text)
 
     # ── Argument validation ───────────────────────────────────────────────────
 

@@ -39,7 +39,13 @@ from pincer.core.onboarding import (
     PROFILE_USAGE_INSTRUCTION,
 )
 from pincer.db.ids import new_id
-from pincer.exceptions import BudgetCheckFailedError, LLMError, LLMOutputTruncatedError, ToolNotFoundError
+from pincer.exceptions import (
+    BudgetCheckFailedError,
+    LLMError,
+    LLMOutputTruncatedError,
+    ToolNotFoundError,
+    ToolReportedError,
+)
 from pincer.llm.base import (
     BaseLLMProvider,
     ImageContent,
@@ -3089,6 +3095,14 @@ class Agent:
                 )
             except SandboxDenied as e:
                 logger.warning("Tool '%s' denied: %s", tool_call.name, e)
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    content=f"Error executing {tool_call.name}: {e}",
+                    is_error=True,
+                )
+            except ToolReportedError as e:
+                # An expected failure the tool reported, not a crash: no traceback.
+                logger.warning("Tool '%s' reported an error: %s", tool_call.name, e.log_message)
                 return ToolResult(
                     tool_call_id=tool_call.id,
                     content=f"Error executing {tool_call.name}: {e}",
