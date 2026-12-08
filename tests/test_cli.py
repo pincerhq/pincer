@@ -485,20 +485,29 @@ async def test_build_core_returns_core_components(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize(
-    ("fallbacks", "memory_server", "builds"),
+    ("fallbacks", "memory_tools", "selects"),
     [
-        ([], False, False),  # Anthropic only, nothing to rank on: every tool is sent, as before tool selection
-        (["openai"], False, True),  # an OpenAI-wire provider is reachable: its 128-tool limit can bite
-        ([], True, True),  # the memory MCP server ranks: the selector picks the turn's tools
+        ([], None, False),  # Anthropic only, no memory server configured: every tool is sent, as before selection
+        ([], [], False),  # configured but it failed to connect: nothing to rank on, every tool is sent
+        ([], ["memory_store"], True),  # connected: the selector picks the turn's tools
+        (["openai"], None, True),  # an OpenAI-wire provider is reachable: its 128-tool limit can bite
+        (["openai"], [], True),
     ],
-    ids=["anthropic-only-no-memory-server", "openai-fallback", "memory-server"],
+    ids=[
+        "anthropic-only-no-server",
+        "anthropic-only-server-down",
+        "memory-server",
+        "openai-fallback",
+        "openai-server-down",
+    ],
 )
 @pytest.mark.asyncio
-async def test_build_core_builds_a_tool_selector_only_where_it_can_rank_or_a_wire_caps_the_tools(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallbacks: list[str], memory_server: bool, builds: bool
+async def test_build_core_selects_tools_only_where_it_can_rank_or_a_wire_caps_the_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallbacks: list[str], memory_tools: list[str] | None, selects: bool
 ) -> None:
     """Without ranking a selector can only cut the registry at the cap in registry order: that is for a wire that
-    rejects more tools, never for an Anthropic-only deployment, which keeps sending every tool."""
+    rejects more tools, never for an Anthropic-only deployment, which keeps sending every tool. Whether the memory
+    server is connected is asked per turn, so one that comes up later turns selection on."""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
@@ -507,6 +516,7 @@ async def test_build_core_builds_a_tool_selector_only_where_it_can_rank_or_a_wir
 
     settings = _mock_settings_for_build_core(tmp_path)
     settings.tool_selection_enabled = True
+    settings.tool_selection_max = 50
     settings.default_provider = "anthropic"
     settings.fallback_providers = fallbacks
     settings.openai_compatible_provider = ""
@@ -517,15 +527,16 @@ async def test_build_core_builds_a_tool_selector_only_where_it_can_rank_or_a_wir
     mock_agent.tool_selector = None
     manager = MagicMock()
     manager.config = SimpleNamespace(servers=[SimpleNamespace(name="memory", enabled=True)])
-    manager.start = AsyncMock(return_value={"memory": True})
+    manager.start = AsyncMock(return_value={"memory": bool(memory_tools)})
     manager.total_tool_count.return_value = 3
+    manager.tool_names.return_value = memory_tools or []
     monkeypatch.setattr("pincer.core.session.SessionManager", MagicMock(return_value=AsyncMock()))
     monkeypatch.setattr("pincer.llm.cost_tracker.CostTracker", MagicMock(return_value=AsyncMock()))
     monkeypatch.setattr("pincer.security.rate_limiter.get_rate_limiter", MagicMock(return_value=MagicMock()))
     monkeypatch.setattr("pincer.llm.router.LLMRouter", MagicMock(return_value=mock_router))
     monkeypatch.setattr("pincer.tools.bootstrap.register_default_tools", MagicMock(return_value={}))
     monkeypatch.setattr("pincer.core.agent.Agent", MagicMock(return_value=mock_agent))
-    if memory_server:
+    if memory_tools is not None:
         monkeypatch.setattr("pincer.mcp.MCPClientManager", MagicMock(return_value=manager))
         monkeypatch.setattr(
             "pincer.mcp.load_mcp_config", MagicMock(return_value=SimpleNamespace(enabled=True, servers=[1]))
@@ -535,9 +546,13 @@ async def test_build_core_builds_a_tool_selector_only_where_it_can_rank_or_a_wir
 
     core = await _build_core(settings)
 
-    assert isinstance(core.agent.tool_selector, ToolSelector) is builds
-    if memory_server:
-        assert core.mcp_manager is manager  # precondition: the manager was built, so the memory server is there
+    selector = core.agent.tool_selector
+    assert isinstance(selector, ToolSelector)  # precondition: selection is enabled
+    schemas = [{"name": f"t{i}"} for i in range(60)]  # over the cap
+    assert selector.applies(schemas) is selects
+    if memory_tools == []:  # the server comes up later
+        manager.tool_names.return_value = ["memory_store"]
+        assert selector.applies(schemas) is True
 
 
 @pytest.mark.asyncio

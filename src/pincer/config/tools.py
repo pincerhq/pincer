@@ -65,8 +65,8 @@ class ToolSettings(BaseModel):
             "every tool of memory_mcp_server, tools used earlier in the conversation, and the best semantic "
             "matches for the request (ranked on memory_mcp_server). Applies on every provider. Ranking and the "
             "memory tools need memory_mcp_server; without it (standalone 'pincer serve', or a 'pincer run' that "
-            "does not configure it) selection only trims by registry order, so a selector is built only when an "
-            "OpenAI-wire provider is reachable"
+            "does not configure it or whose server is down) selection only trims by registry order, so it applies only "
+            "when an OpenAI-wire provider is reachable (checked on every turn)"
         ),
     )
     tool_selection_max: int = Field(

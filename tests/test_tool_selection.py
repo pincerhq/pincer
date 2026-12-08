@@ -109,6 +109,40 @@ def selection_settings(settings: Settings, request: pytest.FixtureRequest) -> Se
     )
 
 
+async def test_without_a_wire_that_caps_the_tools_selection_waits_for_the_memory_server_to_be_connected(
+    selection_settings: Settings,
+) -> None:
+    """A deployment whose only provider takes any number of tools selects only where it can rank: a memory
+    server that failed to start sends every tool, and one that connects later turns selection on from then."""
+    manager = FakeManager(FakeIndexSession())
+    selector = ToolSelector(cast("MCPClientManager", manager), selection_settings, unranked_ok=False)
+    schemas = _schemas(_registry_names())
+    assert len(schemas) > selection_settings.tool_selection_max  # precondition: over the cap
+
+    manager.connected = False  # failed at boot
+    assert selector.applies(schemas) is False
+    assert await selector.select(schemas, "hello") is schemas  # every tool, in the registry's order
+
+    manager.connected = True  # the health loop connected it later
+    assert selector.applies(schemas) is True
+    assert len(await selector.select(schemas, "hello")) < len(schemas)
+
+    manager.connected = False  # a drop later in the run does not change a conversation's list under it
+    assert selector.applies(schemas) is True
+
+
+@pytest.mark.parametrize("manager", [None, "disconnected"], ids=["no-manager", "server-down"])
+async def test_a_selector_that_may_select_unranked_applies_above_the_cap_whatever_the_server(
+    selection_settings: Settings, manager: str | None
+) -> None:
+    fake = None
+    if manager is not None:
+        fake = FakeManager(FakeIndexSession())
+        fake.connected = False
+    selector = ToolSelector(cast("MCPClientManager | None", fake), selection_settings)  # the default
+    assert selector.applies(_schemas(_registry_names())) is True
+
+
 async def test_at_or_below_limit_returns_schemas_unchanged(selection_settings: Settings) -> None:
     session = FakeIndexSession()
     schemas = _schemas([f"t{i}" for i in range(127)])

@@ -774,17 +774,15 @@ async def _build_core(settings: Settings) -> CoreComponents:
 
         if isinstance(memory_store, MCPMemoryBackend):
             memory_store.set_mcp_manager(mcp_manager)
-    ranks = mcp_manager is not None and any(
-        server.name == settings.memory_mcp_server and server.enabled for server in mcp_manager.config.servers
-    )
-    if settings.tool_selection_enabled and (ranks or openai_wire_reachable(settings)):
+    if settings.tool_selection_enabled:
         from pincer.tools.selection import ToolSelector
 
-        # Without the memory MCP server there is no ranking, and a selector would only cut the registry at the
-        # cap in registry order: that is for a wire that rejects more tools, not for an Anthropic-only
-        # deployment, which keeps sending every tool. The index warm-up (start_sync) runs once the caller has
+        # Without the memory MCP server connected there is no ranking, and a selector would only cut the registry
+        # at the cap in registry order: that is for a wire that rejects more tools, not for an Anthropic-only
+        # deployment, which keeps sending every tool. The selector asks per turn, so a server that is down at
+        # boot and comes up later is picked up. The index warm-up (start_sync) runs once the caller has
         # registered every tool.
-        agent.tool_selector = ToolSelector(mcp_manager, settings)
+        agent.tool_selector = ToolSelector(mcp_manager, settings, unranked_ok=openai_wire_reachable(settings))
 
     return CoreComponents(
         session_mgr=session_mgr,

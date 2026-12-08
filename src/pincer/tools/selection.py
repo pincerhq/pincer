@@ -1,8 +1,9 @@
 """
 ToolSelector — keeps each chat turn under ``tool_selection_max`` tools (tool RAG).
 
-Selection applies on every provider. OpenAI-wire providers reject a request with
-more than 128 tools (``tool_selection_max`` is capped at 127 for every wire, so a
+Selection applies on every provider, where it can rank (the memory MCP server is connected) or an OpenAI-wire
+provider can be reached; an Anthropic-only deployment without the memory server keeps every tool. OpenAI-wire
+providers reject a request with more than 128 tools (``tool_selection_max`` is capped at 127 for every wire, so a
 conversation's list stays valid after a failover), and on every wire a long tool
 list is a large part of each request. When the registry holds more than
 ``tool_selection_max`` tools, a turn gets, without duplicates:
@@ -98,10 +99,14 @@ def _grown(
 class ToolSelector:
     """Picks at most ``tool_selection_max`` tool schemas for a chat turn."""
 
-    def __init__(self, mcp_manager: MCPClientManager | None, settings: Settings) -> None:
+    def __init__(self, mcp_manager: MCPClientManager | None, settings: Settings, *, unranked_ok: bool = True) -> None:
+        """`unranked_ok` False: select only while the memory MCP server can rank (a deployment whose providers
+        take any number of tools keeps sending every tool until then, instead of cutting the registry in order)."""
         self._mcp_manager = mcp_manager
         self._settings = settings
         self._server = settings.memory_mcp_server
+        self._unranked_ok = unranked_ok
+        self._can_rank_seen = False
         self._synced_version: str | None = None
         self._sync_task: asyncio.Task[None] | None = None
         self._sync_task_version: str | None = None
@@ -115,8 +120,16 @@ class ToolSelector:
     # ── Public API ────────────────────────────────────────
 
     def applies(self, schemas: list[dict[str, Any]]) -> bool:
-        """Whether `select` trims these schemas (more than the cap, on any provider)."""
-        return len(schemas) > self._settings.tool_selection_max
+        """Whether `select` trims these schemas: more than the cap, and (see `unranked_ok`) the memory MCP server
+        connected. Asked on every turn, so a server that failed to start or comes up later is handled when it does.
+        Once the server has been seen connected a drop does not switch selection off, which would change a
+        conversation's tool list under it."""
+        return len(schemas) > self._settings.tool_selection_max and (self._unranked_ok or self._can_rank())
+
+    def _can_rank(self) -> bool:
+        if not self._can_rank_seen and self._mcp_manager is not None:
+            self._can_rank_seen = bool(self._mcp_manager.tool_names(self._server))
+        return self._can_rank_seen
 
     def start_sync(self, schemas: list[dict[str, Any]]) -> None:
         """Warm the index up in the background (no-op when selection doesn't apply or without a server)."""
