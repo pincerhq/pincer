@@ -375,6 +375,55 @@ async def test_registry_keyed_by_mcp_name_keeps_approval(name):
     assert calls == []
 
 
+async def test_registry_keyed_by_mcp_name_shows_attachment_paths_resolved_on_approval(tmp_path, monkeypatch):
+    """The approval prompt is built with the registry's own key (`pincer_send`), so the tool's
+    file_path_params are found and the path is shown resolved, with its size."""
+    import pincer.tools.attachments as att
+    from pincer.storage.workspace import Workspace
+
+    root = tmp_path / "storage" / "workspace"
+    workspace = Workspace(root, root)
+    workspace.ensure()
+    monkeypatch.setattr(att, "_workspace", lambda: workspace)
+    (root / "downloads").mkdir(parents=True, exist_ok=True)
+    (root / "downloads" / "report.pdf").write_bytes(b"x" * 2500)
+
+    calls: list[dict] = []
+
+    async def send(**kwargs) -> str:
+        calls.append(kwargs)
+        return "sent"
+
+    reg = ToolRegistry()
+    reg.register(
+        name="pincer_send",
+        description="Send a file.",
+        handler=send,
+        parameters={"type": "object", "properties": {"path": {"type": "array", "items": {"type": "string"}}}},
+        require_approval=True,
+        file_path_params=("path",),
+    )
+    server = MCPServer("test")
+    approval_cb = AsyncMock(return_value=False)
+    PincerToolExporter(reg, expose_tools=["send"], approval_callback=approval_cb).export_to(server)
+
+    result = served_text(await server.call_tool("pincer_send", {"path": ["report.pdf"]}))
+
+    assert result.startswith("[Denied]")
+    assert "• downloads/report.pdf (2 KB)" in approval_cb.call_args[0][1]["path"]
+    assert calls == []
+
+
+def test_calendar_today_alias_in_both_spellings_is_registered_once(caplog):
+    server = MCPServer("test")
+    exporter = PincerToolExporter(ToolRegistry(), expose_tools=["calendar_today", "pincer_calendar_today"])
+
+    with caplog.at_level("WARNING"):
+        assert exporter.export_to(server) == 1
+    assert exporter.registered_names == ["pincer_calendar_today", "pincer_ask_user"]
+    assert not [r for r in caplog.records if "already exists" in r.getMessage()]
+
+
 @pytest.mark.parametrize(
     "schema",
     [
