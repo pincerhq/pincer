@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from pincer.mcp.exporter import PincerToolExporter
 
@@ -22,9 +22,11 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mcp.server.mcpserver import MCPServer
+    from starlette.applications import Starlette
 
     from pincer.core.approval import ApprovalOutcome
     from pincer.mcp.auth import MCPAuthProvider
+    from pincer.mcp.auth.models import AuthServerConfig
     from pincer.mcp.config import MCPServerExportConfig
     from pincer.mcp.prompts import PromptRegistry
     from pincer.mcp.resources import ResourceRegistry
@@ -80,7 +82,13 @@ class PincerMCPServer:
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
     async def start(self) -> None:
-        """Initialize the MCP server, register tools, start serving in a background task."""
+        """Initialize the MCP server, register tools, start serving in a background task.
+
+        Raises:
+            RuntimeError: the ``mcp`` package is not installed, or auth is configured (an
+                ``[mcp.server.auth]`` table, or an ``auth_provider``) but could not be set up.
+                Nothing is served in either case.
+        """
         try:
             from mcp.server.mcpserver import MCPServer
         except ImportError as e:
@@ -116,77 +124,14 @@ class PincerMCPServer:
         # The auth middleware below must land on this app, the one that is served.
         app = streamable_http_app(server, host=self._config.host, path=self._config.path)
 
-        # Wire OAuth 2.1 auth if configured
-        if self._config.auth is not None and getattr(self._config.auth, "enabled", False):
-            with contextlib.suppress(Exception):
-                from pathlib import Path
-
-                from pincer.mcp.auth import ClientRegistry, MCPAuthMiddleware, TokenService, mount_oauth_endpoints
-
-                auth_cfg = self._config.auth
-                resource_uri = f"http://{self._config.host}:{self._config.port}{self._config.path}"
-                issuer = f"http://{self._config.host}:{self._config.port}"
-                key_path = Path.home() / ".pincer" / "mcp_signing_key.pem"
-
-                token_svc = TokenService(
-                    issuer=issuer,
-                    signing_key_path=key_path,
-                    access_lifetime=getattr(auth_cfg, "token_lifetime", 3600),
-                    refresh_lifetime=getattr(auth_cfg, "refresh_token_lifetime", 86400),
-                )
-                client_reg = ClientRegistry(
-                    static_clients=getattr(auth_cfg, "static_clients", []),
-                    dcr_enabled=getattr(auth_cfg, "dcr_enabled", True),
-                    max_clients=getattr(auth_cfg, "dcr_max_clients", 20),
-                )
-                mount_oauth_endpoints(
-                    app,
-                    token_svc,
-                    client_reg,
-                    None,
-                    resource_uri=resource_uri,
-                    issuer=issuer,
-                )
-                localhost_bypass = getattr(auth_cfg, "localhost_bypass", True)
-                app.add_middleware(
-                    MCPAuthMiddleware,
-                    token_service=token_svc,
-                    resource_uri=resource_uri,
-                    issuer=issuer,
-                    localhost_bypass=localhost_bypass,
-                )
-                logger.info("OAuth 2.1 enabled on MCP server (issuer=%s)", issuer)
-
-        # Legacy HS256 auth provider (backward compat)
-        elif self._auth_provider:
-            with contextlib.suppress(Exception):
-                # Use the legacy middleware path via the old MCPAuthProvider API
-                from starlette.middleware.base import BaseHTTPMiddleware
-                from starlette.responses import JSONResponse
-
-                auth_prov = self._auth_provider
-
-                class _LegacyMiddleware(BaseHTTPMiddleware):
-                    async def dispatch(self, request: Any, call_next: Any) -> Any:
-                        if auth_prov.is_localhost(request.client.host if request.client else ""):
-                            return await call_next(request)
-                        if request.url.path == "/oauth/token" and request.method == "POST":
-                            form = await request.form()
-                            token = auth_prov.issue_token(
-                                str(form.get("client_id", "")),
-                                str(form.get("client_secret", "")),
-                            )
-                            if token:
-                                return JSONResponse({"access_token": token, "token_type": "Bearer"})
-                            return JSONResponse({"error": "invalid_client"}, status_code=401)
-                        auth_hdr = request.headers.get("Authorization", "")
-                        if not auth_hdr.startswith("Bearer "):
-                            return JSONResponse({"error": "unauthorized"}, status_code=401)
-                        if not auth_prov.validate_token(auth_hdr[7:]):
-                            return JSONResponse({"error": "invalid_token"}, status_code=401)
-                        return await call_next(request)
-
-                app.add_middleware(_LegacyMiddleware)
+        # Auth that is configured but can't be wired must stop the server, never leave it open.
+        try:
+            if self._wire_auth(app):
+                # Starlette builds the middleware lazily on the first request; build it now so a
+                # middleware that can't be constructed fails here rather than after we report success.
+                app.middleware_stack = app.build_middleware_stack()
+        except Exception as e:
+            await self._fail_auth_wiring(e)
 
         self._serve_task = asyncio.create_task(
             uvicorn_server(
@@ -203,10 +148,90 @@ class PincerMCPServer:
             self.endpoint,
             self._exposed_count,
         )
+        await self._audit_connect(success=True)
 
+    def _wire_auth(self, app: Starlette) -> bool:
+        """Add the configured auth to *app*: OAuth 2.1 if enabled, else the legacy provider.
+
+        Returns False when no auth is configured.
+        """
+        auth_cfg = self._config.checked_auth()
+        if auth_cfg is not None and auth_cfg.enabled:
+            self._wire_oauth(app, auth_cfg)
+            return True
+        if self._auth_provider:
+            self._wire_legacy_auth(app, self._auth_provider)
+            return True
+        return False
+
+    def _wire_oauth(self, app: Starlette, auth_cfg: AuthServerConfig) -> None:
+        """Mount the OAuth 2.1 endpoints on *app* and require a bearer token on every other request."""
+        from pathlib import Path
+
+        from pincer.mcp.auth import ClientRegistry, MCPAuthMiddleware, TokenService, mount_oauth_endpoints
+
+        resource_uri = self.endpoint
+        issuer = f"http://{self._config.host}:{self._config.port}"
+        token_svc = TokenService(
+            issuer=issuer,
+            signing_key_path=Path.home() / ".pincer" / "mcp_signing_key.pem",
+            access_lifetime=auth_cfg.token_lifetime,
+            refresh_lifetime=auth_cfg.refresh_token_lifetime,
+        )
+        client_reg = ClientRegistry(
+            static_clients=auth_cfg.static_clients,
+            dcr_enabled=auth_cfg.dcr_enabled,
+            max_clients=auth_cfg.dcr_max_clients,
+        )
+        mount_oauth_endpoints(app, token_svc, client_reg, None, resource_uri=resource_uri, issuer=issuer)
+        app.add_middleware(
+            MCPAuthMiddleware,
+            token_service=token_svc,
+            resource_uri=resource_uri,
+            issuer=issuer,
+            localhost_bypass=auth_cfg.localhost_bypass,
+        )
+        logger.info("OAuth 2.1 enabled on MCP server (issuer=%s)", issuer)
+
+    @staticmethod
+    def _wire_legacy_auth(app: Starlette, auth_prov: MCPAuthProvider) -> None:
+        """Legacy HS256 auth (backward compat): require a token from the old MCPAuthProvider API."""
+        from starlette.middleware.base import BaseHTTPMiddleware
+        from starlette.responses import JSONResponse
+
+        class _LegacyMiddleware(BaseHTTPMiddleware):
+            async def dispatch(self, request: Any, call_next: Any) -> Any:
+                if auth_prov.is_localhost(request.client.host if request.client else ""):
+                    return await call_next(request)
+                if request.url.path == "/oauth/token" and request.method == "POST":
+                    form = await request.form()
+                    token = auth_prov.issue_token(
+                        str(form.get("client_id", "")),
+                        str(form.get("client_secret", "")),
+                    )
+                    if token:
+                        return JSONResponse({"access_token": token, "token_type": "Bearer"})
+                    return JSONResponse({"error": "invalid_client"}, status_code=401)
+                auth_hdr = request.headers.get("Authorization", "")
+                if not auth_hdr.startswith("Bearer "):
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+                if not auth_prov.validate_token(auth_hdr[7:]):
+                    return JSONResponse({"error": "invalid_token"}, status_code=401)
+                return await call_next(request)
+
+        app.add_middleware(_LegacyMiddleware)
+
+    async def _fail_auth_wiring(self, error: Exception) -> NoReturn:
+        """Auth was configured but couldn't be wired: refuse to serve rather than serve without it."""
+        logger.error("MCP server auth setup failed; not serving: %s", error)
+        self._mcp_server = None
+        await self._audit_connect(success=False)
+        raise RuntimeError(f"MCP server auth setup failed; refusing to serve without auth: {error}") from error
+
+    async def _audit_connect(self, *, success: bool) -> None:
         if self._audit_logger:
             with contextlib.suppress(Exception):
-                await self._audit_logger.log_connect("mcp_server_export", success=True)
+                await self._audit_logger.log_connect("mcp_server_export", success=success)
 
     async def stop(self) -> None:
         """Cancel the background server task and clean up."""

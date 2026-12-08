@@ -1915,14 +1915,14 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
                     (lambda q: agent._ask_user_on_active_channel(q)) if agent._ask_user_callback else None
                 ),
             )
-            agent.mcp_server = mcp_server
             await mcp_server.start()
+            agent.mcp_server = mcp_server
             arm_mcp_server_stop(mcp_server.stop)
             console.print(
                 f"[green]MCP server started at {mcp_server.endpoint} ({mcp_server.exposed_tool_count} tool(s))[/green]"
             )
     except Exception as e:
-        console.print(f"[yellow]MCP server startup error: {e}[/yellow]")
+        console.print(f"[red]MCP server not started: {e}[/red]")
 
     return await _serve_api_and_announce(settings, agent, ms, router, shutdown, lease)
 

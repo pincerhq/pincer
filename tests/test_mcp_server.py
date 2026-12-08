@@ -8,11 +8,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from pincer.mcp.auth.models import AuthServerConfig
 from pincer.mcp.config import MCPServerExportConfig
 from pincer.mcp.server import PincerMCPServer
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -257,24 +258,106 @@ async def test_served_app_is_the_one_carrying_the_legacy_auth_middleware():
             await server.stop()
 
 
-async def test_served_app_is_the_one_carrying_the_oauth_middleware(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+def _oauth_auth() -> AuthServerConfig:
+    """OAuth on, no localhost bypass (test clients look remote anyway), no dynamic registration."""
+    return AuthServerConfig(enabled=True, localhost_bypass=False, dcr_enabled=False)
 
+
+async def _assert_oauth_served(served_app: Any) -> None:
+    unauthenticated = await _remote_get(served_app, "/mcp")
+    assert unauthenticated.status_code == 401
+    assert "resource_metadata" in unauthenticated.headers["WWW-Authenticate"]
+
+    metadata = await _remote_get(served_app, "/.well-known/oauth-authorization-server")
+    assert metadata.status_code == 200
+    assert metadata.json()["issuer"] == "http://127.0.0.1:18800"
+
+
+async def test_served_app_is_the_one_carrying_the_oauth_middleware(tmp_path, monkeypatch):
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-    auth = SimpleNamespace(enabled=True, localhost_bypass=False, static_clients=[], dcr_enabled=False)
-    server = PincerMCPServer(config=_make_config(auth=auth), tool_registry=_make_registry())
+    server = PincerMCPServer(config=_make_config(auth=_oauth_auth()), tool_registry=_make_registry())
 
     with _real_app_without_network() as uvicorn_config:
         await server.start()
         try:
-            served_app = uvicorn_config.call_args.args[0]
-
-            unauthenticated = await _remote_get(served_app, "/mcp")
-            assert unauthenticated.status_code == 401
-            assert "resource_metadata" in unauthenticated.headers["WWW-Authenticate"]
-
-            metadata = await _remote_get(served_app, "/.well-known/oauth-authorization-server")
-            assert metadata.status_code == 200
-            assert metadata.json()["issuer"] == "http://127.0.0.1:18800"
+            await _assert_oauth_served(uvicorn_config.call_args.args[0])
         finally:
             await server.stop()
+
+
+async def test_oauth_from_pincer_toml_reaches_the_served_app(tmp_path, monkeypatch):
+    """[mcp.server.auth] in pincer.toml, as documented, turns OAuth on for the served app."""
+    from pincer.mcp.config import load_mcp_config
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    (tmp_path / "pincer.toml").write_text(
+        "[mcp.server]\nenabled = true\n[mcp.server.auth]\nenabled = true\nlocalhost_bypass = false\n"
+    )
+    server = PincerMCPServer(config=load_mcp_config(tmp_path).server, tool_registry=_make_registry())
+
+    with _real_app_without_network() as uvicorn_config:
+        await server.start()
+        try:
+            await _assert_oauth_served(uvicorn_config.call_args.args[0])
+        finally:
+            await server.stop()
+
+
+# ── Auth wiring failure: refuse to serve ──────────────────────────────────────
+
+
+@contextlib.asynccontextmanager
+async def _refuses_to_serve(server: PincerMCPServer, caplog: Any) -> AsyncIterator[pytest.ExceptionInfo[RuntimeError]]:
+    """Run ``server.start()`` and check it raised, logged at ERROR, and served nothing."""
+    with _real_app_without_network() as uvicorn_config, caplog.at_level("ERROR", logger="pincer.mcp.server"):
+        with pytest.raises(RuntimeError, match="auth setup failed") as exc_info:
+            await server.start()
+        uvicorn_config.assert_not_called()
+    assert server.running is False
+    assert any("auth setup failed" in r.getMessage() for r in caplog.records)
+    yield exc_info
+
+
+async def test_oauth_wiring_failure_stops_start_and_does_not_serve(tmp_path, monkeypatch, caplog):
+    # ~/.pincer is a file, so TokenService can't create the signing key under it.
+    (tmp_path / ".pincer").write_text("not a directory")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    audit = AsyncMock()
+    config = _make_config(auth=_oauth_auth())
+    server = PincerMCPServer(config=config, tool_registry=_make_registry(), audit_logger=audit)
+
+    async with _refuses_to_serve(server, caplog) as exc_info:
+        assert isinstance(exc_info.value.__cause__, OSError)
+    audit.log_connect.assert_awaited_once_with("mcp_server_export", success=False)
+
+
+async def test_legacy_auth_wiring_failure_stops_start_and_does_not_serve(caplog):
+    audit = AsyncMock()
+    server = PincerMCPServer(
+        config=_make_config(), tool_registry=_make_registry(), auth_provider=MagicMock(), audit_logger=audit
+    )
+
+    with patch("starlette.applications.Starlette.add_middleware", side_effect=RuntimeError("boom")):
+        async with _refuses_to_serve(server, caplog) as exc_info:
+            assert str(exc_info.value.__cause__) == "boom"
+    audit.log_connect.assert_awaited_once_with("mcp_server_export", success=False)
+
+
+async def test_auth_middleware_that_cannot_be_built_stops_start(tmp_path, monkeypatch, caplog):
+    """Starlette builds middleware on the first request; start() must surface the failure first."""
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    server = PincerMCPServer(config=_make_config(auth=_oauth_auth()), tool_registry=_make_registry())
+
+    with patch("pincer.mcp.auth.MCPAuthMiddleware.__init__", side_effect=TypeError("bad middleware")):
+        async with _refuses_to_serve(server, caplog) as exc_info:
+            assert str(exc_info.value.__cause__) == "bad middleware"
+
+
+async def test_bad_auth_table_stops_start(tmp_path, caplog):
+    from pincer.mcp.config import load_mcp_config
+
+    (tmp_path / "pincer.toml").write_text("[mcp.server]\nenabled = true\n[mcp.server.auth]\nenable = true\n")
+    server = PincerMCPServer(config=load_mcp_config(tmp_path).server, tool_registry=_make_registry())
+
+    async with _refuses_to_serve(server, caplog) as exc_info:
+        assert isinstance(exc_info.value.__cause__, ValueError)

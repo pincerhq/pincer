@@ -839,3 +839,56 @@ def test_bad_approver_keeps_mcp_client_servers(tmp_path: Path) -> None:
     )
     cfg = load_mcp_config(tmp_path)
     assert [s.name for s in cfg.servers] == ["websearch"]
+
+
+# ── [mcp.server.auth] ─────────────────────────────────────────────────────────
+
+
+def test_server_export_auth_is_read_from_toml(tmp_path: Path) -> None:
+    from pincer.mcp.auth.models import AuthServerConfig
+
+    (tmp_path / "pincer.toml").write_text(
+        "[mcp.server]\nenabled = true\n"
+        "[mcp.server.auth]\nenabled = true\nlocalhost_bypass = false\ntoken_lifetime = 600\ndcr_enabled = false\n"
+        '[[mcp.server.auth.static_clients]]\nclient_id = "my-cursor"\n'
+    )
+    auth = load_mcp_config(tmp_path).server.checked_auth()
+    assert auth == AuthServerConfig(
+        enabled=True,
+        localhost_bypass=False,
+        token_lifetime=600,
+        dcr_enabled=False,
+        static_clients=[{"client_id": "my-cursor"}],
+    )
+
+
+def test_server_export_auth_defaults_to_none(tmp_path: Path) -> None:
+    (tmp_path / "pincer.toml").write_text("[mcp.server]\nenabled = true\n")
+    assert load_mcp_config(tmp_path).server.checked_auth() is None
+
+
+@pytest.mark.parametrize(
+    ("table", "match"),
+    [
+        ("enable = true", "unknown key"),  # a typo must not silently leave the server open
+        ('enabled = "true"', "enabled must be bool, got str"),
+        ("token_lifetime = true", "token_lifetime must be int, got bool"),
+        ("dcr_max_clients = 0", "dcr_max_clients must be positive"),
+        ("host = '0.0.0.0'", "unknown key"),  # host/port/path belong to [mcp.server]
+        ("static_clients = [{ client_name = 'x' }]", "static_clients entry"),
+    ],
+)
+def test_server_export_bad_auth_fails_closed(tmp_path: Path, table: str, match: str) -> None:
+    (tmp_path / "pincer.toml").write_text(f"[mcp.server]\nenabled = true\n[mcp.server.auth]\n{table}\n")
+    with pytest.raises(ValueError, match=match):
+        load_mcp_config(tmp_path).server.checked_auth()
+
+
+def test_bad_auth_keeps_mcp_client_servers(tmp_path: Path) -> None:
+    # Only the MCP server is stopped by a bad auth table; [[mcp.servers]] still load.
+    (tmp_path / "pincer.toml").write_text(
+        '[[mcp.servers]]\nname = "websearch"\ntransport = "stdio"\ncommand = "python"\n'
+        "[mcp.server]\nenabled = true\n[mcp.server.auth]\nenable = true\n"
+    )
+    cfg = load_mcp_config(tmp_path)
+    assert [s.name for s in cfg.servers] == ["websearch"]

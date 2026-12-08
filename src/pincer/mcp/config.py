@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from pincer.config.main import Settings
+    from pincer.mcp.auth.models import AuthServerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,18 @@ DEFAULT_EXPOSE_TOOLS = (
     "load_skill",
     "load_skill_reference",
 )
+# The keys [mcp.server.auth] accepts and their TOML types. host/port/path come from [mcp.server].
+_AUTH_KEY_TYPES: dict[str, type] = {
+    "enabled": bool,
+    "localhost_bypass": bool,
+    "token_lifetime": int,
+    "refresh_token_lifetime": int,
+    "dcr_enabled": bool,
+    "dcr_max_clients": int,
+    "default_scopes": str,
+    "max_scopes": str,
+    "static_clients": list,
+}
 
 
 def missing_export_log_level(tool_name: str) -> int:
@@ -183,8 +196,9 @@ class MCPServerExportConfig:
     sampling: MCPSamplingConfig = field(default_factory=MCPSamplingConfig)
     # Webhook URL for webhook approval mode
     webhook_url: str | None = None
-    # OAuth 2.1 auth config (None = disabled, uses localhost bypass)
-    auth: Any | None = None
+    # [mcp.server.auth] exactly as written in pincer.toml, or an AuthServerConfig; read it via
+    # checked_auth(). None means no OAuth. Kept raw so a bad value stops only the MCP server.
+    auth: object = None
     # `approver` exactly as written in pincer.toml; read it via checked_approver().
     # Kept raw so a bad value stops only the MCP server, not the [mcp] section.
     approver: object = None
@@ -206,6 +220,37 @@ class MCPServerExportConfig:
         if not raw.strip():
             raise ValueError('[mcp.server] approver is blank; set a pincer_user_id or remove the key (or use "")')
         return raw.strip()
+
+    def checked_auth(self) -> AuthServerConfig | None:
+        """The OAuth 2.1 settings from ``[mcp.server.auth]``, or None when the table is absent.
+
+        Raises:
+            ValueError: an unknown key, a value of the wrong type, a non-positive lifetime or
+                client limit, or a static client without a ``client_id``. This setting
+                protects the server, so a typo such as ``enable = true`` must stop it rather
+                than leave it open.
+        """
+        from pincer.mcp.auth.models import AuthServerConfig
+
+        raw = self.auth
+        if raw is None or isinstance(raw, AuthServerConfig):
+            return raw
+        if not isinstance(raw, dict):
+            raise ValueError(f"[mcp.server.auth] must be a table, got {type(raw).__name__}")
+        unknown = sorted(set(raw) - set(_AUTH_KEY_TYPES))
+        if unknown:
+            raise ValueError(f"[mcp.server.auth] unknown key(s): {', '.join(unknown)}")
+        for key, value in raw.items():
+            expected = _AUTH_KEY_TYPES[key]
+            # bool is an int subclass: `token_lifetime = true` must not pass as 1.
+            if not isinstance(value, expected) or (expected is int and isinstance(value, bool)):
+                raise ValueError(f"[mcp.server.auth] {key} must be {expected.__name__}, got {type(value).__name__}")
+            if isinstance(value, int) and not isinstance(value, bool) and value <= 0:
+                raise ValueError(f"[mcp.server.auth] {key} must be positive, got {value}")
+        for client in raw.get("static_clients", []):
+            if not isinstance(client, dict) or not isinstance(client.get("client_id"), str):
+                raise ValueError("[mcp.server.auth] each static_clients entry must be a table with a client_id")
+        return AuthServerConfig(**raw)
 
 
 @dataclass(frozen=True)
@@ -498,6 +543,7 @@ def _parse_mcp_config(mcp_raw: dict[str, Any], pincer_vars: dict[str, str] | Non
         approval_policy=approval_policy,
         sampling=sampling,
         webhook_url=srv_raw.get("webhook_url"),
+        auth=srv_raw.get("auth"),
         approver=srv_raw.get("approver"),
     )
     return MCPConfig(
