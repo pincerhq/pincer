@@ -60,6 +60,10 @@ class ToolNotFoundError(ToolError):
     """Requested tool does not exist in registry."""
 
 
+class ToolReportedError(ToolError):
+    """The tool ran and reported a failure itself (e.g. an MCP result with is_error); not a crash."""
+
+
 class ChannelError(PincerError):
     """Error in a messaging channel."""
 

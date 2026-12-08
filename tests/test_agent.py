@@ -28,7 +28,7 @@ from pincer.core.agent import (
 )
 from pincer.core.approval import ApprovalOutcome
 from pincer.core.session import SessionManager
-from pincer.exceptions import LLMError, LLMOutputTruncatedError
+from pincer.exceptions import LLMError, LLMOutputTruncatedError, ToolReportedError
 from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, StreamTurnEvent, ToolCall, ToolResult
 from pincer.tools.builtin import files
 from pincer.tools.registry import ToolRegistry
@@ -1537,6 +1537,37 @@ async def test_execute_tool_genuine_error_still_logs_error_with_traceback(
     error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert len(error_records) == 1
     assert error_records[0].exc_info is not None
+
+
+async def test_execute_tool_reported_error_logs_warning_without_traceback(
+    settings, mock_llm, session_manager, cost_tracker, caplog
+):
+    """A failure the tool reported itself (an MCP is_error result, issue #468) reaches the LLM as an
+    error result and is logged at WARNING without a traceback: it is expected, not a crash."""
+    registry = ToolRegistry()
+
+    async def reports_failure() -> str:
+        raise ToolReportedError("srv::lookup failed: no such record")
+
+    registry.register(
+        name="lookup",
+        description="Reports a failure",
+        handler=reports_failure,
+        parameters={"type": "object", "properties": {}},
+    )
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry)
+    tool_call = ToolCall(id="tc1", name="lookup", arguments={})
+
+    with caplog.at_level(logging.INFO):
+        result = await agent._execute_tool(tool_call, "user1", "test")
+
+    assert result.is_error is True
+    assert result.content == "Error executing lookup: srv::lookup failed: no such record"
+
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warning_records) == 1
+    assert warning_records[0].exc_info is None
 
 
 async def test_unavailable_memories_warn_and_still_reply(

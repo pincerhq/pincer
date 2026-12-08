@@ -1341,6 +1341,12 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
+- **An MCP tool that reports an error is no longer treated as a success (#468).**
+  When an external MCP server answered a tool call with an error result
+  (`is_error`), the bridge audited the call as successful and gave the error
+  text to the LLM as ordinary output. The call now fails: it is audited as
+  unsuccessful with the error text, and the LLM gets it as a tool error. The
+  agent logs it as a warning, without a traceback.
 - **The embedded MCP server no longer serves without the auth it was configured
   with (#467).**
   - `[mcp.server.auth]` in `pincer.toml` was never read, so OAuth 2.1 was never

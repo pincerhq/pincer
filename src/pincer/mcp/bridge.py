@@ -18,6 +18,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from pincer.exceptions import ToolReportedError
 from pincer.mcp.config import MCPTransport
 
 if TYPE_CHECKING:
@@ -281,10 +282,11 @@ class MCPToolBridge:
 
         async def handler(context: dict[str, Any] | None = None, **kwargs: Any) -> str:
             identity = (context or {}).get("user_id")
+            label = f"{session.name}::{mcp_name}"
 
             # Rate limiting
             if security and not security.check_rate_limit(session.name, mcp_name):
-                return f"[RateLimited] Too many calls to {session.name}::{mcp_name} — slow down"
+                return f"[RateLimited] Too many calls to {label} — slow down"
 
             if upload_root is not None and fetch is not None:
                 await asyncio.to_thread(_refresh_local_file_paths, kwargs, upload_root, fetch)
@@ -301,6 +303,13 @@ class MCPToolBridge:
                 # Sanitize output for prompt injection
                 if security:
                     output = security.sanitize_output(session.name, mcp_name, output)
+
+                # A tool-reported failure (is_error) fails the call: the except below audits it
+                # as unsuccessful, and the agent hands it to the LLM as an error result. Checked
+                # here rather than with results.raise_on_error so the error text is the full,
+                # sanitized output (raise_on_error keeps only the first item, unsanitized).
+                if getattr(result, "is_error", False):
+                    raise ToolReportedError(f"{label} failed: {output}")
 
                 await audit.log_tool_call(
                     session.name,
