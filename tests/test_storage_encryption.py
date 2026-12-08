@@ -984,6 +984,18 @@ def seeded(bucket: Callable[..., tuple[Any, Any]]) -> Any:
     fake.close()
 
 
+@pytest.mark.parametrize("backend", ["s3", "gs"])
+def test_the_mock_lists_keys_in_order_like_the_provider(mock_cloud_client: Callable[..., Any], backend: str) -> None:
+    # The job's resume cursor relies on S3/GCS listing in key order; the offline mock must too,
+    # whatever order the test machine's filesystem returns directory entries in.
+    root = mock_cloud_client(backend).CloudPath(f"{backend}://docs/")
+    keys = ["z.txt", "b/d.txt", "b/c.txt", "a.txt"]
+    for name in keys:
+        (root / name).write_text(name)
+    listing = root.client._list_dir(root, recursive=True)
+    assert [encrypt_job._relative(root, path) for path, is_dir in listing if not is_dir] == sorted(keys)
+
+
 def test_the_job_encrypts_plain_objects_and_skips_the_rest(seeded: Any) -> None:
     root, fake = seeded
     fake.encrypted.add("s3://docs/a.txt")
