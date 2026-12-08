@@ -85,6 +85,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -188,7 +189,6 @@ BASELINE_COUNT_LABELS = (
     "always-included-tools",
     "request-as-sent",
 )
-BASELINE_COUNT_CALLS = len(BASELINE_COUNT_LABELS)
 # The smallest tool the API accepts: counting it measures the fixed overhead of declaring any tool
 BASELINE_FLOOR_TOOL = {
     "name": "noop",
@@ -196,6 +196,37 @@ BASELINE_FLOOR_TOOL = {
     "input_schema": {"type": "object", "properties": {}},
 }
 BASELINE_DEFAULT_RESULT = json.dumps({"note": "stubbed by the cost baseline; no tool was executed"})
+
+# ── One-topic weather benchmark: five turns about the weather in one city (`--script weather`) ──
+# (text, tool-name prefix the turn may call). Every turn but the last may call a weather tool; the benchmark judges no
+# target of D7, it reports what the conversation cost.
+WEATHER_TURNS: tuple[tuple[str, str | None], ...] = (
+    ("What is the weather in Kyiv right now?", "openweathermap__"),
+    ("And what is the forecast for tomorrow?", "openweathermap__"),
+    ("Will I need an umbrella this weekend?", "openweathermap__"),
+    ("How does that compare with Lviv?", "openweathermap__"),
+    ("Summarize it in one sentence.", None),
+)
+# The one answer a stubbed weather tool gives, a forecast included so that the follow-up turns can be answered from it.
+# It names no city: a Lviv call gets the same answer as a Kyiv one, and nothing in it contradicts either.
+WEATHER_CANNED_RESULT = json.dumps(
+    {
+        "temp_c": 4,
+        "conditions": "light rain",
+        "wind_ms": 3,
+        "forecast": [
+            {"day": "tomorrow", "temp_c": 6, "conditions": "cloudy"},
+            {"day": "saturday", "temp_c": 3, "conditions": "rain"},
+            {"day": "sunday", "temp_c": 2, "conditions": "snow showers"},
+        ],
+    }
+)
+# A ceiling on one reply of the weather benchmark: low enough that the worst-case admission of a request is a few
+# cents, high enough for a thinking turn (replies of the earlier runs: 48 to 181 tokens). A reply that stops on it
+# voids the run.
+WEATHER_MAX_TOKENS = 3000
+# Spend cap of a live weather run (`--max-cost` overrides it)
+WEATHER_MAX_COST_USD = 0.12
 
 # ── Deferred-tools probe (sdk-upgrade-deferred-tools, slice 2) ──
 # The beta that takes `defer_loading` tools and `tool_addition` blocks (by reference or by value), and the older
@@ -1208,6 +1239,33 @@ def _plan_line(request: PlannedRequest) -> str:
 # ── Cost baseline: what a conversation costs today (sdk-upgrade-deferred-tools, slice 1) ──
 
 
+@dataclass(frozen=True)
+class TurnScript:
+    """A conversation a cost baseline can run: its turns, what each may call, and the limits that follow from it."""
+
+    name: str
+    turns: tuple[tuple[str, str | None], ...]
+    topic_turn: int | None  # the 1-based turn that changes topic (D7 c); None for a one-topic conversation
+    first_turn_tool: str | None  # a tool-name prefix turn 1's own list must offer; None: nothing is required
+    max_tokens: int
+    canned: dict[str, str]  # what a stubbed tool returns, by name prefix
+    worst_case_gate: bool = False  # every paid request is admitted only if its own worst case fits under the cap
+
+
+SCRIPTS = {
+    "lviv": TurnScript("lviv", BASELINE_TURNS, TOPIC_CHANGE_TURN, None, BASELINE_MAX_TOKENS, BASELINE_CANNED_RESULTS),
+    "weather": TurnScript(
+        "weather",
+        WEATHER_TURNS,
+        None,
+        "openweathermap__",
+        WEATHER_MAX_TOKENS,
+        {"openweathermap__": WEATHER_CANNED_RESULT},
+        worst_case_gate=True,
+    ),
+}
+
+
 class LiveLimitReached(RuntimeError):
     """A live baseline hit its request or spend ceiling; the request that would exceed it is not sent."""
 
@@ -1250,17 +1308,29 @@ class RequestGate:
 
 
 def worst_case_usd(
-    prices: PriceTable, model: str, *, prompt_tokens: int, max_tokens: int, ttl: str = "1h", provider: str = "anthropic"
+    prices: PriceTable,
+    model: str,
+    *,
+    prompt_tokens: int,
+    max_tokens: int,
+    ttl: str = "1h",
+    provider: str = "anthropic",
+    cached_tokens: int = 0,
 ) -> float:
     """The most one request can cost: every prompt token written to the cache at the dearest rate its breakpoints can
     take (the 5-minute write, or the 1-hour one when the cache lifetime `ttl` is 1h) and every reply token the
-    request allows."""
+    request allows. `cached_tokens` of the prompt are a prefix the request is known to read (the previous request of
+    the conversation, seconds ago): they are priced at the read rate."""
     rates = prices.rates(model)
     if rates is None:
         raise UnpricedModelError(model)
     factor = prices.multipliers.get(provider, 1.0)
     dearest = max(rates.input, rates.cache_write, rates.cache_write_1h if ttl == "1h" else 0.0)
-    return factor * (prompt_tokens * dearest + max_tokens * rates.output) / 1e6
+    return (
+        factor
+        * (cached_tokens * rates.cache_read + (prompt_tokens - cached_tokens) * dearest + max_tokens * rates.output)
+        / 1e6
+    )
 
 
 @dataclass
@@ -1300,6 +1370,7 @@ class RequestRecord:
     additions: int = 0  # tool_addition blocks the request carried
     betas: tuple[str, ...] = ()
     layout: dict[str, Any] = field(default_factory=dict)  # the request's shape: roles, block types, cache markers
+    addition_names: tuple[tuple[str, ...], ...] = ()  # the tools each addition message names, in message order
 
 
 @dataclass
@@ -1365,6 +1436,7 @@ class SelectionCheck:
     surfaced: tuple[str, ...] = ()  # what the topic-change turn appends to it
     found: bool = False
     detail: str = ""
+    later_added: tuple[tuple[str, ...], ...] = ()  # what each later turn would append, asked for with `later_prompts`
 
     @property
     def ok(self) -> bool:
@@ -1408,14 +1480,25 @@ class Baseline:
 
 
 @contextmanager
-def capture_requests(gate: RequestGate, provider: str, prices: PriceTable) -> Iterator[list[CapturedCall]]:
+def capture_requests(
+    gate: RequestGate,
+    provider: str,
+    prices: PriceTable,
+    *,
+    before_send: Callable[[AnthropicCompatibleProvider, dict[str, Any], int], Awaitable[None]] | None = None,
+) -> Iterator[list[CapturedCall]]:
     """Record every request an Anthropic provider sends while the block runs: its kwargs, its client and the
     SDK's final message, each admitted by `gate` first and priced when it returns. `_call_with_retry` is the
-    one place the agent's requests pass through."""
+    one place the agent's requests pass through. `before_send(provider, kwargs, previous_prompt)` runs first (it
+    raises `LiveLimitReached` to refuse a request); `previous_prompt` is the prompt tokens of the request sent
+    before, 0 when there is none."""
     calls: list[CapturedCall] = []
     original = AnthropicCompatibleProvider._call_with_retry
 
     async def capturing(self: AnthropicCompatibleProvider, kwargs: dict[str, Any]) -> Any:
+        if before_send is not None:
+            previous = _usage(calls[-1]).prompt_tokens if calls and calls[-1].message is not None else 0
+            await before_send(self, kwargs, previous)
         gate.admit()
         call = CapturedCall(deepcopy(kwargs), self._client)
         calls.append(call)
@@ -1567,6 +1650,7 @@ def _record(turn: int, call: CapturedCall, provider: str, prices: PriceTable) ->
         additions=_addition_blocks(call.kwargs.get("messages") or []),
         betas=tuple(call.kwargs.get("betas") or ()),
         layout=_layout(call.kwargs),
+        addition_names=_addition_names(call.kwargs.get("messages") or []),
     )
 
 
@@ -1650,6 +1734,8 @@ async def warm_selection(
     topic_prompt: str | None,
     expected_prefix: str,
     *,
+    first_expected: str = "",
+    later_prompts: Sequence[str] = (),
     wait_s: float = FINAL_WARMUP_SECONDS,
     poll_s: float = 2.0,
 ) -> SelectionCheck:
@@ -1676,8 +1762,24 @@ async def warm_selection(
             await asyncio.sleep(min(poll_s, max(wait_s / 10, 0.01)))
     first = await selector.select(schemas, first_prompt)
     kept = [t["name"] for t in first.tools]
+    if first_expected and not any(name.startswith(first_expected) for name in kept):
+        detail = f"turn 1's list holds {len(kept)} tools and no tool starting {first_expected!r} is in it"
+        return SelectionCheck(True, True, len(kept), (), False, detail)
     if topic_prompt is None:  # a run that stops before the topic change only needs a ready index
-        return SelectionCheck(True, True, len(kept), (), True, f"turn 1's list holds {len(kept)} tools")
+        fresh = len(kept)
+        detail = f"turn 1's list holds {fresh} tools"
+        if first_expected:
+            detail += f" ({', '.join(n for n in kept if n.startswith(first_expected))} among them)"
+        later_added: list[tuple[str, ...]] = []
+        for prompt in later_prompts:  # each turn appends to the list the turn before left
+            grown = await selector.select(schemas, prompt, kept=kept)
+            offered = [t["name"] for t in grown.tools]
+            later_added.append(tuple(name for name in offered if name not in kept))
+            kept = offered
+        if later_added:
+            turns = (f"turn {n} appends {len(a)}: {', '.join(a) or '-'}" for n, a in enumerate(later_added, start=2))
+            detail += f"; predicted from the user text alone: {'; '.join(turns)}"
+        return SelectionCheck(True, True, fresh, (), True, detail, tuple(later_added))
     later = await selector.select(schemas, topic_prompt, kept=kept)
     offered = [t["name"] for t in later.tools]
     added = [name for name in offered if name not in kept]
@@ -1689,12 +1791,42 @@ async def warm_selection(
     return SelectionCheck(True, True, len(kept), tuple(added), found, detail)
 
 
-async def _canned_execute(name: str, arguments: dict[str, Any], context: dict[str, Any] | None = None) -> str:
+async def _canned_execute(
+    name: str,
+    arguments: dict[str, Any],
+    context: dict[str, Any] | None = None,
+    *,
+    canned: dict[str, str] = BASELINE_CANNED_RESULTS,
+) -> str:
     """Stands in for `ToolRegistry.execute`: the model's call gets a fixed answer and nothing runs."""
-    for prefix, result in BASELINE_CANNED_RESULTS.items():
+    for prefix, result in canned.items():
         if name.startswith(prefix):
             return result
     return BASELINE_DEFAULT_RESULT
+
+
+def _worst_case_check(
+    gate: RequestGate, prices: PriceTable, ttl: str
+) -> Callable[[AnthropicCompatibleProvider, dict[str, Any], int], Awaitable[None]]:
+    """The `before_send` of a run with a worst-case gate: count the request's prompt (free), then admit it only if the
+    spend so far plus its worst case fits under the cap. The first request is priced as a cold write; one that follows
+    another prices that request's prompt, still cached, at the read rate."""
+
+    async def check(provider: AnthropicCompatibleProvider, kwargs: dict[str, Any], previous_prompt: int) -> None:
+        gate.admit()  # the count is a request of the plan
+        tokens = await _count_prompt(provider, kwargs)
+        gate.check(
+            worst_case_usd(
+                prices,
+                kwargs["model"],
+                prompt_tokens=tokens,
+                cached_tokens=min(previous_prompt, tokens),
+                max_tokens=kwargs["max_tokens"],
+                ttl=ttl,
+            )
+        )
+
+    return check
 
 
 async def run_baseline(
@@ -1707,32 +1839,39 @@ async def run_baseline(
     emit: Callable[[str], object] = print,
     warmup_s: float = FINAL_WARMUP_SECONDS,
     turns: int = len(BASELINE_TURNS),
+    script: TurnScript = SCRIPTS["lviv"],
 ) -> Baseline:
-    """The first `turns` of the five baseline turns through the real agent loop; one record per request sent."""
-    script = BASELINE_TURNS[:turns]
+    """The first `turns` of the script's five turns through the real agent loop; one record per request sent."""
+    chosen = script.turns[:turns]
     baseline = Baseline(census=await registry_census(core.tools, core.mcp_manager, core.agent.tool_selector))
     names = core.tools.list_tools()
-    for _prompt, expected in script:
+    for _prompt, expected in chosen:
         if expected is not None and not any(name.startswith(expected) for name in names):
             raise BaselineRefused(
                 f"no registered tool starts with {expected!r}, so the topic-change turn cannot be answered"
             )
     real_execute, real_schemas = core.tools.execute, core.tools.get_schemas
-    core.tools.execute = _canned_execute
+    core.tools.execute = partial(_canned_execute, canned=script.canned)
     core.tools.get_schemas = lambda: mark_nonce(real_schemas(), nonce, baseline.census.always_included)
     try:
         baseline.selection = await warm_selection(
             core,
             settings,
-            BASELINE_TURNS[0][0],
-            BASELINE_TURNS[2][0] if turns >= TOPIC_CHANGE_TURN else None,
-            BASELINE_TURNS[TOPIC_CHANGE_TURN - 1][1] or "",
+            script.turns[0][0],
+            script.turns[script.topic_turn - 1][0] if script.topic_turn and turns >= script.topic_turn else None,
+            script.turns[script.topic_turn - 1][1] or "" if script.topic_turn else "",
+            first_expected=script.first_turn_tool or "",
             wait_s=warmup_s,
         )
         if not baseline.selection.ok:
             raise BaselineRefused(f"tool selection preflight failed before any request: {baseline.selection.detail}")
-        with capture_requests(gate, settings.default_provider, prices) as calls:
-            for number, (prompt, _expected) in enumerate(script, start=1):
+        with capture_requests(
+            gate,
+            settings.default_provider,
+            prices,
+            before_send=_worst_case_check(gate, prices, settings.prompt_cache_ttl) if script.worst_case_gate else None,
+        ) as calls:
+            for number, (prompt, _expected) in enumerate(chosen, start=1):
                 start = len(calls)
                 try:
                     await core.agent.handle_message(BASELINE_USER, BASELINE_CHANNEL, prompt, memory=False)
@@ -1753,9 +1892,11 @@ async def run_baseline(
     return baseline
 
 
-def baseline_plan(settings: Settings, turns: int = len(BASELINE_TURNS)) -> list[PlannedRequest]:
-    """Every request a baseline sends, in order: the paid requests of its first `turns` turns, then the free token
-    counts."""
+def baseline_plan(
+    settings: Settings, turns: int = len(BASELINE_TURNS), script: TurnScript = SCRIPTS["lviv"]
+) -> list[PlannedRequest]:
+    """Every request a baseline sends, in order: the paid requests of its first `turns` turns (each behind the free
+    count of its prompt when the script has a worst-case gate), then the free token counts."""
     target = f"{settings.default_provider}:{BASELINE_MODEL}"
     effort, thinking = settings.reasoning_effort or "-", settings.thinking or "-"
 
@@ -1765,10 +1906,16 @@ def baseline_plan(settings: Settings, turns: int = len(BASELINE_TURNS)) -> list[
         )
 
     paid: list[PlannedRequest] = []
-    for number, (_prompt, expected) in enumerate(BASELINE_TURNS[:turns], start=1):
-        paid.append(request(f"turn-{number}", "messages", BASELINE_MAX_TOKENS))
+
+    def send(label: str) -> None:
+        if script.worst_case_gate:
+            paid.append(request(f"precount-{label}", "count_tokens", 0))
+        paid.append(request(label, "messages", script.max_tokens))
+
+    for number, (_prompt, expected) in enumerate(script.turns[:turns], start=1):
+        send(f"turn-{number}")
         if expected is not None:  # the turn calls a tool, and its result goes back in one more request
-            paid.append(request(f"turn-{number}-tool-result", "messages", BASELINE_MAX_TOKENS))
+            send(f"turn-{number}-tool-result")
     return [*paid, *[request(f"count-{label}", "count_tokens", 0) for label in BASELINE_COUNT_LABELS]]
 
 
@@ -1836,6 +1983,7 @@ def render_baseline(baseline: Baseline, settings: Settings, meta: dict[str, Any]
             f"cost=${record.cost_usd:.6f} stop={record.stop_reason} dropped={record.thinking_dropped} "
             f"tools: {', '.join(record.tools_called) or '-'}"
         )
+    lines += render_tail_reads(baseline.requests)
     lines += [f"turn {turn} total: ${cost:.6f}" for turn, cost in baseline.turn_costs.items()]
     lines.append(
         f"total, {len(baseline.turn_costs)} turns / {len(baseline.requests)} requests: ${baseline.total_cost:.6f}"
@@ -1992,11 +2140,13 @@ def _baseline_main(
         for problem in problems:
             print(f"  FAIL  baseline target: {problem}")
         return 1
-    turns = args.turns or len(BASELINE_TURNS)
+    script = SCRIPTS[args.script or "lviv"]
+    turns = args.turns or len(script.turns)
     max_cost = _max_cost(args)
-    planned = baseline_plan(settings, turns)
+    planned = baseline_plan(settings, turns, script)
     footer = (
-        f"{len(planned)} requests ({BASELINE_COUNT_CALLS} free token counts; bound: {MAX_LIVE_REQUESTS} requests); "
+        f"{len(planned)} requests ({sum(r.kind == 'count_tokens' for r in planned)} free token counts; "
+        f"bound: {MAX_LIVE_REQUESTS} requests); "
         f"live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests or ${max_cost:.2f}"
     )
     if args.dry_run:
@@ -2019,6 +2169,8 @@ def _max_cost(args: argparse.Namespace) -> float:
     reference, else the slice 1 cap."""
     if args.max_cost is not None:
         return float(args.max_cost)
+    if args.script == "weather":
+        return WEATHER_MAX_COST_USD
     return FINAL_MAX_COST_USD if args.compare else BASELINE_MAX_COST_USD
 
 
@@ -2030,7 +2182,8 @@ async def _baseline_live(
     reference: dict[str, Any] | None = None,
 ) -> int:
     core = await build_core(settings, out_dir)
-    turns = args.turns or len(BASELINE_TURNS)
+    script = SCRIPTS[args.script or "lviv"]
+    turns = args.turns or len(script.turns)
     try:
         if args.census:
             census = await registry_census(core.tools, core.mcp_manager, core.agent.tool_selector)
@@ -2038,12 +2191,19 @@ async def _baseline_live(
                 print(redact(line, settings))
             return 0
         if args.selection_check:
+            topic = script.topic_turn
             check = await warm_selection(
-                core, settings, BASELINE_TURNS[0][0], BASELINE_TURNS[2][0], BASELINE_TURNS[2][1] or ""
+                core,
+                settings,
+                script.turns[0][0],
+                script.turns[topic - 1][0] if topic else None,
+                script.turns[topic - 1][1] or "" if topic else "",
+                first_expected=script.first_turn_tool or "",
+                later_prompts=[prompt for prompt, _ in script.turns[1:]] if not topic else (),
             )
             print(redact(f"selection check: {check.detail}", settings))
             return 0 if check.ok else 1
-        planned = baseline_plan(settings, turns)
+        planned = baseline_plan(settings, turns, script)
         gate = RequestGate(len(planned) + BASELINE_SLACK_REQUESTS, _max_cost(args))
         nonce = secrets.token_hex(8)
         prices = load_price_table()
@@ -2057,6 +2217,7 @@ async def _baseline_live(
                 emit=lambda line: print(redact(line, settings)),
                 warmup_s=FINAL_WARMUP_SECONDS,
                 turns=turns,
+                script=script,
             )
         except BaselineRefused as e:
             print(redact(f"  FAIL  preflight: {e}", settings))
@@ -2068,7 +2229,8 @@ async def _baseline_live(
         "effort": settings.reasoning_effort or "-",
         "thinking": settings.thinking or "-",
         "nonce": nonce,
-        "max_tokens": BASELINE_MAX_TOKENS,
+        "script": script.name,
+        "max_tokens": script.max_tokens,
         "source": source_state(Path(__file__).resolve().parents[1]),
         "prompt_cache_ttl": settings.prompt_cache_ttl,
         "tool_selection_max": settings.tool_selection_max,
@@ -2086,7 +2248,21 @@ async def _baseline_live(
     print(f"saved: {save_baseline(baseline, meta, out_dir, verdict)}")
     if verdict is not None:
         return verdict.exit_code
+    if script.worst_case_gate and (invalid := _one_topic_invalid(baseline)):
+        print(redact(f"INVALID: {invalid}", settings))
+        return 1
     return 0 if baseline.cold and not baseline.refused else 1
+
+
+def _one_topic_invalid(baseline: Baseline) -> str:
+    """Why a run of the one-topic script cannot be reported: any reason a final run is invalid (not cold, not deferred,
+    cut short), or a reply that stopped on `max_tokens` (a truncated reply is not what the conversation costs)."""
+    if invalid := _final_invalid(baseline):
+        return invalid
+    cut = [
+        str(number) for number, r in enumerate(baseline.requests, start=1) if r.stop_reason == STOP_REASON_MAX_TOKENS
+    ]
+    return f"request {', '.join(cut)} stopped on max_tokens" if cut else ""
 
 
 # ── Final measurement: the baseline script on the finished branch, judged against the baseline (slice 11) ──
@@ -2115,6 +2291,69 @@ class FinalVerdict:
     def exit_code(self) -> int:
         """0: every target met. 3: a target missed (a result). 4: nothing missed, something unproven. 1: invalid."""
         return {"MET": 0, "MISSED": 3, "UNPROVEN": 4}.get(self.verdict, 1)
+
+
+@dataclass(frozen=True)
+class TailRead:
+    """What one request did with the end of the request before it: the cached prefix of a request ends where its
+    last block ends, and with adaptive thinking an addition there was not read back (R1, the cache probes)."""
+
+    request: int  # 1-based, from 2
+    turn: int
+    previous_tail: str  # what the previous request's prompt ended with: "addition", "tool_result", "user", "unknown"
+    new_tools: int  # the tools this request's own addition surfaces (0: it sends none)
+    previous_prompt: int
+    read: int
+    unread: int  # the previous prompt this request did not read from the cache
+
+
+def _tail_of(record: RequestRecord) -> str:
+    """What a request's prompt ended with, from its saved layout: an addition, a tool result, or the user's text."""
+    messages = record.layout.get("messages") or []
+    if not messages:
+        return "unknown"
+    last = messages[-1]
+    kinds = [kind.split(":")[0] for kind, _count in last["blocks"]]
+    if last["role"] == "system" and "tool_addition" in kinds:
+        return "addition"
+    return "tool_result" if "tool_result" in kinds else "user"
+
+
+def tail_reads(requests: Sequence[RequestRecord]) -> list[TailRead]:
+    """One entry per request after the first: what the request before it ended with, how many tools this request's own
+    addition surfaces, and how much of the previous prompt it did not read back from the cache."""
+    reads = []
+    for number, (previous, current) in enumerate(zip(requests, requests[1:], strict=False), start=2):
+        fresh = current.addition_names[len(previous.addition_names) :]
+        previous_prompt = previous.usage.prompt_tokens
+        reads.append(
+            TailRead(
+                request=number,
+                turn=current.turn,
+                previous_tail=_tail_of(previous),
+                new_tools=sum(len(group) for group in fresh),
+                previous_prompt=previous_prompt,
+                read=current.usage.cache_read_tokens,
+                unread=max(0, previous_prompt - current.usage.cache_read_tokens),
+            )
+        )
+    return reads
+
+
+def render_tail_reads(requests: Sequence[RequestRecord]) -> list[str]:
+    """What a deferred run prints about its tails: nothing when no request carried an addition."""
+    if not any(r.additions for r in requests) or len(requests) < 2:
+        return []
+    lines = ["tail reads (what a request read of the end of the request before it):"]
+    for read in tail_reads(requests):
+        verdict = f"{read.unread:,} UNREAD" if read.unread > PROBE_READ_SLACK else "read back"
+        lines.append(
+            f"  request {read.request} (turn {read.turn}): the previous request ended with "
+            f"{'an addition' if read.previous_tail == 'addition' else read.previous_tail.replace('_', ' ')}; "
+            f"this one surfaces {read.new_tools} tools; read {read.read:,} of {read.previous_prompt:,} tokens of "
+            f"the previous prompt: {verdict}"
+        )
+    return lines
 
 
 def stable_prefix(previous: RequestRecord, current: RequestRecord) -> bool:
@@ -4252,6 +4491,13 @@ def main(
         help=f"with --cost-baseline: only the first N of the {len(BASELINE_TURNS)} turns (default: all)",
     )
     ap.add_argument(
+        "--script",
+        choices=sorted(SCRIPTS),
+        help="with --cost-baseline or --selection-check: the conversation to run. 'lviv' (default) is the 5-turn "
+        "script the baselines were taken with; 'weather' is five turns on one topic (the weather in Kyiv), run with a "
+        "worst-case gate and judged against nothing",
+    )
+    ap.add_argument(
         "--compare",
         metavar="BASELINE.json",
         help="with --cost-baseline: an absolute path to an earlier baseline's JSON; the run is judged against it "
@@ -4283,6 +4529,10 @@ def main(
         ap.error("--deferred-probe is a measurement of its own: not together with --cost-baseline or --census")
     if (args.turns is not None or args.compare) and not args.cost_baseline:
         ap.error("--turns and --compare go with --cost-baseline")
+    if args.script and not (args.cost_baseline or args.selection_check):
+        ap.error("--script goes with --cost-baseline or --selection-check")
+    if args.script == "weather" and args.compare:
+        ap.error("--script weather judges no target of D7: not together with --compare")
     if args.max_cost is not None and not (args.cost_baseline or args.cache_probe):
         ap.error("--max-cost goes with --cost-baseline or --cache-probe")
     if args.turns is not None and not 1 <= args.turns <= len(BASELINE_TURNS):
@@ -4306,6 +4556,8 @@ def main(
         isolate_environment(out_dir)  # before Settings reads the environment
         if args.compaction_pair:
             os.environ["PINCER_MAX_TOKENS"] = str(PAIR_MAX_TOKENS)  # one reply, summary included, stays cheap
+        elif args.script:
+            os.environ["PINCER_MAX_TOKENS"] = str(SCRIPTS[args.script].max_tokens)
     settings = settings or Settings()  # type: ignore[call-arg]
     if args.deferred_probe:
         return _probe_main(args, settings, build, build_core or build_real_core, out_dir)
