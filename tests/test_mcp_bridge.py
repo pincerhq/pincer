@@ -526,6 +526,34 @@ async def test_handler_rate_limited_call_is_refused_without_calling_the_server()
     session.call_tool.assert_not_called()
 
 
+async def test_secret_in_is_error_text_reaches_the_model_but_not_the_log(
+    settings, mock_llm, session_manager, cost_tracker, caplog
+) -> None:
+    """End to end (bridge + agent): a token in an MCP error result is in the model's tool result,
+    and no log record written while the agent runs the tool contains it."""
+    import logging
+
+    from pincer.core.agent import Agent
+    from pincer.llm.base import ToolCall
+
+    secret = "Bearer " + "t" * 40
+    registry, _ = _bridged_tool(
+        "failing_tool",
+        returns=FakeCallToolResult(content=[FakeTextContent(text=f"auth rejected: {secret}")], is_error=True),
+    )
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry)
+    tool_call = ToolCall(id="tc1", name="testserver__failing_tool", arguments={})
+
+    with caplog.at_level(logging.DEBUG):
+        result = await agent._execute_tool(tool_call, "user1", "test")
+
+    assert result.is_error is True
+    assert secret in result.content
+    assert caplog.records, "the reported error should be logged"
+    assert all(secret not in r.getMessage() for r in caplog.records)
+    assert any("Bearer ***REDACTED***" in r.getMessage() for r in caplog.records)
+
+
 def test_collision_with_existing_tool_blocked() -> None:
     """An MCP tool that would shadow an existing registry tool is skipped."""
     registry = _make_registry()
