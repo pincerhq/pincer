@@ -510,15 +510,25 @@ async def test_another_error_on_responses_compact_flips_nothing(openai_settings,
 # ── Anthropic-wire endpoints: a rejected beta ────────────────────────────────
 
 _HAIKU = "claude-haiku-5-5"
-_BINDING_LOG = (
-    "Endpoint anthropic rejected the thinking-binding beta (HTTP 400): drop_block is off for it from now on "
-    "(until restart)"
-)
-_COMPACTION_LOG = (
-    "Endpoint anthropic rejected the compaction beta (HTTP 400): server compaction is off for it, so its "
-    "conversations are compacted by the summary model and stored compaction blocks are sent as text, from now "
-    "on (until restart)"
-)
+_UNKNOWN_BINDING = "Unexpected value(s) `thinking-binding-controls-2026-08-01` for the `anthropic-beta` header"
+_UNKNOWN_COMPACTION = "Unexpected value(s) `compact-2026-09-04` for the `anthropic-beta` header"
+
+
+def _binding_log(said: str) -> str:
+    return (
+        "Endpoint anthropic rejected the thinking-binding beta (HTTP 400): drop_block is off for it from now on "
+        f'(until restart); the endpoint said: "{said}"'
+    )
+
+
+def _compaction_log(said: str) -> str:
+    return (
+        "Endpoint anthropic rejected the compaction beta (HTTP 400): server compaction is off for it, so its "
+        "conversations are compacted by the summary model and stored compaction blocks are sent as text, from now "
+        f'on (until restart); the endpoint said: "{said}"'
+    )
+
+
 _BETA_HEADER = "anthropic-beta"
 
 
@@ -542,7 +552,7 @@ async def test_a_rejected_binding_beta_is_retried_without_it_and_remembered(sett
     assert "block_binding" not in json.dumps(retry.get("thinking")) and _BETA_HEADER not in llm.headers[1]
     assert "block_binding" not in json.dumps(second.get("thinking")) and _BETA_HEADER not in llm.headers[2]
     assert not endpoint_capabilities(settings, "anthropic").drop_block
-    assert [r.getMessage() for r in caplog.records] == [_BINDING_LOG]
+    assert [r.getMessage() for r in caplog.records] == [_binding_log(_UNKNOWN_BINDING)]
 
 
 @pytest.mark.parametrize(
@@ -589,7 +599,7 @@ async def test_a_rejected_compaction_beta_sends_the_stored_block_as_text_from_th
     for request, headers in ((retry, llm.headers[1]), (second, llm.headers[2])):
         assert request["messages"][0] == {"role": "user", "content": [text_block]}
         assert "compact-2026-09-04" not in headers.get(_BETA_HEADER, "")
-    assert [r.getMessage() for r in caplog.records] == [_COMPACTION_LOG]
+    assert [r.getMessage() for r in caplog.records] == [_compaction_log(_UNKNOWN_COMPACTION)]
 
 
 async def test_a_400_on_the_compaction_call_makes_the_summary_model_compact_at_once(
@@ -630,7 +640,7 @@ async def test_a_400_on_the_compaction_call_makes_the_summary_model_compact_at_o
 
     assert len(llm.requests) == 1 and summarizer.calls == 1
     assert session.messages[0].content == "[Previous conversation summary]\nSUMMARY-OF-THE-TALK"
-    assert _switch_logs(caplog) == [_COMPACTION_LOG]
+    assert _switch_logs(caplog) == [_compaction_log("compaction: Extra inputs are not permitted")]
 
 
 # ── what is remembered ───────────────────────────────────────────────────────

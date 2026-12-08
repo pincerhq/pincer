@@ -551,19 +551,27 @@ async def test_a_missing_beta_header_is_retried_in_list_mode_in_the_same_call(se
     assert roles(retry) == ["user"]
     assert BETA not in betas(llm, 1)
     assert "defer_loading" not in llm.raw_requests[1]
-    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [_off_log("anthropic")]
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+        _off_log("anthropic", f"`tool_addition` blocks require anthropic-beta: {BETA}")
+    ]
     assert not endpoint_capabilities(settings, "anthropic").tool_changes
 
 
 @pytest.mark.parametrize(
-    "rejected",
+    ("rejected", "said"),
     [
-        "messages.1.role: Input should be 'user' or 'assistant'",
-        "messages.1.content.0: Input tag 'tool_addition' found using 'type' does not match any of the expected tags",
+        (
+            "messages.1.role: Input should be 'user' or 'assistant'",
+            "messages.1.role: Input should be 'user' or 'assistant'",
+        ),
+        (
+            "messages.1.content.0: Input tag 'tool_addition' found using 'type' does not match the expected tags",
+            "Input tag 'tool_addition' found using 'type'",
+        ),
     ],
     ids=["role", "union-tag"],
 )
-async def test_an_endpoint_without_the_beta_is_retried_in_list_mode_in_the_same_call(settings, caplog, rejected):
+async def test_an_endpoint_without_the_beta_is_retried_in_list_mode_in_the_same_call(settings, caplog, rejected, said):
     """The schema's own 400s to our blocks on an endpoint that does not know the beta (wording unmeasured live):
     the user's message is answered in list mode, not failed."""
     caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
@@ -581,15 +589,43 @@ async def test_an_endpoint_without_the_beta_is_retried_in_list_mode_in_the_same_
     assert roles(retry) == ["user"]
     assert BETA not in betas(llm, 1)
     assert "defer_loading" not in llm.raw_requests[1]
-    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [_off_log("anthropic", said)]
     assert not endpoint_capabilities(settings, "anthropic").tool_changes
 
 
-def _off_log(endpoint: str) -> str:
+def _off_log(endpoint: str, said: str) -> str:
     return (
         f"Endpoint {endpoint} rejected the mid-conversation tool-changes beta (HTTP 400): deferred tools are off for "
-        "it from now on, so each request declares the conversation's tool list (until restart)"
+        "it from now on, so each request declares the conversation's tool list (until restart); "
+        f'the endpoint said: "{said}"'
     )
+
+
+async def test_the_warning_quotes_what_the_endpoint_matched_and_not_the_rest_of_its_answer(settings, caplog):
+    """A gateway can fill its answer with the request it rejected: only the shape that proved the missing feature
+    is quoted."""
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    echoed = "messages.1.content.0.tool_addition: Extra inputs are not permitted. input: {'text': 'my private note'}"
+    async with ScriptedAnthropic(settings, [Reject(400, echoed), ([text("ok")], "end_turn")]) as llm:
+        await llm.provider.complete([user("alpha", "t5")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert len(llm.requests) == 2  # precondition: the answer was recognised and the call went on
+    assert [r.getMessage() for r in caplog.records] == [
+        _off_log("anthropic", "tool_addition: Extra inputs are not permitted")
+    ]
+
+
+async def test_the_warning_cuts_what_the_endpoint_said_at_200_characters(settings, caplog):
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    long_name = "x" * 300
+    rejected = f"Unexpected value(s) `{BETA}`, `{long_name}` for the `anthropic-beta` header"
+    async with ScriptedAnthropic(settings, [Reject(400, rejected), ([text("ok")], "end_turn")]) as llm:
+        await llm.provider.complete([user("alpha", "t5")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert len(llm.requests) == 2  # precondition: the answer was recognised
+    [record] = caplog.records
+    assert record.getMessage() == _off_log("anthropic", rejected[:200] + "...")
+    assert len(rejected) > 200  # precondition: there was something to cut
 
 
 async def test_the_switch_is_remembered_and_logged_once_naming_the_endpoint(settings, caplog):
@@ -612,7 +648,9 @@ async def test_the_switch_is_remembered_and_logged_once_naming_the_endpoint(sett
     # the agent asks per turn: it builds no plan for any spelling of the model once the endpoint is off
     assert [llm.provider.defers_tools(m) for m in (None, SONNET, "claude-sonnet-5-5-20260301")] == [False] * 3
     assert [s.feature for s in SWITCHES.listed()] == [Feature.TOOL_CHANGES]
-    assert [r.getMessage() for r in caplog.records] == [_off_log("anthropic")]
+    assert [r.getMessage() for r in caplog.records] == [
+        _off_log("anthropic", f"Unexpected value(s) `{BETA}` for the `anthropic-beta` header")
+    ]
 
 
 async def test_a_rejected_tool_changes_beta_is_retried_in_list_mode_when_streaming_too(settings):

@@ -40,6 +40,8 @@ _EXTRA_FIELD = re.compile(
 # A 404 with one of these body codes says the model or deployment is missing, not the endpoint
 _MISSING_MODEL_CODES = frozenset({"model_not_found", "DeploymentNotFound"})
 _MISSING_ENDPOINT_STATUSES = frozenset({404, 405, 501})
+# How much of what an endpoint said the switch-off WARNING quotes
+_SAID_CHARS = 200
 
 
 class Feature(StrEnum):
@@ -109,12 +111,17 @@ class FeatureSwitches:
     def is_off(self, endpoint: str, feature: Feature) -> bool:
         return (endpoint, feature) in self._off
 
-    def switch_off(self, endpoint: str, feature: Feature, status: int) -> bool:
-        """Remember that `endpoint` lacks `feature`; True the first time, which logs the WARNING once."""
+    def switch_off(self, endpoint: str, feature: Feature, status: int, said: str = "") -> bool:
+        """Remember that `endpoint` lacks `feature`; True the first time, which logs the WARNING once, with
+        `said` (what the endpoint answered, cut at `_SAID_CHARS`) when there is one."""
         if (endpoint, feature) in self._off:
             return False
         self._off[(endpoint, feature)] = status
-        logger.warning(_SWITCHED_OFF_LOG[feature], endpoint, status)
+        if said:
+            cut = said if len(said) <= _SAID_CHARS else said[:_SAID_CHARS] + "..."
+            logger.warning(_SWITCHED_OFF_LOG[feature] + '; the endpoint said: "%s"', endpoint, status, cut)
+        else:
+            logger.warning(_SWITCHED_OFF_LOG[feature], endpoint, status)
         return True
 
     def listed(self) -> list[SwitchedOff]:
@@ -178,29 +185,37 @@ def unsupported_features(error: BaseException) -> frozenset[Feature]:
       Our own 400s about deferred tools (an addition naming an undeclared tool, a breakpoint on a deferred tool)
       are bugs in a request, not a missing feature, and prove nothing.
     """
+    return frozenset(_matches(error))
+
+
+def _matches(error: BaseException) -> dict[Feature, str]:
+    """The features `unsupported_features` finds in `error`, each with what the endpoint said: the text the
+    shape matched on an Anthropic-wire error (never the rest of its message, which a gateway may fill with the
+    request), and "" on an OpenAI-wire one (its path and status are the evidence)."""
     if isinstance(error, openai.APIStatusError):
         if _error_code(error) in _MISSING_MODEL_CODES:
-            return frozenset()  # the model or deployment is missing, not the endpoint's feature
+            return {}  # the model or deployment is missing, not the endpoint's feature
         path = error.response.request.url.path.rstrip("/")
         if path.endswith("/responses/compact"):
-            return frozenset({Feature.RESPONSES_COMPACT}) if error.status_code == 404 else frozenset()
+            return {Feature.RESPONSES_COMPACT: ""} if error.status_code == 404 else {}
         if path.endswith("/responses") and error.status_code in _MISSING_ENDPOINT_STATUSES:
-            return frozenset({Feature.RESPONSES_API})
-        return frozenset()
+            return {Feature.RESPONSES_API: ""}
+        return {}
     if isinstance(error, anthropic.APIStatusError) and error.status_code == 400:
         message = anthropic_error_field(error, "message")
-        features: set[Feature] = set()
+        found: dict[Feature, str] = {}
         if (beta := _UNKNOWN_BETA.search(message)) is not None:
-            named = re.findall(r"`([^`]+)`", beta.group(1))
-            features |= {_BETA_FEATURES[name] for name in named if name in _BETA_FEATURES}
+            for name in re.findall(r"`([^`]+)`", beta.group(1)):
+                if name in _BETA_FEATURES:
+                    found.setdefault(_BETA_FEATURES[name], beta.group(0))
         if (required := _BETA_REQUIRED.search(message)) is not None and required.group(1) in _BETA_FEATURES:
-            features.add(_BETA_FEATURES[required.group(1)])
+            found.setdefault(_BETA_FEATURES[required.group(1)], required.group(0))
         if (field := _EXTRA_FIELD.search(message)) is not None:
-            features.add(_FIELD_FEATURES[field.group(1)])
-        if _ROLE_REJECTED.search(message) is not None or _TAG_REJECTED.search(message) is not None:
-            features.add(Feature.TOOL_CHANGES)
-        return frozenset(features)
-    return frozenset()
+            found.setdefault(_FIELD_FEATURES[field.group(1)], message[field.start(1) : field.end()])
+        if (rejected := _ROLE_REJECTED.search(message) or _TAG_REJECTED.search(message)) is not None:
+            found.setdefault(Feature.TOOL_CHANGES, rejected.group(0).lstrip(" \t\r\n`'\""))
+        return found
+    return {}
 
 
 def _error_code(error: openai.APIStatusError) -> str | None:
@@ -242,6 +257,6 @@ def learn_from_error(settings: Settings, provider: str, error: BaseException, be
     request was built with. True means the request is retried once in the fallback mode: it holds when
     another request switched the feature off first (two can fail at once), and cannot hold twice."""
     status = error.status_code if isinstance(error, openai.APIStatusError | anthropic.APIStatusError) else 0
-    for feature in unsupported_features(error):
-        SWITCHES.switch_off(provider, feature, status)
+    for feature, said in _matches(error).items():
+        SWITCHES.switch_off(provider, feature, status, said)
     return endpoint_capabilities(settings, provider) != before
