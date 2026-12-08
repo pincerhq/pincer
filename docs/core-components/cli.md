@@ -744,7 +744,7 @@ All variables use `PINCER_` prefix.
 | `PINCER_OPENAI_COMPATIBLE_MODEL` | | Model for that endpoint (e.g. `grok-3`, `llama3.2`) |
 | `PINCER_RESPONSES_API_PROVIDERS` | `openai,azure,azure-openai` | Comma-separated OpenAI-wire providers that use the Responses API (`/responses`, stateless, encrypted reasoning kept across tool calls and turns). Every other endpoint stays on Chat Completions; `none` = no endpoint |
 | `PINCER_PROMPT_CACHE_KEY_PROVIDERS` | `openai,azure,azure-openai` | Comma-separated OpenAI-wire providers sent a per-conversation `prompt_cache_key`; other endpoints may reject the unknown field. A keyless endpoint never gets one |
-| `PINCER_PROMPT_CACHE_TTL` | `1h` | How long Claude's prompt cache keeps the tools and system prompt: `1h` (cache writes cost 2x the input price) or `5m` (1.25x); reads cost the same. The conversation's own breakpoint is always 5 minutes; OpenAI-wire endpoints ignore it. Any other value stops startup; an empty variable counts as unset |
+| `PINCER_PROMPT_CACHE_TTL` | `5m` | How long Claude's prompt cache keeps the tools and system prompt: `5m` (cache writes cost 1.25x the input price; the prefix stays cached through five minutes without a request, a longer idle conversation writes it again) or `1h` (2x; through an hour of silence); reads cost the same. The conversation's own breakpoint is always 5 minutes; OpenAI-wire endpoints ignore it. Any other value stops startup; an empty variable counts as unset (`5m`) |
 | `PINCER_ANTHROPIC_COMPATIBLE_PROVIDER` | | Name for an Anthropic-wire endpoint |
 | `PINCER_ANTHROPIC_COMPATIBLE_BASE_URL` | | Base URL for that endpoint |
 | `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` | | Optional key for that endpoint, sent as `Authorization: Bearer` (not `X-Api-Key`) |

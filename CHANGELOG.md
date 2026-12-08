@@ -45,19 +45,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compatible endpoint after upgrading; the final measurement of the tool-selection work does so for the endpoints
   a deployment configures.
 
-#### `PINCER_PROMPT_CACHE_TTL`: Claude's cache lifetime, `5m` or `1h`
+#### `PINCER_PROMPT_CACHE_TTL`: Claude's cache lifetime, `5m` (default) or `1h`
 
-- New setting with the two lifetimes the Anthropic API takes, default `1h`: nothing changes until you set it. It
-  sets the explicit cache breakpoints on the tools and the system prompt; `5m` sends them as the API's default
-  5-minute kind, `1h` as before. The conversation's automatic breakpoint stays at 5 minutes, and OpenAI-wire
-  endpoints are unaffected.
-- A 5-minute cache write costs 1.25x the input price and a 1-hour write 2x (Sonnet 5.5: $2.50 against $4.00 per
-  million tokens), so `5m` writes a prefix for less and keeps it for five minutes of silence instead of an hour.
-  Cost records already store writes by lifetime and price each at its own `[pricing]` rate.
+- New setting with the two lifetimes the Anthropic API takes. It sets the explicit cache breakpoints on the tools
+  and the system prompt. The default is `5m`, the API's own default kind (the breakpoints carry no `ttl`); `1h`
+  sends the 1-hour kind. The conversation's automatic breakpoint stays at 5 minutes, and OpenAI-wire endpoints are
+  unaffected.
+- Behaviour change against the 1-hour breakpoints of #357 (below): without the setting the prefix is now cached
+  for 5 minutes. Set `PINCER_PROMPT_CACHE_TTL=1h` to keep the previous behaviour.
+- Consequences of `5m`: a cache write costs 1.25x the input price instead of 2x (Sonnet 5.5: $2.50 against $4.00
+  per million tokens), so the first request of a conversation pays less to write its prefix (about $0.023 instead
+  of $0.037 for a 9,300-token prefix). The cached prefix expires after 5 minutes without a request (every request
+  that reads it renews it), so a conversation idle for longer writes the prefix again (about $0.023 at that
+  size) where `1h` would have read it ($0.001).
+- Break-even, arithmetic only (list prices, a 9,254-token prefix; not measured): `1h` costs $0.014 more per
+  conversation start and saves $0.022 for each resumption after a pause of more than 5 minutes (within the hour),
+  so `1h` is cheaper when a conversation resumes after such a pause more than about 0.6 times per start.
 - Any other value (`30m`, `1H`) stops startup with a message naming `5m` and `1h`. An empty environment variable
-  counts as unset, as for every setting.
-- Not yet verified against the live API: no request with `5m` has been sent. The final measurement of the
-  tool-selection work reports the first-request cost at `5m`.
+  counts as unset, as for every setting, so it means `5m`: write `1h` to get the hour.
+- Cost records store writes by lifetime and price each at its own `[pricing]` rate; rows written from now on carry
+  5-minute writes unless `1h` is set.
+- Not yet verified against the live API: the first request at `5m` has not been measured live (the final
+  measurement of the tool-selection work reports it).
 
 #### Voice: email addresses said on a call are parsed and confirmed (#295)
 
@@ -730,15 +739,17 @@ from the variable name.
   `PINCER_TOOL_SELECTION_HEADROOM` (default 27, so 100 tools, not 127). Only
   when appending would pass the max is the list selected afresh.
 
-#### Claude caches tools and system prompt for an hour, the conversation for five minutes (#357)
+#### Claude caches the tools, the system prompt and the conversation (#357)
 
 - Anthropic requests with tools now mark the last tool and the end of the
-  system prompt with a 1-hour cache breakpoint, and turn on automatic caching
-  (5 minutes) for the conversation, so every tool-loop request and every next
-  turn reads the earlier prompt from the cache. Before, only the tools were
-  cached, for 5 minutes. Requests without tools (summaries, extractions) send
-  no breakpoint. `prompt_cache_tools = false` turns all three off.
-- 1-hour writes are priced at the model's `cache_write_1h` rate.
+  system prompt with a cache breakpoint (5 minutes; `PINCER_PROMPT_CACHE_TTL=1h`
+  makes it 1 hour, see above), and turn on automatic caching (5 minutes) for
+  the conversation, so every tool-loop request and every next turn reads the
+  earlier prompt from the cache. Before, only the tools were cached, for 5
+  minutes. Requests without tools (summaries, extractions) send no breakpoint.
+  `prompt_cache_tools = false` turns all three off.
+- 1-hour writes (with `PINCER_PROMPT_CACHE_TTL=1h`) are priced at the model's
+  `cache_write_1h` rate.
 - Each chat and web chat turn logs one INFO line with its requests' uncached
   input, cache reads, 5-minute and 1-hour cache writes, output and cost.
 - Web chat sends one streamed request per step, each with the turn's tools and
