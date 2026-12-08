@@ -1231,15 +1231,16 @@ class RequestGate:
 
 
 def worst_case_usd(
-    prices: PriceTable, model: str, *, prompt_tokens: int, max_tokens: int, provider: str = "anthropic"
+    prices: PriceTable, model: str, *, prompt_tokens: int, max_tokens: int, ttl: str = "1h", provider: str = "anthropic"
 ) -> float:
-    """The most one request can cost: every prompt token written to the cache at the dearest rate (nothing read, the
-    cheapest outcome never counts) and every reply token the request allows."""
+    """The most one request can cost: every prompt token written to the cache at the dearest rate its breakpoints can
+    take (the 5-minute write, or the 1-hour one when the cache lifetime `ttl` is 1h) and every reply token the
+    request allows."""
     rates = prices.rates(model)
     if rates is None:
         raise UnpricedModelError(model)
     factor = prices.multipliers.get(provider, 1.0)
-    dearest = max(rates.input, rates.cache_write, rates.cache_write_1h)
+    dearest = max(rates.input, rates.cache_write, rates.cache_write_1h if ttl == "1h" else 0.0)
     return factor * (prompt_tokens * dearest + max_tokens * rates.output) / 1e6
 
 
@@ -3035,7 +3036,13 @@ async def run_cache_probe(
                 try:
                     tokens = await _count_prompt(provider, request)
                     gate.check(
-                        worst_case_usd(prices, BASELINE_MODEL, prompt_tokens=tokens, max_tokens=chain.max_tokens)
+                        worst_case_usd(
+                            prices,
+                            BASELINE_MODEL,
+                            prompt_tokens=tokens,
+                            max_tokens=chain.max_tokens,
+                            ttl=settings.prompt_cache_ttl,
+                        )
                     )
                     message = await provider._call_with_retry(request)
                 except LiveLimitReached as e:
@@ -3130,6 +3137,7 @@ async def cache_probe_layouts(
     chains: Sequence[ProbeChain],
     prices: PriceTable,
     prefix: str = "full",
+    ttl: str = "1h",
 ) -> tuple[list[str], float]:
     """What every request of the probe would be, built the way a live run builds it and not sent: its layout and
     parameters, its prompt tokens (the free counter) and its worst case. Also the sum of the worst cases: the most
@@ -3144,7 +3152,7 @@ async def cache_probe_layouts(
         )
         for part, request in (("A", first), ("B", second)):
             tokens = await _count_prompt(provider, request)
-            worst = worst_case_usd(prices, BASELINE_MODEL, prompt_tokens=tokens, max_tokens=chain.max_tokens)
+            worst = worst_case_usd(prices, BASELINE_MODEL, prompt_tokens=tokens, max_tokens=chain.max_tokens, ttl=ttl)
             total += worst
             lines.append(f"chain {chain.name} request {part}: {_layout_line(_layout(request))}")
             lines.append(f"chain {chain.name} request {part}: params: {_params_line(request)}")
@@ -3182,7 +3190,11 @@ async def _cache_probe_dry_run(
     provider = build(settings, "anthropic", BASELINE_MODEL)
     try:
         lines, total = await cache_probe_layouts(
-            cast("AnthropicCompatibleProvider", provider), chains, load_price_table(), prefix
+            cast("AnthropicCompatibleProvider", provider),
+            chains,
+            load_price_table(),
+            prefix,
+            settings.prompt_cache_ttl,
         )
     finally:
         await provider.close()
@@ -3191,8 +3203,9 @@ async def _cache_probe_dry_run(
     print(
         f"\n{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); cache ttl {settings.prompt_cache_ttl}, "
         f"{prefix} prefix; the sum of the worst cases is ${total:.4f} (every prompt token written at the dearest "
-        f"rate, every reply token used); the gate refuses a request whose own worst case plus the spend so far "
-        f"passes ${cap:.2f}; live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests; nothing was sent"
+        f"rate of the {settings.prompt_cache_ttl} cache, every reply token used); the gate refuses a request whose own "
+        f"worst case plus the spend so far passes ${cap:.2f}; live stop at "
+        f"{len(planned) + BASELINE_SLACK_REQUESTS} requests; nothing was sent"
     )
     return 0
 

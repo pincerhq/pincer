@@ -1941,3 +1941,29 @@ async def test_a_cold_start_is_a_first_request_that_wrote_and_read_nothing_at_th
     assert marked[0]["cache_control"] == {"type": "ephemeral"} and llm.requests[0]["system"][0]["cache_control"] == {
         "type": "ephemeral"
     }
+
+
+def test_with_a_5_minute_cache_the_worst_case_writes_at_the_5_minute_rate(smoke, prices):
+    # sonnet-5-5 per MTok: 5m write 2.5, 1h write 4, output 10
+    at_5m = smoke.worst_case_usd(prices, "claude-sonnet-5-5", prompt_tokens=10_000, max_tokens=600, ttl="5m")
+
+    assert at_5m == pytest.approx((10_000 * 2.5 + 600 * 10.0) / 1e6)
+
+
+async def test_the_gate_uses_the_5_minute_write_rate_when_the_cache_lifetime_is_5_minutes(
+    smoke, deferred_settings, prices
+):
+    settings = deferred_settings.model_copy(update={"prompt_cache_ttl": "5m"})
+    # 12,900 tokens and 100 reply tokens: $0.0333 at the 5m rate (it would be $0.0526 at 1h, over this cap): A is admitted
+    probe, llm, _ = await _cache_probe(
+        smoke,
+        settings,
+        [_cp_reply(0, 12_900, 0)],
+        prices,
+        gate=smoke.RequestGate(20, 0.04),
+        chains=["f"],
+        prefix="small",
+    )
+
+    assert len(llm.requests) == 1  # A went out; B (the spend so far plus its worst case) did not
+    assert "worst case $0.0333" in probe.refused
