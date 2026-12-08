@@ -55,13 +55,12 @@ logger = logging.getLogger(__name__)
 
 # Content block types that carry a response's thinking
 _THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
-# Prompt cache breakpoints: the conversation uses top-level automatic caching (5 minutes). The tools and system
-# lifetime is the `prompt_cache_ttl` setting (owner ruling D9: 5 minutes by default, the API's default kind, which
-# carries no `ttl`; "1h" names the longer one, so messages up to an hour apart reuse the prefix)
-_ONE_HOUR: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
-# Both the `5m` kind of the tools and system breakpoints and, always, the conversation's top-level marker
-# (`_cached`): the API's default kind carries no `ttl`, so one value serves the two
+# Prompt cache breakpoints. The conversation always uses the top-level automatic marker, which is the API's default
+# kind: it lives 5 minutes and carries no `ttl` key (`_AUTOMATIC`). The tools and the system prompt take the
+# lifetime of the `prompt_cache_ttl` setting: `5m` (the default) sends the same marker, `1h` is the opt-in longer
+# kind (`_ONE_HOUR`), so messages up to an hour apart reuse the prefix at a higher write price
 _AUTOMATIC: dict[str, str] = {"type": "ephemeral"}
+_ONE_HOUR: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
 _BREAKPOINTS: dict[str, dict[str, str]] = {"5m": _AUTOMATIC, "1h": _ONE_HOUR}
 # On-demand compaction (issue #358): the request that asks for a summary carries the beta of
 # `COMPACTION_BETA`; `thinking.block_binding` (thinking-block binding controls) is accepted with `BINDING_BETA`

@@ -204,7 +204,7 @@ _CLAUDE_DISABLED_FORMS: dict[tuple[str, int, int], dict[str, str]] = {
 }
 
 # The Claude models that take mid-conversation tool changes (`defer_loading` and `tool_addition`, the beta
-# `inline-tools-2026-09-15`): Sonnet 5.5, the one model measured live (slice 2 of the deferred-tools initiative).
+# `inline-tools-2026-09-15`): Sonnet 5.5, the one model measured live.
 # The documentation also names Opus 4.8, Opus 5 and 5.5, Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2 and
 # Haiku 5.5 (not Sonnet 5): documented, not measured, so not enabled. A rejection switches the feature off per
 # endpoint, which would turn it off for the measured model on that endpoint too. An allow-list, like
