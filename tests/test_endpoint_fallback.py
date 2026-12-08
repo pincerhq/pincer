@@ -154,6 +154,52 @@ _ROWS: list[tuple[str, BaseException, frozenset[Feature]]] = [
         _anthropic(429, _BETA_REQUIRED.format(_TOOL_CHANGES), "rate_limit_error"),
         _NOTHING,
     ),
+    # An endpoint without the beta reads our `tool_addition` message as a plain one (pydantic-style 400s: the
+    # wording is the schema's own, not yet measured live on a gateway)
+    (
+        "the system role of an addition message",
+        _anthropic(400, "messages.1.role: Input should be 'user' or 'assistant'"),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "the tool_addition block's union tag",
+        _anthropic(
+            400,
+            "messages.1.content.0: Input tag 'tool_addition' found using 'type' does not match any of the expected "
+            "tags: 'text', 'image', 'tool_use', 'tool_result'",
+        ),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "another expected role",
+        _anthropic(400, "messages.1.role: Input should be 'user'"),
+        _NOTHING,
+    ),
+    (
+        "the role text without the messages path",
+        _anthropic(400, "role: Input should be 'user' or 'assistant'"),
+        _NOTHING,
+    ),
+    (
+        "the role text on a 500",
+        _anthropic(500, "messages.1.role: Input should be 'user' or 'assistant'", "api_error"),
+        _NOTHING,
+    ),
+    (
+        "the role text on a 429",
+        _anthropic(429, "messages.1.role: Input should be 'user' or 'assistant'", "rate_limit_error"),
+        _NOTHING,
+    ),
+    (
+        "another union tag",
+        _anthropic(400, "messages.1.content.0: Input tag 'foo' found using 'type' does not match any of the tags"),
+        _NOTHING,
+    ),
+    (
+        "the union tag on a 500",
+        _anthropic(500, "messages.1.content.0: Input tag 'tool_addition' found using 'type'", "api_error"),
+        _NOTHING,
+    ),
     (
         "tool_addition not supported on this model",
         _anthropic(400, "messages.1.content.0: tool_addition/tool_removal is not supported on this model"),

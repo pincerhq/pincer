@@ -29,6 +29,11 @@ _UNKNOWN_BETA = re.compile(r"Unexpected value\(s\) (.+?) for the `anthropic-beta
 # What the API answers to a `tool_addition` block sent without the header (measured live, Anthropic direct): the
 # header was lost on the way, as a gateway that strips it does. The beta it names decides the feature
 _BETA_REQUIRED = re.compile(r"`tool_addition` blocks require anthropic-beta: ([\w-]+)")
+# What an endpoint WITHOUT the beta answers to our blocks, as the API's schema validation words it (unmeasured
+# live: no such endpoint was available): a system-role message in `messages`, and `tool_addition` as an unknown
+# content block type. The role text is anchored on the `messages.N.role` path: it names the request's own field
+_ROLE_REJECTED = re.compile(r"(?:^|[\s`'\"])messages\.\d+\.role: Input should be 'user' or 'assistant'")
+_TAG_REJECTED = re.compile(r"Input tag 'tool_addition' found using 'type'")
 _EXTRA_FIELD = re.compile(
     r"(?:^|[\s.`'\"])(block_binding|compaction|defer_loading|tool_addition): Extra inputs are not permitted"
 )
@@ -168,8 +173,10 @@ def unsupported_features(error: BaseException) -> frozenset[Feature]:
     - Anthropic wire, a 400 whose message is Anthropic's unknown-beta text naming a beta, or its "`tool_addition`
       blocks require anthropic-beta: <beta>" (the header was stripped; only a beta Pincer sends counts), or
       `<field>: Extra inputs are not permitted` for `block_binding`, `compaction`, `defer_loading` or
-      `tool_addition`. Our own 400s about deferred tools (an addition naming an undeclared tool, a breakpoint on a
-      deferred tool) are bugs in a request, not a missing feature, and prove nothing.
+      `tool_addition`, or the schema's 400 to a `tool_addition` message without the beta (`messages.N.role:
+      Input should be 'user' or 'assistant'`, `Input tag 'tool_addition' found using 'type'`; unmeasured live).
+      Our own 400s about deferred tools (an addition naming an undeclared tool, a breakpoint on a deferred tool)
+      are bugs in a request, not a missing feature, and prove nothing.
     """
     if isinstance(error, openai.APIStatusError):
         if _error_code(error) in _MISSING_MODEL_CODES:
@@ -190,6 +197,8 @@ def unsupported_features(error: BaseException) -> frozenset[Feature]:
             features.add(_BETA_FEATURES[required.group(1)])
         if (field := _EXTRA_FIELD.search(message)) is not None:
             features.add(_FIELD_FEATURES[field.group(1)])
+        if _ROLE_REJECTED.search(message) is not None or _TAG_REJECTED.search(message) is not None:
+            features.add(Feature.TOOL_CHANGES)
         return frozenset(features)
     return frozenset()
 

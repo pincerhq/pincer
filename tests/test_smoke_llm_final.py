@@ -1357,9 +1357,11 @@ async def test_the_probe_records_each_refusal_verbatim_and_what_pincer_would_lea
     assert by_label["control"].status == 200
     for label, wording in _WORDINGS.items():
         assert by_label[label].status == 400 and by_label[label].message == f"HTTP 400: {wording}"
-    # what Pincer's own matcher would switch off: only the field refusal names the feature; the others it ignores
-    assert by_label["defer-no-beta"].learned == ("tool-changes",)
-    assert all(by_label[label].learned == () for label in _WORDINGS if label != "defer-no-beta")
+    # what Pincer's own matcher would switch off: the field refusal and the role refusal name the feature (the role
+    # one is what an endpoint without the beta answers to a tool addition); the others it ignores
+    learning = ("defer-no-beta", "addition-no-beta")
+    assert [by_label[label].learned for label in learning] == [("tool-changes",)] * len(learning)
+    assert all(by_label[label].learned == () for label in _WORDINGS if label not in learning)
     # the request shapes: the control and the refusals that ask about the beta carry it, the two "no beta" ones do not
     headers = [h.get("anthropic-beta", "") for h in llm.headers]
     assert [BETA in h for h in headers] == [True, False, False, False, True, True]
