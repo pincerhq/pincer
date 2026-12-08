@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from pincer.mcp.config import MCPServerExportConfig
     from pincer.mcp.prompts import PromptRegistry
     from pincer.mcp.resources import ResourceRegistry
-    from pincer.mcp.sampling import SamplingHandler
     from pincer.tools.registry import ToolRegistry
 
 logger = logging.getLogger("pincer.mcp.server")
@@ -63,7 +62,6 @@ class PincerMCPServer:
         auth_provider: MCPAuthProvider | None = None,
         resource_registry: ResourceRegistry | None = None,
         prompt_registry: PromptRegistry | None = None,
-        sampling_handler: SamplingHandler | None = None,
     ) -> None:
         self._config = config
         self._tool_registry = tool_registry
@@ -73,7 +71,6 @@ class PincerMCPServer:
         self._auth_provider = auth_provider
         self._resource_registry = resource_registry
         self._prompt_registry = prompt_registry
-        self._sampling_handler = sampling_handler
 
         self._mcp_server: MCPServer | None = None
         self._serve_task: asyncio.Task[None] | None = None
@@ -115,11 +112,6 @@ class PincerMCPServer:
         if self._prompt_registry is not None:
             with contextlib.suppress(Exception):
                 self._prompt_registry.export_to(server)
-
-        # Wire sampling handler if provided
-        if self._sampling_handler is not None:
-            with contextlib.suppress(Exception):
-                self._sampling_handler.register_on(server)
 
         # The auth middleware below must land on this app, the one that is served.
         app = streamable_http_app(server, host=self._config.host, path=self._config.path)

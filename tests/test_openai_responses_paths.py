@@ -24,6 +24,7 @@ from openai_wire import (
 )
 from pydantic import SecretStr
 
+from pincer.config.pricing import PriceTable, Rates
 from pincer.core.agent import Agent, StreamEventType, _Onboarding
 from pincer.core.compaction import Compactor
 from pincer.exceptions import LLMOutputTruncatedError
@@ -344,11 +345,14 @@ async def test_the_voice_thread_summary_goes_to_responses(openai_settings):
 async def test_an_mcp_sampling_request_goes_to_responses(openai_settings, cost_tracker):
     """Production builds this backend with an Anthropic provider only; it takes any provider."""
     llm = ScriptedOpenAI(openai_settings, [[message_item("sampled")]])
-    backend = StandaloneLLMBackend(llm.provider, cost_tracker, "gpt-5.2", {})
+    prices = PriceTable(
+        entries={"gpt-5.2": Rates(input=1.0, cache_write=1.0, cache_write_1h=1.0, cache_read=0.1, output=8.0)}
+    )
+    backend = StandaloneLLMBackend(llm.provider, cost_tracker, "gpt-5.2", prices)
     reply = await backend.complete([{"role": "user", "content": "sample this"}])
 
     _assert_sent_once_to_responses(llm, "sample this")
-    assert reply == "sampled"
+    assert reply.text == "sampled"
 
 
 # ── A history that crosses between the two APIs ──────────────────────────────

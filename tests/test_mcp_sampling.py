@@ -8,9 +8,21 @@ import pytest
 
 from pincer.mcp.sampling import (
     AgentLLMBackend,
+    SamplingFailedError,
     SamplingHandler,
+    SamplingRefusedError,
+    SamplingReply,
     _DailyBudgetTracker,
 )
+
+
+async def _answer(handler: SamplingHandler, messages: list, model: str | None = None) -> str:  # type: ignore[type-arg]
+    """The reply's text, or the refusal's reason."""
+    try:
+        return (await handler.sample(messages, model=model)).text
+    except SamplingRefusedError as e:
+        return e.reply
+
 
 # ── _DailyBudgetTracker ───────────────────────────────────────────────────────
 
@@ -49,51 +61,52 @@ def test_budget_tracker_reset_on_new_day():
 @pytest.mark.asyncio
 async def test_sampling_disabled_by_default():
     handler = SamplingHandler()
-    result = await handler.handle([{"role": "user", "content": "hello"}])
-    assert "disabled" in result.lower()
+    with pytest.raises(SamplingRefusedError, match="disabled"):
+        await handler.sample([{"role": "user", "content": "hello"}])
 
 
 @pytest.mark.asyncio
 async def test_sampling_no_backend():
     handler = SamplingHandler(enabled=True, llm_backend=None)
-    result = await handler.handle([])
-    assert "no llm backend" in result.lower()
+    assert not handler.answers
+    with pytest.raises(SamplingRefusedError, match="no LLM backend"):
+        await handler.sample([])
 
 
 @pytest.mark.asyncio
 async def test_sampling_routes_to_llm():
     mock_backend = AsyncMock()
-    mock_backend.complete = AsyncMock(return_value="The answer is 42.")
+    mock_backend.complete = AsyncMock(return_value=SamplingReply("The answer is 42."))
 
     handler = SamplingHandler(
         llm_backend=mock_backend,
         enabled=True,
         budget_per_day=10.0,
     )
-    result = await handler.handle([{"role": "user", "content": "What is the answer?"}])
-    assert result == "The answer is 42."
+    reply = await handler.sample([{"role": "user", "content": "What is the answer?"}])
+    assert reply.text == "The answer is 42."
     mock_backend.complete.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_sampling_respects_budget():
     mock_backend = AsyncMock()
-    mock_backend.complete = AsyncMock(return_value="x" * 100)
+    mock_backend.complete = AsyncMock(return_value=SamplingReply("x" * 100))
 
     handler = SamplingHandler(
         llm_backend=mock_backend,
         enabled=True,
         budget_per_day=0.0,  # zero budget → exhausted immediately
     )
-    result = await handler.handle([])
-    assert "budget exhausted" in result.lower()
+    with pytest.raises(SamplingRefusedError, match="budget exhausted"):
+        await handler.sample([])
     mock_backend.complete.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_sampling_tracks_spend():
     mock_backend = AsyncMock()
-    mock_backend.complete = AsyncMock(return_value="x" * 40000)  # many chars
+    mock_backend.complete = AsyncMock(return_value=SamplingReply("x" * 40000))  # many chars
 
     handler = SamplingHandler(
         llm_backend=mock_backend,
@@ -102,13 +115,36 @@ async def test_sampling_tracks_spend():
         cost_per_token=0.01,
     )
     initial_budget = handler.budget_remaining
-    await handler.handle([])
+    await handler.sample([])
     # Budget should decrease after a call
     assert handler.budget_remaining < initial_budget
 
 
+async def test_the_backends_priced_cost_counts_against_the_budget():
+    """A large prompt with a one-word reply still spends what the call cost."""
+    backend = AsyncMock()
+    backend.complete = AsyncMock(return_value=SamplingReply("ok", cost_usd=0.6))
+    handler = SamplingHandler(llm_backend=backend, enabled=True, budget_per_day=1.0)
+
+    await handler.sample([{"role": "user", "content": "hi"}])
+    assert handler.budget_remaining == pytest.approx(0.4)
+    await handler.sample([{"role": "user", "content": "hi"}])
+    with pytest.raises(SamplingRefusedError, match="budget exhausted"):
+        await handler.sample([{"role": "user", "content": "hi"}])
+
+
+async def test_without_a_priced_cost_the_estimate_counts_the_prompt_too():
+    backend = AsyncMock()
+    backend.complete = AsyncMock(return_value=SamplingReply("ok"))
+    handler = SamplingHandler(llm_backend=backend, enabled=True, budget_per_day=100.0, cost_per_token=0.01)
+
+    await handler.sample([{"role": "user", "content": "x" * 4000}], system="y" * 400)
+
+    assert 100.0 - handler.budget_remaining >= (4000 + 400) / 4 * 0.01
+
+
 @pytest.mark.asyncio
-async def test_sampling_llm_error_returns_error_string():
+async def test_sampling_llm_error_is_a_failure_not_a_refusal():
     mock_backend = AsyncMock()
     mock_backend.complete = AsyncMock(side_effect=RuntimeError("LLM failure"))
 
@@ -117,23 +153,9 @@ async def test_sampling_llm_error_returns_error_string():
         enabled=True,
         budget_per_day=10.0,
     )
-    result = await handler.handle([])
-    assert "error" in result.lower()
-
-
-def test_sampling_register_on_fmcp_no_hook():
-    """register_on is a no-op if FastMCP has no sampling hook."""
-    handler = SamplingHandler(enabled=False)
-    fmcp = MagicMock(spec=[])  # no set_sampling_callback
-    handler.register_on(fmcp)  # should not raise
-
-
-def test_sampling_register_on_fmcp_with_hook():
-    """register_on wires the callback if the hook is available."""
-    handler = SamplingHandler(enabled=False)
-    fmcp = MagicMock()
-    handler.register_on(fmcp)
-    fmcp.set_sampling_callback.assert_called_once()
+    with pytest.raises(SamplingFailedError) as raised:
+        await handler.sample([])
+    assert raised.value.reply == "[Sampling error: the request failed]"
 
 
 # ── AgentLLMBackend ───────────────────────────────────────────────────────────
@@ -146,7 +168,17 @@ async def test_agent_llm_backend_complete():
 
     backend = AgentLLMBackend(llm_router=mock_router)
     result = await backend.complete([{"role": "user", "content": "hi"}])
-    assert result == "agent response"
+    assert result.text == "agent response"
+
+
+async def test_agent_llm_backend_sends_the_system_prompt_first():
+    mock_router = AsyncMock()
+    mock_router.complete = AsyncMock(return_value="agent response")
+
+    await AgentLLMBackend(llm_router=mock_router).complete([{"role": "user", "content": "hi"}], system="Be brief.")
+
+    sent = mock_router.complete.call_args.args[0]
+    assert sent == [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]
 
 
 @pytest.mark.asyncio
@@ -159,7 +191,7 @@ async def test_agent_llm_backend_fallback_to_chat():
 
     backend = AgentLLMBackend(llm_router=FakeRouter())
     result = await backend.complete([])
-    assert result == "chat response"
+    assert result.text == "chat response"
 
 
 # ── the daily budget and the cost log (issue #357, PR #366 review) ───────────
@@ -235,7 +267,7 @@ def use_settings(monkeypatch):  # type: ignore[no-untyped-def]
 async def _sample(shell, model: str | None = None, messages: list | None = None) -> str:  # type: ignore[no-untyped-def]
     backend = await shell._build_llm_backend()
     handler = SamplingHandler(llm_backend=backend, enabled=True)
-    return await handler.handle(messages or [{"role": "user", "content": "hi"}], model=model)
+    return await _answer(handler, messages or [{"role": "user", "content": "hi"}], model=model)
 
 
 async def _stored(settings) -> list[tuple[str, float]]:  # type: ignore[no-untyped-def]
@@ -298,7 +330,7 @@ _SETUP_FAILED = "MCP sampling: the daily budget can't be checked; every sampling
 async def _sample_twice(shell) -> list[str]:  # type: ignore[no-untyped-def]
     """Two requests to one backend, built once as `run()` builds it."""
     handler = SamplingHandler(llm_backend=await shell._build_llm_backend(), enabled=True)
-    return [await handler.handle([{"role": "user", "content": "hi"}]) for _ in range(2)]
+    return [await _answer(handler, [{"role": "user", "content": "hi"}]) for _ in range(2)]
 
 
 def _errors(caplog) -> list[str]:  # type: ignore[no-untyped-def]
@@ -350,7 +382,7 @@ async def test_when_the_budget_cannot_be_read_a_sampling_request_is_refused(
     backend = await shell._build_llm_backend()
     monkeypatch.setattr("pincer.services.costs.CostService.budget_reached", unreadable)
 
-    reply = await SamplingHandler(llm_backend=backend, enabled=True).handle([{"role": "user", "content": "hi"}])
+    reply = await _answer(SamplingHandler(llm_backend=backend, enabled=True), [{"role": "user", "content": "hi"}])
 
     assert reply == _UNCHECKED
     assert anthropic_api.requests == []
@@ -374,6 +406,26 @@ async def test_a_client_asking_for_an_unpriced_model_gets_the_configured_one(
         "MCP sampling: no [pricing] entry for the requested model 'claude-unpriced'; using 'test-fixture-model'"
         in caplog.messages
     )
+
+
+async def test_a_standalone_reply_names_the_answering_model_and_carries_the_system_prompt(
+    tmp_path, anthropic_api, use_settings
+):  # type: ignore[no-untyped-def]
+    """The API's system prompt, not a user turn. The reply names the model the API reports (the
+    fake stream says "claude-x"), the stop reason in MCP's terms, and the cost the log recorded,
+    priced from the input as well as the output."""
+    settings = use_settings(_settings(tmp_path))
+    backend = await _shell("test-fixture-model")._build_llm_backend()
+
+    reply = await backend.complete([{"role": "user", "content": "hi"}], model="claude-unpriced", system="Be brief.")
+
+    [(_, recorded)] = await _stored(settings)
+    assert recorded > 0
+    assert reply == SamplingReply("sampled", model="claude-x", stop_reason="endTurn", cost_usd=pytest.approx(recorded))
+    [request] = anthropic_api.requests
+    assert request["model"] == "test-fixture-model"
+    assert "Be brief." in str(request["system"])
+    assert [m["role"] for m in request["messages"]] == ["user"]
 
 
 async def test_a_client_asking_for_a_priced_model_gets_it(tmp_path, anthropic_api, use_settings):  # type: ignore[no-untyped-def]

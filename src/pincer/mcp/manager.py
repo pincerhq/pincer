@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 
     from mcp.types import LoggingMessageNotificationParams
 
-    from pincer.mcp.config import MCPConfig
+    from pincer.mcp.config import MCPConfig, MCPServerConfig
+    from pincer.mcp.sampling import SamplingHandler
     from pincer.mcp.security import MCPSecurityGate
     from pincer.security.audit import AuditLogger
     from pincer.tools.registry import ToolRegistry
@@ -56,8 +57,11 @@ class MCPClientManager:
         security_gate: MCPSecurityGate | None = None,
         local_upload_root: Path | None = None,
         local_file_fetch: Callable[[Path], Path] | None = None,
+        sampling_handler: SamplingHandler | None = None,
     ) -> None:
         self.config = config
+        # Answers the connected servers' sampling requests; None turns sampling off
+        self._sampling_handler = sampling_handler
         self.tool_registry = tool_registry
         self._audit = MCPAuditLogger(audit_logger, security_gate)
         self._security_gate = security_gate
@@ -88,6 +92,15 @@ class MCPClientManager:
         for session in self._sessions.values():
             session.set_notification_handler(handler)
 
+    def _new_session(self, srv_config: MCPServerConfig) -> MCPClientSession:
+        """A session for *srv_config* with this manager's notification handler, and its sampling
+        handler when the server opted in (`sampling = true` on its `[[mcp.servers]]` entry)."""
+        handler = self._sampling_handler
+        sampling = handler.create_message if handler is not None and srv_config.sampling else None
+        session = MCPClientSession(srv_config, sampling_callback=sampling)
+        session.set_notification_handler(self._notification_handler)
+        return session
+
     async def start(self) -> dict[str, bool]:
         """
         Connect to all enabled MCP servers in parallel.
@@ -107,8 +120,7 @@ class MCPClientManager:
 
         async def _connect_one(srv_config: Any) -> None:
 
-            session = MCPClientSession(srv_config)
-            session.set_notification_handler(self._notification_handler)
+            session = self._new_session(srv_config)
             try:
                 # Client handles startup_timeout + timeout internally
                 await session.connect()
@@ -260,8 +272,7 @@ class MCPClientManager:
         srv_config = session.config
         for attempt in range(1, srv_config.max_retries + 1):
             try:
-                new_session = MCPClientSession(srv_config)
-                new_session.set_notification_handler(self._notification_handler)
+                new_session = self._new_session(srv_config)
                 await new_session.connect()
 
                 # Deregister old tools, register new ones

@@ -131,6 +131,10 @@ startup_timeout = 30   # how long to wait for server to become ready
 # Resilience
 max_retries = 2        # reconnect attempts before disabling server
 
+# Sampling: let this server ask Pincer's LLM to complete something (default false;
+# also needs [mcp.server.sampling] enabled)
+sampling = false
+
 # Env vars passed to the subprocess (values support ${VAR} interpolation)
 env = { MY_API_KEY = "${MY_API_KEY}" }
 ```
