@@ -1352,9 +1352,11 @@ mounting a directory. Install the new `remote-skills` extra
 - **MCP servers Pincer connects to can sample through Pincer's LLM (#469).**
   - `[mcp.server.sampling]` had no effect in any mode: the handler was wired on
     Pincer's own MCP server, where sampling requests never arrive. It now answers
-    `sampling/createMessage` requests from the servers listed in
-    `[[mcp.servers]]` under `pincer mcp serve`, within `budget_per_day` and
-    `max_tokens`.
+    `sampling/createMessage` requests from connected servers under
+    `pincer mcp serve`, within `budget_per_day` and `max_tokens`.
+  - Each server opts in with `sampling = true` on its `[[mcp.servers]]` entry
+    (`PINCER_MCP_SERVER_<n>_SAMPLING`); it is off by default, since a sampling
+    server picks the prompts and spends Pincer's LLM key and budget.
   - Pincer advertises the sampling capability only when sampling is enabled and
     has an LLM to answer with. `pincer run` and the embedded shell have none yet
     (#350), so they don't advertise it, and log a warning if it is enabled.
@@ -1363,9 +1365,11 @@ mounting a directory. Install the new `remote-skills` extra
     the reply names the model that answered and why it stopped.
   - `budget_per_day` counts what each call cost, priced from its input and
     output tokens, so a large prompt with a short reply can't spend past it.
+    Requests run one at a time, so concurrent ones can't overspend it either.
   - Refused requests (sampling off, budget, unsupported content, tools, stop
     sequences) come back to the server as an MCP error, and backend failures as
-    an internal error, never as model text.
+    an internal error with a fixed message, never as model text; the error's
+    details stay in Pincer's log.
   - Behaviour change for code using `pincer.mcp`: `SamplingHandler.handle()` and
     `register_on()` and `PincerMCPServer(sampling_handler=...)` are removed;
     use `SamplingHandler.sample()` / `create_message()`. `LLMBackend.complete()`

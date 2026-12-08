@@ -395,18 +395,29 @@ enabled        = true
 model          = "claude-sonnet-5-5"
 budget_per_day = 5.00    # USD — resets at midnight UTC
 max_tokens     = 1024
+
+[[mcp.servers]]
+name     = "trusted_server"
+# ...
+sampling = true          # only servers that opt in can sample (default false)
 ```
 
 Requires `PINCER_ANTHROPIC_API_KEY`, and a `[pricing]` entry for `model`.
-Disabled by default.
+Disabled by default, and off for every server until its `[[mcp.servers]]` entry sets
+`sampling = true` (or `PINCER_MCP_SERVER_<n>_SAMPLING=true`): a server that samples
+chooses the prompts that reach the model and spends Pincer's LLM key and budget, so
+enable it only for servers you trust. There is no per-request confirmation.
 
 - Pincer advertises sampling only when it is enabled and has an LLM to answer
   with. `pincer run` and the embedded shell have no sampling LLM yet (#350), so
   servers connected there can't sample; enabling it logs a warning.
 - `model` always answers: a server's model preferences don't override it.
 - `budget_per_day` counts each call's priced cost, input and output tokens alike.
+  Requests are answered one at a time, so concurrent ones can't spend past it.
 - A refused request (sampling off, daily budget, unsupported content such as audio,
   tools or stop sequences) comes back to the server as an MCP error, never as model text.
+  When the LLM call itself fails, the server gets `[Sampling error: the request failed]`;
+  the error is only logged.
 
 ---
 

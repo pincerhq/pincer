@@ -205,6 +205,8 @@ class MCPServiceCore:
 
         if self.sampling_handler.enabled and not self.sampling_handler.answers:
             logger.warning("MCP sampling is enabled but has no LLM backend here; connected servers can't sample")
+        elif self.sampling_handler.answers and not any(s.enabled and s.sampling for s in self.config.servers):
+            logger.warning("MCP sampling is enabled but no [[mcp.servers]] entry sets sampling = true")
         self._client_manager = MCPClientManager(
             config=self.config,
             tool_registry=self._client_tool_registry,

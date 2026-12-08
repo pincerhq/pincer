@@ -8,6 +8,7 @@ requests never arrive.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path  # noqa: TC003
 from typing import TYPE_CHECKING, Any, cast
@@ -86,7 +87,7 @@ class _Backend(LLMBackend):
         return self._reply
 
 
-def _config(tmp_path: Path, sampling: MCPSamplingConfig | None = None) -> MCPConfig:
+def _config(tmp_path: Path, sampling: MCPSamplingConfig | None = None, *, opt_in: bool = True) -> MCPConfig:
     script = tmp_path / "sampler_server.py"
     script.write_text(_SERVER)
     server = MCPServerConfig(
@@ -97,14 +98,15 @@ def _config(tmp_path: Path, sampling: MCPSamplingConfig | None = None) -> MCPCon
         sandbox=False,
         timeout=15,
         approval_required=["none"],
+        sampling=opt_in,
     )
     return MCPConfig(servers=[server], server=MCPServerExportConfig(sampling=sampling or MCPSamplingConfig()))
 
 
-async def _ask(tmp_path: Path, handler: SamplingHandler | None, **args: Any) -> str:
+async def _ask(tmp_path: Path, handler: SamplingHandler | None, *, opt_in: bool = True, **args: Any) -> str:
     """Call the server's `ask` tool through an `MCPClientManager` given `handler`."""
     registry = ToolRegistry()
-    manager = MCPClientManager(_config(tmp_path), registry, sampling_handler=handler)
+    manager = MCPClientManager(_config(tmp_path, opt_in=opt_in), registry, sampling_handler=handler)
     assert await manager.start() == {"sampler": True}
     try:
         return str(await registry.execute("sampler__ask", {"prompt": "What is the answer?", **args}))
@@ -112,12 +114,13 @@ async def _ask(tmp_path: Path, handler: SamplingHandler | None, **args: Any) -> 
         await manager.stop()
 
 
-async def _ask_via_core(tmp_path: Path, sampling: MCPSamplingConfig, backend: LLMBackend | None) -> str:
+async def _ask_via_core(
+    tmp_path: Path, sampling: MCPSamplingConfig, backend: LLMBackend | None, *, opt_in: bool = True
+) -> str:
     """Call the server's `ask` tool through an `MCPServiceCore` built from `sampling`."""
     registry = ToolRegistry()
-    core = MCPServiceCore(
-        _config(tmp_path, sampling), PolicyApprovalBackend({}), client_tool_registry=registry, llm_backend=backend
-    )
+    config = _config(tmp_path, sampling, opt_in=opt_in)
+    core = MCPServiceCore(config, PolicyApprovalBackend({}), client_tool_registry=registry, llm_backend=backend)
     assert await core.start_clients() == {"sampler": True}
     try:
         return str(await registry.execute("sampler__ask", {"prompt": "hi"}))
@@ -167,6 +170,34 @@ async def test_with_sampling_enabled_but_no_backend_it_is_not_advertised(
 async def test_with_sampling_enabled_the_core_answers(tmp_path: Path) -> None:
     backend = _Backend()
     result = await _ask_via_core(tmp_path, MCPSamplingConfig(enabled=True, model="claude-s"), backend)
+    assert "claude-s: 42" in result
+    assert len(backend.calls) == 1
+
+
+async def test_a_server_that_did_not_opt_in_cannot_sample(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """`sampling = true` on its `[[mcp.servers]]` entry is required: sampling is enabled globally
+    here, but the server gets the SDK's refusal and the core warns that no server opted in."""
+    backend = _Backend()
+    result = await _ask_via_core(tmp_path, MCPSamplingConfig(enabled=True), backend, opt_in=False)
+    assert "ERROR" in result
+    assert backend.calls == []
+    assert "no [[mcp.servers]] entry sets sampling = true" in caplog.text
+
+
+async def test_a_reconnected_server_can_still_sample(tmp_path: Path) -> None:
+    """The connection drops, the health check reconnects, and the new session answers sampling too."""
+    backend = _Backend()
+    registry = ToolRegistry()
+    manager = MCPClientManager(_config(tmp_path), registry, sampling_handler=_handler(backend))
+    assert await manager.start() == {"sampler": True}
+    try:
+        first = manager._sessions["sampler"]
+        await first.disconnect()
+        await manager._run_health_checks()
+        assert manager._sessions["sampler"] is not first
+        result = str(await registry.execute("sampler__ask", {"prompt": "again?"}))
+    finally:
+        await manager.stop()
     assert "claude-s: 42" in result
     assert len(backend.calls) == 1
 
@@ -256,8 +287,58 @@ async def test_a_refusal_from_the_backend_is_an_invalid_request(error: Exception
     assert message in result.message
 
 
-async def test_a_backend_failure_is_an_internal_error() -> None:
-    result = await _handler(_Backend(error=RuntimeError("boom"))).create_message(_CTX, _params())
+async def test_a_backend_failure_is_an_internal_error_that_keeps_its_details_in_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Provider errors can carry URLs, org ids or key fragments; the server is a third party."""
+    error = RuntimeError("401 from https://api.example/v1?key=sk-secret org=org-123")
+    result = await _handler(_Backend(error=error)).create_message(_CTX, _params())
     assert isinstance(result, types.ErrorData)
     assert result.code == types.INTERNAL_ERROR
-    assert "RuntimeError: boom" in result.message
+    assert result.message == "[Sampling error: the request failed]"
+    assert "sk-secret" in caplog.text
+
+
+class _SlowBackend(_Backend):
+    """Every call costs $1.00 and takes a moment, so concurrent requests overlap."""
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        model: str | None = None,
+        max_tokens: int = 1024,
+        system: str | None = None,
+    ) -> SamplingReply:
+        self.calls.append({"messages": messages})
+        await asyncio.sleep(0.01)
+        return SamplingReply("42", model="claude-s", cost_usd=1.0)
+
+
+async def test_concurrent_requests_cannot_spend_past_the_daily_budget() -> None:
+    backend = _SlowBackend()
+    handler = _handler(backend, budget_per_day=1.0)
+
+    results = await asyncio.gather(*(handler.create_message(_CTX, _params()) for _ in range(8)))
+
+    assert sum(isinstance(r, types.CreateMessageResult) for r in results) == 1
+    assert len(backend.calls) == 1
+    refused = [r for r in results if isinstance(r, types.ErrorData)]
+    assert len(refused) == 7
+    assert all("budget exhausted" in r.message for r in refused)
+
+
+def test_sampling_is_opted_into_per_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Off unless the `[[mcp.servers]]` entry (or its PINCER_MCP_SERVER_<n>_SAMPLING) says so."""
+    from pincer.mcp.config import load_mcp_config
+
+    monkeypatch.setattr("pincer.mcp.config._load_dotenv_into_environ", lambda: None)
+    monkeypatch.setenv("PINCER_MCP_SERVER_1_NAME", "from_env")
+    monkeypatch.setenv("PINCER_MCP_SERVER_1_COMMAND", "x")
+    monkeypatch.setenv("PINCER_MCP_SERVER_1_SAMPLING", "true")
+    (tmp_path / "pincer.toml").write_text(
+        '[[mcp.servers]]\nname = "trusted"\ncommand = "x"\nsampling = true\n'
+        '[[mcp.servers]]\nname = "other"\ncommand = "x"\n',
+        encoding="utf-8",
+    )
+    servers = {s.name: s.sampling for s in load_mcp_config(tmp_path).servers}
+    assert servers == {"trusted": True, "other": False, "from_env": True}

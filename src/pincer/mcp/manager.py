@@ -93,8 +93,10 @@ class MCPClientManager:
             session.set_notification_handler(handler)
 
     def _new_session(self, srv_config: MCPServerConfig) -> MCPClientSession:
-        """A session for *srv_config* with this manager's notification and sampling handlers."""
-        sampling = self._sampling_handler.create_message if self._sampling_handler is not None else None
+        """A session for *srv_config* with this manager's notification handler, and its sampling
+        handler when the server opted in (`sampling = true` on its `[[mcp.servers]]` entry)."""
+        handler = self._sampling_handler
+        sampling = handler.create_message if handler is not None and srv_config.sampling else None
         session = MCPClientSession(srv_config, sampling_callback=sampling)
         session.set_notification_handler(self._notification_handler)
         return session

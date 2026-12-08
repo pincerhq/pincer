@@ -22,6 +22,7 @@ The SamplingHandler wraps a LLMBackend and enforces:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -66,6 +67,10 @@ class SamplingRefusedError(Exception):
 class SamplingFailedError(SamplingRefusedError):
     """A sampling request the backend failed on (not a refusal); `reply` is what the client gets."""
 
+
+# What the server is told when the backend failed: provider errors can carry URLs, org ids or key
+# fragments, and the server is a third party, so the details stay in Pincer's log
+SAMPLING_FAILED = "[Sampling error: the request failed]"
 
 # The LLM API's stop reasons as MCP names them; one MCP has no name for passes through as is
 _MCP_STOP_REASONS = {"end_turn": "endTurn", "max_tokens": "maxTokens", "stop_sequence": "stopSequence"}
@@ -343,6 +348,9 @@ class SamplingHandler:
         self._max_tokens = max_tokens
         self._cost_per_token = cost_per_token
         self._default_model = default_model
+        # Check, call and charge run one request at a time: concurrent requests that all passed the
+        # check before any was charged would spend past the daily budget
+        self._lock = asyncio.Lock()
 
     @property
     def answers(self) -> bool:
@@ -372,7 +380,8 @@ class SamplingHandler:
         Raises:
             SamplingRefusedError: sampling is disabled, has no backend, or the budget is spent
                 or can't be checked; nothing was sent. `reply` says why.
-            SamplingFailedError: the backend failed on the request. `reply` says why.
+            SamplingFailedError: the backend failed on the request. `reply` is a fixed message;
+                the error itself is only logged.
         """
         if not self.enabled:
             raise SamplingRefusedError("[Sampling disabled — set mcp.server.sampling.enabled = true to enable]")
@@ -380,13 +389,25 @@ class SamplingHandler:
         if self._backend is None:
             raise SamplingRefusedError("[Sampling: no LLM backend configured]")
 
+        async with self._lock:
+            return await self._sample_within_budget(self._backend, messages, model, max_tokens, system)
+
+    async def _sample_within_budget(
+        self,
+        backend: LLMBackend,
+        messages: list[dict[str, Any]],
+        model: str | None,
+        max_tokens: int | None,
+        system: str | None,
+    ) -> SamplingReply:
+        """The budget check, the call and its charge; `sample` runs it under the lock."""
         if self._budget.exhausted:
             raise SamplingRefusedError(f"[Sampling budget exhausted — ${self._budget.budget:.2f}/day limit reached]")
 
         tokens = min(max_tokens or self._max_tokens, self._max_tokens)
 
         try:
-            reply = await self._backend.complete(
+            reply = await backend.complete(
                 messages=messages,
                 model=model or self._default_model,
                 max_tokens=tokens,
@@ -403,7 +424,7 @@ class SamplingHandler:
             raise SamplingRefusedError(SAMPLING_BUDGET_UNCHECKED) from e
         except Exception as e:
             logger.exception("Sampling request failed: %s", e)
-            raise SamplingFailedError(f"[Sampling error: {type(e).__name__}: {e}]") from e
+            raise SamplingFailedError(SAMPLING_FAILED) from e
 
         cost = reply.cost_usd if reply.cost_usd is not None else self._estimate(messages, system, reply.text)
         self._budget.record(cost)

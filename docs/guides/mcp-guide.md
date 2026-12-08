@@ -73,6 +73,7 @@ sandbox_memory_mb = 0              # 0 = no RLIMIT_AS limit (default); set only 
 approval_required = ["create_*", "delete_*", "merge_*"]  # Glob patterns
 timeout           = 30             # Per-call timeout in seconds (default: 30)
 max_retries       = 2              # Reconnect attempts before disabling (default: 2)
+sampling          = false          # Let this server sample through Pincer's LLM (default: false; see [mcp.server.sampling])
 enabled           = true           # Can be toggled off without removing (default: true)
 
 [[mcp.servers]]
@@ -184,6 +185,7 @@ PINCER_MCP_SERVER_2_ARGS=-y,@modelcontextprotocol/server-github
 PINCER_MCP_SERVER_2_ENV_GITHUB_PERSONAL_ACCESS_TOKEN=${GITHUB_TOKEN}
 PINCER_MCP_SERVER_2_APPROVAL=create_*,delete_*
 PINCER_MCP_SERVER_2_TIMEOUT=30
+PINCER_MCP_SERVER_2_SAMPLING=false    # true lets this server sample through Pincer's LLM
 PINCER_MCP_SERVER_2_SANDBOX=true
 ```
 

@@ -145,6 +145,9 @@ class MCPServerConfig:
     timeout: int = 30
     startup_timeout: int = 30
     max_retries: int = 2
+    # Answer this server's sampling requests (with [mcp.server.sampling] enabled). Off by default:
+    # a server that samples picks the prompts and spends Pincer's LLM key and budget
+    sampling: bool = False
 
     # OAuth 2.1 client-side settings (for HTTP servers that require auth)
     oauth_enabled: bool = False
@@ -405,6 +408,7 @@ def _parse_server_from_toml(raw: dict[str, Any], pincer_vars: dict[str, str] | N
         timeout=int(raw.get("timeout", 30)),
         startup_timeout=int(raw.get("startup_timeout", 30)),
         max_retries=int(raw.get("max_retries", 2)),
+        sampling=raw.get("sampling", False),
     )
 
 
@@ -659,6 +663,7 @@ def _load_env_servers(pincer_vars: dict[str, str] | None = None) -> list[MCPServ
                     timeout=int(os.environ.get(f"{prefix}TIMEOUT", "30")),
                     startup_timeout=int(os.environ.get(f"{prefix}STARTUP_TIMEOUT", "30")),
                     max_retries=int(os.environ.get(f"{prefix}MAX_RETRIES", "2")),
+                    sampling=os.environ.get(f"{prefix}SAMPLING", "false").lower() in _ENV_TRUE,
                 )
             )
         except (ValueError, TypeError):

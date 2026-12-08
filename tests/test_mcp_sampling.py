@@ -153,8 +153,9 @@ async def test_sampling_llm_error_is_a_failure_not_a_refusal():
         enabled=True,
         budget_per_day=10.0,
     )
-    with pytest.raises(SamplingFailedError, match="RuntimeError: LLM failure"):
+    with pytest.raises(SamplingFailedError) as raised:
         await handler.sample([])
+    assert raised.value.reply == "[Sampling error: the request failed]"
 
 
 # ── AgentLLMBackend ───────────────────────────────────────────────────────────
