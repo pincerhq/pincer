@@ -228,12 +228,17 @@ def _real_app_without_network() -> Iterator[MagicMock]:
         yield mock_config
 
 
-async def _remote_get(app: Any, path: str, **kwargs: Any) -> Any:
+async def _remote(app: Any, method: str, path: str, **kwargs: Any) -> Any:
+    """A request to *app* from a non-localhost client."""
     import httpx
 
     transport = httpx.ASGITransport(app=app, client=("203.0.113.7", 40000))
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.get(path, **kwargs)
+        return await client.request(method, path, **kwargs)
+
+
+async def _remote_get(app: Any, path: str, **kwargs: Any) -> Any:
+    return await _remote(app, "GET", path, **kwargs)
 
 
 async def test_served_app_is_the_one_carrying_the_legacy_auth_middleware():
@@ -256,6 +261,69 @@ async def test_served_app_is_the_one_carrying_the_legacy_auth_middleware():
             assert response.json() == {"error": "unauthorized"}
         finally:
             await server.stop()
+
+
+def _legacy_provider(*, localhost: bool = False, issued: str | None = None, valid: bool = False) -> MagicMock:
+    provider = MagicMock()
+    provider.is_localhost.return_value = localhost
+    provider.issue_token.return_value = issued
+    provider.validate_token.return_value = valid
+    return provider
+
+
+@contextlib.asynccontextmanager
+async def _legacy_served(provider: MagicMock) -> AsyncIterator[Any]:
+    """The served app of a started server with the legacy auth provider."""
+    server = PincerMCPServer(config=_make_config(), tool_registry=_make_registry(), auth_provider=provider)
+    with _real_app_without_network() as uvicorn_config:
+        await server.start()
+        try:
+            yield uvicorn_config.call_args.args[0]
+        finally:
+            await server.stop()
+
+
+async def test_legacy_auth_lets_localhost_through_without_a_token():
+    provider = _legacy_provider(localhost=True)
+    async with _legacy_served(provider) as app:
+        response = await _remote_get(app, "/not-mcp")
+    assert response.status_code == 404  # reached the app, not stopped by auth
+    provider.is_localhost.assert_called_with("203.0.113.7")
+    provider.validate_token.assert_not_called()
+
+
+async def test_legacy_auth_issues_a_token_for_valid_client_credentials():
+    provider = _legacy_provider(issued="tok-1")
+    async with _legacy_served(provider) as app:
+        response = await _remote(app, "POST", "/oauth/token", data={"client_id": "cid", "client_secret": "s3cret"})
+    assert response.status_code == 200
+    assert response.json() == {"access_token": "tok-1", "token_type": "Bearer"}
+    provider.issue_token.assert_called_once_with("cid", "s3cret")
+
+
+async def test_legacy_auth_refuses_a_token_for_bad_client_credentials():
+    provider = _legacy_provider(issued=None)
+    async with _legacy_served(provider) as app:
+        response = await _remote(app, "POST", "/oauth/token", data={"client_id": "cid", "client_secret": "wrong"})
+    assert response.status_code == 401
+    assert response.json() == {"error": "invalid_client"}
+
+
+async def test_legacy_auth_refuses_an_invalid_bearer_token():
+    provider = _legacy_provider(valid=False)
+    async with _legacy_served(provider) as app:
+        response = await _remote_get(app, "/mcp", headers={"Authorization": "Bearer forged"})
+    assert response.status_code == 401
+    assert response.json() == {"error": "invalid_token"}
+    provider.validate_token.assert_called_once_with("forged")
+
+
+async def test_legacy_auth_lets_a_valid_bearer_token_through():
+    provider = _legacy_provider(valid=True)
+    async with _legacy_served(provider) as app:
+        response = await _remote_get(app, "/not-mcp", headers={"Authorization": "Bearer good"})
+    assert response.status_code == 404  # reached the app, not stopped by auth
+    provider.validate_token.assert_called_once_with("good")
 
 
 def _oauth_auth() -> AuthServerConfig:

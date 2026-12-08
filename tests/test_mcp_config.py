@@ -884,6 +884,12 @@ def test_server_export_bad_auth_fails_closed(tmp_path: Path, table: str, match: 
         load_mcp_config(tmp_path).server.checked_auth()
 
 
+def test_server_export_auth_that_is_not_a_table_fails_closed(tmp_path: Path) -> None:
+    (tmp_path / "pincer.toml").write_text("[mcp.server]\nenabled = true\nauth = true\n")
+    with pytest.raises(ValueError, match=r"\[mcp.server.auth\] must be a table, got bool"):
+        load_mcp_config(tmp_path).server.checked_auth()
+
+
 def test_bad_auth_keeps_mcp_client_servers(tmp_path: Path) -> None:
     # Only the MCP server is stopped by a bad auth table; [[mcp.servers]] still load.
     (tmp_path / "pincer.toml").write_text(
