@@ -730,7 +730,7 @@ async def test_the_cache_lifetime_setting_reaches_the_tools_and_system_breakpoin
     [
         (["--turns", "2"], "go with --cost-baseline"),
         (["--compare", "/x.json"], "go with --cost-baseline"),
-        (["--max-cost", "1"], "go with --cost-baseline"),
+        (["--max-cost", "1"], "--max-cost goes with --cost-baseline or --cache-probe"),
         (["--cost-baseline", "--turns", "0"], "--turns must be between 1 and 5"),
         (["--cost-baseline", "--turns", "6"], "--turns must be between 1 and 5"),
     ],
@@ -1779,3 +1779,38 @@ def test_a_live_probe_prints_the_chains_and_saves_every_layout(
     p2_a = document["chains"][1]["requests"][0]["layout"]
     assert p2_a["messages"][0]["blocks"] == [["text", 1]]
     assert "Say hi" not in path.read_text() and "Current date" not in path.read_text()
+
+
+async def test_chain_d_is_probe_1s_parameters_with_the_two_block_message_and_chain_e_the_reverse(
+    smoke, deferred_settings, prices
+):
+    script = [_cp_reply(9700, 3200, 0), _cp_reply(0, 3400, 9900), _cp_reply(0, 3200, 9700), _cp_reply(0, 3400, 9900)]
+    _, llm, _ = await _cache_probe(smoke, deferred_settings, script, prices, chains=["d", "e"])
+    d_a, d_b, e_a, e_b = llm.requests
+
+    for request in (d_a, d_b):  # D: thinking disabled with tools = between_tools, effort low, 100 tokens, two blocks
+        assert request["thinking"] == {"type": "between_tools"} and request["output_config"] == {"effort": "low"}
+        assert request["max_tokens"] == 100
+        assert [b["type"] for b in request["messages"][0]["content"]] == ["text", "text"]
+        assert request["messages"][0]["content"][0]["text"].startswith("[Current date and time]")
+    for request in (e_a, e_b):  # E: nothing about thinking, 600 tokens, ONE short block with no context at all
+        assert "thinking" not in request and "output_config" not in request and request["max_tokens"] == 600
+        content = request["messages"][0]["content"]
+        assert isinstance(content, str) or len(content) == 1  # one block
+        text_ = content if isinstance(content, str) else content[0]["text"]
+        assert text_.startswith("Say hi in one short sentence.") and "[Current date" not in text_
+    assert "[Current date" not in json.dumps(e_b["messages"])  # not in the second turn either
+
+
+def test_a_cache_probe_can_be_given_its_own_spend_cap(smoke, capsys, deferred_settings):
+    build = _provider_builder(deferred_settings, [])
+
+    smoke.main(
+        ["--cache-probe", "--cache-chains", "d,e", "--max-cost", "0.11", "--dry-run"],
+        settings=deferred_settings,
+        build=build,
+    )
+
+    out = capsys.readouterr().out
+    assert "worst case $0.083; live stop at 7 requests or $0.11; nothing was sent" in out
+    assert "check=cache-probe/d-A max_tokens=100 effort=low thinking=disabled" in out

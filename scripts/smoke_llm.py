@@ -311,12 +311,15 @@ CACHEPROBE_SYSTEM_REPEATS = 2
 CACHEPROBE_SYSTEM = "You are a terse assistant. Reference table: {facts}"
 # The API allows at most this many explicit and automatic cache breakpoints in a request
 CACHEPROBE_MAX_BREAKPOINTS = 4
-# The chains: (name, what it tests, request parameters, how the user message is laid out, an explicit marker).
+# The chains: (name, what it tests, request parameters, how the user message is laid out, an explicit marker, and
+# optionally the reply ceiling, default CACHEPROBE_MAX_TOKENS).
 # Parameters: "r1" = adaptive thinking, effort medium, block binding (drop_block) and its beta, as R1's requests had;
-# "plain" = none of them; "no-binding" = adaptive thinking and effort medium, without the binding and its beta.
-# Layout: "two" = a context block, then the text (R1's); "merged" = one block holding both; "last" = the text, then the
-# context block. Marker: "" = none beyond the automatic one; "addition" = an explicit 5-minute cache_control on the last
-# block of the first addition; "context" = on the context block of the first user message.
+# "plain" = none of them; "no-binding" = adaptive thinking and effort medium, without the binding and its beta;
+# "off-low" = thinking "disabled" and effort low (what probe 1 asked for; with tools Pincer sends it as thinking
+# between_tools). Layout: "two" = a context block, then the text (R1's); "merged" = one block holding both; "last" =
+# the text, then the context block; "single" = the text alone, no context. Marker: "" = none beyond the automatic
+# one; "addition" = an explicit 5-minute cache_control on the last block of the first addition; "context" = on the
+# context block of the first user message.
 CACHEPROBE_CHAIN_SPECS = (
     ("c1", "R1's request parameters", "r1", "two", ""),
     ("c2", "no thinking, effort, binding or binding beta", "plain", "two", ""),
@@ -325,6 +328,10 @@ CACHEPROBE_CHAIN_SPECS = (
     ("p2", "context merged into one text block", "plain", "merged", ""),
     ("p3", "context block last", "plain", "last", ""),
     ("p4", "marker on the context block of the first user message", "plain", "two", "context"),
+    # probe 1's request parameters (thinking disabled, effort low, 100 tokens) with probe 2's two-block message
+    ("d", "probe 1's parameters, two-block user message", "off-low", "two", "", 100),
+    # probe 2's plain parameters with probe 1's short single-block message (no context block at all)
+    ("e", "plain parameters, short single-block user message", "plain", "single", ""),
 )
 # The chains a probe runs unless told otherwise
 CACHEPROBE_DEFAULT_CHAINS = ("p1", "p2", "p3")
@@ -2813,7 +2820,7 @@ def _chain_requests(
     surfaced = {*first_names, *next_names}
     kept = [t for t in registry if t["name"] in core or t["name"] in surfaced]
     merged = chain.blocks == "merged"  # the context goes into the text itself: one block, not two
-    context = "" if merged else CACHEPROBE_CONTEXT
+    context = "" if merged or chain.blocks == "single" else CACHEPROBE_CONTEXT  # "single": no context at all
 
     def said(text_: str) -> str:
         return f"{CACHEPROBE_CONTEXT}\n\n{text_}" if merged else text_
@@ -2836,14 +2843,15 @@ def _chain_requests(
     )
 
     def build(history: list[LLMMessage]) -> dict[str, Any]:
+        off = chain.variant == "off-low"
         kwargs = provider._build_kwargs(
             history,
             kept,
             BASELINE_MODEL,
-            CACHEPROBE_MAX_TOKENS,
+            chain.max_tokens,
             system,
-            reasoning_effort="medium",
-            thinking="adaptive",
+            reasoning_effort="low" if off else "medium",
+            thinking="disabled" if off else "adaptive",
             tool_plan=plan,
         )
         if chain.variant == "plain":
@@ -2851,7 +2859,7 @@ def _chain_requests(
             kwargs.pop("output_config", None)
         elif chain.variant == "no-binding":
             kwargs["thinking"] = {k: v for k, v in kwargs["thinking"].items() if k != "block_binding"}
-        if chain.variant != "r1":
+        if chain.variant not in ("r1", "off-low"):
             kwargs["betas"] = [b for b in kwargs.get("betas", []) if b != BINDING_BETA]
         if chain.blocks == "last":  # the context block moves behind the text
             for message in kwargs["messages"]:
@@ -2913,6 +2921,7 @@ class ProbeChain:
     variant: str = "plain"
     blocks: str = "two"
     marker: str = ""
+    max_tokens: int = CACHEPROBE_MAX_TOKENS
 
 
 def cache_probe_chains(names: Sequence[str] = CACHEPROBE_DEFAULT_CHAINS) -> list[ProbeChain]:
@@ -2935,9 +2944,9 @@ def cache_probe_plan(settings: Settings, chains: Sequence[ProbeChain]) -> list[P
             target,
             f"cache-probe/{chain.name}-{part}",
             BASELINE_MODEL,
-            CACHEPROBE_MAX_TOKENS,
-            "-" if chain.variant == "plain" else "medium",
-            "-" if chain.variant == "plain" else "adaptive",
+            chain.max_tokens,
+            {"plain": "-", "off-low": "low"}.get(chain.variant, "medium"),
+            {"plain": "-", "off-low": "disabled"}.get(chain.variant, "adaptive"),
             False,
         )
         for chain in chains
@@ -3076,7 +3085,7 @@ def _cache_probe_main(args: argparse.Namespace, settings: Settings, build: Build
     footer = (
         f"{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); worst case "
         f"${cache_probe_worst_case(len(chains)):.3f}; live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests "
-        f"or ${CACHEPROBE_MAX_COST_USD:.2f}"
+        f"or ${_cache_probe_cap(args):.2f}"
     )
     if args.dry_run:
         for request in planned:
@@ -3090,7 +3099,12 @@ def _cache_probe_main(args: argparse.Namespace, settings: Settings, build: Build
         print(f"\n{footer}; nothing was sent")
         return 0
     assert out_dir is not None  # `_baseline_out_dir` requires it for a live run
-    return asyncio.run(_cache_probe_live(settings, build, out_dir, len(planned), chains))
+    return asyncio.run(_cache_probe_live(settings, build, out_dir, len(planned), chains, _cache_probe_cap(args)))
+
+
+def _cache_probe_cap(args: argparse.Namespace) -> float:
+    """The spend cap of a cache probe: `--max-cost`, else CACHEPROBE_MAX_COST_USD."""
+    return float(args.max_cost) if args.max_cost is not None else CACHEPROBE_MAX_COST_USD
 
 
 def _selected_chains(args: argparse.Namespace) -> list[ProbeChain]:
@@ -3102,7 +3116,7 @@ def _selected_chains(args: argparse.Namespace) -> list[ProbeChain]:
 
 
 async def _cache_probe_live(
-    settings: Settings, build: BuildFn, out_dir: Path, planned: int, chains: Sequence[ProbeChain]
+    settings: Settings, build: BuildFn, out_dir: Path, planned: int, chains: Sequence[ProbeChain], cap: float
 ) -> int:
     provider = build(settings, "anthropic", BASELINE_MODEL)
     # the prefix nonce, then one per chain, all the same length: the same tokens, a different cache key
@@ -3111,7 +3125,7 @@ async def _cache_probe_live(
         probe = await run_cache_probe(
             cast("AnthropicCompatibleProvider", provider),
             settings,
-            gate=RequestGate(planned + BASELINE_SLACK_REQUESTS, CACHEPROBE_MAX_COST_USD),
+            gate=RequestGate(planned + BASELINE_SLACK_REQUESTS, cap),
             prices=load_price_table(),
             nonces=nonces,
             chains=chains,
@@ -4124,8 +4138,10 @@ def main(
         ap.error("--count-only and --no-shape-gate go with --deferred-probe")
     if args.deferred_probe and (args.cost_baseline or args.census):
         ap.error("--deferred-probe is a measurement of its own: not together with --cost-baseline or --census")
-    if (args.turns is not None or args.compare or args.max_cost is not None) and not args.cost_baseline:
-        ap.error("--turns, --compare and --max-cost go with --cost-baseline")
+    if (args.turns is not None or args.compare) and not args.cost_baseline:
+        ap.error("--turns and --compare go with --cost-baseline")
+    if args.max_cost is not None and not (args.cost_baseline or args.cache_probe):
+        ap.error("--max-cost goes with --cost-baseline or --cache-probe")
     if args.turns is not None and not 1 <= args.turns <= len(BASELINE_TURNS):
         ap.error(f"--turns must be between 1 and {len(BASELINE_TURNS)}")
     if args.cache_chains:
