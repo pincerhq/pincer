@@ -612,6 +612,7 @@ class DryRunProvider(BaseLLMProvider):  # type: ignore[misc]  # plain mypy can't
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
         return self._record(messages, tools, model, max_tokens, reasoning_effort, thinking)
 

@@ -633,12 +633,6 @@ def _prompt_tools(plan: ToolPlan | None, tools: list[dict[str, Any]] | None) -> 
     return _schema_names(plan.registry if plan is not None else tools)
 
 
-def _plan_args(plan: ToolPlan | None) -> dict[str, Any]:
-    """The `tool_plan` keyword of a request, only when the turn has a plan: a provider that never heard of
-    plans (a test double with a fixed signature) is not handed it."""
-    return {} if plan is None else {"tool_plan": plan}
-
-
 def _refuse_truncated_output(response: LLMResponse, max_tokens: int) -> None:
     """Raise instead of using a response cut off by max_tokens that cannot be used.
 
@@ -1370,7 +1364,7 @@ class Agent:
                     messages=recovery.view(session),
                     tools=tool_schemas,
                     system=system_prompt,
-                    **_plan_args(tool_plan),
+                    tool_plan=tool_plan,
                 )
                 last_response = response
                 recovery.settled(session)
@@ -1607,7 +1601,7 @@ class Agent:
                     messages=messages,
                     tools=tool_schemas,
                     system=system_prompt,
-                    **_plan_args(tool_plan),
+                    tool_plan=tool_plan,
                 )
                 last_response = response
             except LLMError:
@@ -1887,7 +1881,7 @@ class Agent:
                         messages=recovery.view(session),
                         tools=tool_schemas,
                         system=system_prompt,
-                        **_plan_args(tool_plan),
+                        tool_plan=tool_plan,
                     ):
                         if event.response is not None:
                             step = event.response
@@ -2520,8 +2514,7 @@ class Agent:
             # Every tool would be deferred, and the API wants one declared normally: the request is the
             # conversation's list, as on a wire that does not defer
             return None
-        # `is True`: a double of the provider answers a truthy mock
-        return ToolPlan(registry, frozenset(core)) if self._llm.defers_tools() is True else None
+        return ToolPlan(registry, frozenset(core)) if self._llm.defers_tools() else None
 
     async def _reselect_after_skills(
         self,

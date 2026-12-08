@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import random
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from pincer.config import get_settings
 from pincer.core.log_once import LogOncePerKey
@@ -229,9 +229,7 @@ def plan_voice_turn(settings: Settings, value: str | None = None, *, build: Buil
 class _TurnArgs(TypedDict):
     """What every try of one ``complete``/``stream_turn`` call sends besides its messages and model:
     the primary's first try, each failover and the primary's last try ask for the same thing. One
-    shape for both methods, and every key is required, so the two cannot drift apart (#371). The one
-    exception is `tool_plan`, given only when the caller has one: a provider that has never heard of it is
-    not handed the keyword."""
+    shape for both methods, and every key is required, so the two cannot drift apart (#371)."""
 
     tools: list[dict[str, Any]] | None
     max_tokens: int | None
@@ -239,7 +237,7 @@ class _TurnArgs(TypedDict):
     system: str | None
     reasoning_effort: ReasoningEffort | None
     thinking: ThinkingMode | None
-    tool_plan: NotRequired[ToolPlan]
+    tool_plan: ToolPlan | None
 
 
 class LLMRouter(BaseLLMProvider):
@@ -421,9 +419,8 @@ class LLMRouter(BaseLLMProvider):
             system=system,
             reasoning_effort=reasoning_effort,
             thinking=thinking,
+            tool_plan=tool_plan,
         )
-        if tool_plan is not None:
-            request["tool_plan"] = tool_plan
         primary, first_tries = self._first_tries()
         primary_err: LLMError | None = None
         for index, provider in enumerate(first_tries):
@@ -469,9 +466,8 @@ class LLMRouter(BaseLLMProvider):
             system=system,
             reasoning_effort=reasoning_effort,
             thinking=thinking,
+            tool_plan=tool_plan,
         )
-        if tool_plan is not None:
-            request["tool_plan"] = tool_plan
         primary, first_tries = self._first_tries()
         primary_err: LLMError | None = None
         for index, provider in enumerate(first_tries):

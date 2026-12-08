@@ -409,8 +409,6 @@ class BaseLLMProvider(ABC):
         with the full content, then the response) so every provider works;
         providers with true incremental APIs override it.
         """
-        # Given only when there is one: a provider's own `complete` may not know the keyword
-        plan: dict[str, Any] = {} if tool_plan is None else {"tool_plan": tool_plan}
         response = await self.complete(
             messages,
             tools=tools,
@@ -420,7 +418,7 @@ class BaseLLMProvider(ABC):
             system=system,
             reasoning_effort=reasoning_effort,
             thinking=thinking,
-            **plan,
+            tool_plan=tool_plan,
         )
         if response.content:
             yield StreamTurnEvent(text=response.content)

@@ -594,26 +594,6 @@ async def test_the_openai_wire_writes_the_record_and_sends_the_list(session_mana
     assert [m.tool_additions for m in session.messages if m.role == MessageRole.USER] == [["t5", "t6"]]
 
 
-async def test_a_provider_double_that_answers_with_a_mock_is_not_taken_for_one_that_defers(
-    deferred_settings, session_manager, cost_tracker
-):
-    from unittest.mock import AsyncMock
-
-    from pincer.llm.base import BaseLLMProvider, LLMResponse
-
-    await _onboarded(session_manager)
-    llm = AsyncMock(spec=BaseLLMProvider)
-    llm.complete.return_value = LLMResponse(content="ok", model="claude-x", provider="anthropic")
-    assert llm.defers_tools() is not True  # precondition: the double's answer is a (truthy) mock, not a bool
-    agent = Agent(deferred_settings, llm, session_manager, cost_tracker, _registry())
-    agent.tool_selector = ToolSelector(cast("Any", Manager([MEMORY_TOOL])), deferred_settings)
-
-    await _turns(agent, "alpha")
-
-    assert "tool_plan" not in llm.complete.call_args.kwargs
-    assert [t["name"] for t in llm.complete.call_args.kwargs["tools"]] == [DEFAULT_TOOL, "t5", "t6", MEMORY_TOOL]
-
-
 # ── an endpoint that rejects the beta (slice 9): the conversation goes on with its list ──────────────────────────
 
 

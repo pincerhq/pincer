@@ -167,7 +167,7 @@ class MeteredLLM(BaseLLMProvider):
             reasoning_effort=reasoning_effort,
             thinking=thinking,
             pinned=pinned,
-            **({"tool_plan": tool_plan} if tool_plan is not None else {}),
+            tool_plan=tool_plan,
         )
         await record_response(self._costs, self._llm, response, self._default_provider)
         return response

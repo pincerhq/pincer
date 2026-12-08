@@ -245,7 +245,7 @@ def test_a_provider_defers_nothing_unless_it_says_so():
     assert Plain().defers_tools() is False
 
 
-async def test_the_default_stream_hands_the_plan_to_complete_only_when_there_is_one():
+async def test_the_default_stream_hands_the_plan_to_complete_whether_or_not_there_is_one():
     class OnlyComplete(BaseLLMProvider):
         def __init__(self) -> None:
             self.seen: list[dict[str, Any]] = []
@@ -263,7 +263,7 @@ async def test_the_default_stream_hands_the_plan_to_complete_only_when_there_is_
 
     with_plan, without = provider.seen
     assert with_plan["tool_plan"] is PLAN
-    assert "tool_plan" not in without
+    assert without["tool_plan"] is None
 
 
 @pytest.mark.parametrize(
@@ -335,9 +335,9 @@ async def test_the_router_answers_for_its_primary_and_hands_the_plan_to_whoever_
     complete_with, complete_without, stream_with, stream_without = primary.seen
     assert complete_with["tool_plan"] is PLAN
     assert stream_with["tool_plan"] is PLAN
-    # a provider that never heard of plans is not given the keyword
-    assert "tool_plan" not in complete_without
-    assert "tool_plan" not in stream_without
+    # a request without a plan says so, to every provider
+    assert complete_without["tool_plan"] is None
+    assert stream_without["tool_plan"] is None
 
 
 # ── Placement: a system message follows a whole run of user messages (slice 7b) ─────────────────────────────

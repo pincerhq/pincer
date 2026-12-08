@@ -658,6 +658,7 @@ def mock_llm() -> AsyncMock:
         stop_reason="end_turn",
     )
     llm.close.return_value = None
+    llm.defers_tools.return_value = False  # a plain provider: its tools are the list
 
     async def stream_turn(*args: Any, **kwargs: Any) -> AsyncIterator[StreamTurnEvent]:
         # A spec'd mock's stream_turn iterates empty, and a stream that ends without a final response is an error
