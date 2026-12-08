@@ -591,6 +591,27 @@ def _record_surfaced(
     carrier.tool_additions = [*carrier.tool_additions, *_unsurfaced(names, core, history)]
 
 
+def _adopt_reselection(
+    reselected: list[dict[str, Any]],
+    current: list[dict[str, Any]] | None,
+    plan: ToolPlan | None,
+    carrier: LLMMessage,
+    history: list[LLMMessage],
+) -> tuple[list[dict[str, Any]] | None, bool]:
+    """What a turn does with the tools a skill load made it select again: the list to send from now on, and
+    whether the caller must rebuild its system prompt (its hints follow the tools sent).
+
+    A list that did not change is kept. Declared deferred (`plan`) the prompt stays and the skill's tools arrive in
+    an addition recorded on `carrier`, the last tool result of the step (`_record_surfaced`). The next request
+    still sends the turn's thinking, and the API drops what no longer fits it (drop_block)."""
+    if not reselected or _schema_names(reselected) == _schema_names(current):
+        return current, False
+    if plan is None:
+        return reselected, True
+    _record_surfaced(plan.core, _schema_names(reselected), carrier, history)
+    return reselected, False
+
+
 def _prompt_tools(plan: ToolPlan | None, tools: list[dict[str, Any]] | None) -> list[str]:
     """The tools the system prompt advertises: every registered tool when the turn declares its tools deferred
     (the model is given them all, and the prompt must not change as a conversation picks more), else the
@@ -1443,16 +1464,13 @@ class Agent:
                             self._tools.get_schemas(), text, session.messages, skills_loaded, session
                         )
                     ).tools
-                    if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
-                        # New tools or system prompt: the next request still sends the turn's thinking,
-                        # and the API drops what no longer fits it (drop_block)
-                        tool_schemas = reselected
-                        if tool_plan is None:
-                            # Read again: the turn may have changed it (set_preferred_language)
-                            language = await self._preferred_language(user_id, read=read_language)
-                            system_prompt = await build_prompt(_schema_names(tool_schemas), language)
-                        else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
-                            _record_surfaced(tool_plan.core, _schema_names(reselected), result_msg, session.messages)
+                    tool_schemas, rebuild_prompt = _adopt_reselection(
+                        reselected, tool_schemas, tool_plan, result_msg, session.messages
+                    )
+                    if rebuild_prompt:
+                        # Read again: the turn may have changed it (set_preferred_language)
+                        language = await self._preferred_language(user_id, read=read_language)
+                        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -1618,18 +1636,13 @@ class Agent:
                 if skills_loaded and candidates is not None:
                     # From the allowed_tools subset only, like the first selection.
                     reselected = (await self._reselect_after_skills(candidates, prompt, messages, skills_loaded)).tools
-                    if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
-                        # New tools or system prompt: the next request still sends the run's thinking,
-                        # and the API drops what no longer fits it (drop_block)
-                        tool_schemas = reselected
-                        if tool_plan is None:
-                            system_prompt = await self._build_system_prompt(
-                                user_id,
-                                extra_system=time_block,
-                                tool_names=_schema_names(tool_schemas),
-                            )
-                        else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
-                            _record_surfaced(tool_plan.core, _schema_names(reselected), messages[-1], messages)
+                    tool_schemas, rebuild_prompt = _adopt_reselection(
+                        reselected, tool_schemas, tool_plan, messages[-1], messages
+                    )
+                    if rebuild_prompt:
+                        system_prompt = await self._build_system_prompt(
+                            user_id, extra_system=time_block, tool_names=_schema_names(tool_schemas)
+                        )
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -1949,16 +1962,13 @@ class Agent:
                             self._tools.get_schemas(), text, session.messages, skills_loaded, session
                         )
                     ).tools
-                    if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
-                        # New tools or system prompt: the next request still sends the turn's thinking,
-                        # and the API drops what no longer fits it (drop_block)
-                        tool_schemas = reselected
-                        if tool_plan is None:
-                            # Read again: the turn may have changed it (set_preferred_language)
-                            language = await self._preferred_language(user_id, read=memory)
-                            system_prompt = await build_prompt(_schema_names(tool_schemas), language)
-                        else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
-                            _record_surfaced(tool_plan.core, _schema_names(reselected), result_msg, session.messages)
+                    tool_schemas, rebuild_prompt = _adopt_reselection(
+                        reselected, tool_schemas, tool_plan, result_msg, session.messages
+                    )
+                    if rebuild_prompt:
+                        # Read again: the turn may have changed it (set_preferred_language)
+                        language = await self._preferred_language(user_id, read=memory)
+                        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
 
                 if iteration_had_error:
                     consecutive_errors += 1
