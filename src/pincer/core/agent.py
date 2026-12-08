@@ -1313,8 +1313,9 @@ class Agent:
             tool_schemas = call_gate.filter_schemas(self._tools.get_schemas()) or None
         else:
             registry = self._tools.get_schemas()
-            tool_schemas = await self._turn_tools(session, registry, text)
-            tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages)
+            selects = self._selection_applies(registry)
+            tool_schemas = await self._turn_tools(session, registry, text, selects=selects)
+            tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages, selects)
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -1570,10 +1571,11 @@ class Agent:
         candidates = self._tools.get_schemas() if self._tools.has_tools else None
         if candidates is not None and allowed_tools is not None:
             candidates = [s for s in candidates if s.get("name") in allowed_tools] or None
+        selects = candidates is not None and self._selection_applies(candidates)
         tool_schemas = (await self._select_tools(candidates, prompt)) if candidates is not None else None
         # Declared deferred like a chat turn (the allowed subset is the registry), the record on the one user message
         tool_plan = (
-            self._record_and_plan(candidates, tool_schemas, messages[0], messages)
+            self._record_and_plan(candidates, tool_schemas, messages[0], messages, selects)
             if candidates is not None and tool_schemas is not None
             else None
         )
@@ -1831,8 +1833,9 @@ class Agent:
         tool_plan: ToolPlan | None = None
         if self._tools.has_tools:
             registry = self._tools.get_schemas()
-            tool_schemas = await self._turn_tools(session, registry, text)
-            tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages)
+            selects = self._selection_applies(registry)
+            tool_schemas = await self._turn_tools(session, registry, text, selects=selects)
+            tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages, selects)
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -2472,12 +2475,26 @@ class Agent:
             return await self.tool_selector.select(schemas, query, reversed(recent))
         return await self.tool_selector.select(schemas, query, reversed(recent), kept=kept)
 
+    def _selection_applies(self, schemas: list[dict[str, Any]]) -> bool:
+        """Whether the selector trims these schemas, asked once per turn: whether the memory server can rank can
+        change while the turn awaits its ranking, and the tools sent and the record of what was surfaced must agree."""
+        return self.tool_selector is not None and self.tool_selector.applies(schemas)
+
     async def _turn_tools(
-        self, session: Session, schemas: list[dict[str, Any]], text: str, *, query: str | None = None
+        self,
+        session: Session,
+        schemas: list[dict[str, Any]],
+        text: str,
+        *,
+        query: str | None = None,
+        selects: bool | None = None,
     ) -> list[dict[str, Any]]:
         """The tools a conversation's turn sends: with selection on, its kept list (session metadata)
-        with this turn's new tools appended, so the tools sent before stay a cached prefix (#357, Q21)."""
-        if self.tool_selector is None or not self.tool_selector.applies(schemas):
+        with this turn's new tools appended, so the tools sent before stay a cached prefix (#357, Q21).
+        `selects` is the turn's own answer to `_selection_applies`, read again when not given."""
+        if selects is None:
+            selects = self._selection_applies(schemas)
+        if not selects:
             return await self._select_tools(schemas, text, session.messages, query=query)
         kept = json.loads(session.metadata.get(TOOL_LIST_KEY, "[]"))
         selected = await self._select_tools(schemas, text, session.messages, query=query, kept=kept)
@@ -2490,6 +2507,7 @@ class Agent:
         tools: list[dict[str, Any]],
         carrier: LLMMessage,
         history: list[LLMMessage],
+        selects: bool,
     ) -> ToolPlan | None:
         """Record the tools this turn picked on `carrier` (its user message), and say whether the turn declares
         its tools deferred: with a `ToolPlan` (the whole registry and the core set) when the provider takes
@@ -2499,9 +2517,9 @@ class Agent:
         Whenever the selector applies the record is written, on every wire, so a conversation that fails over
         keeps it (see `_unsurfaced`); a wire that does not defer ignores it. `history` is the messages the
         model has been given, `carrier` (a new message, with no record yet) among them. Nothing applies at or
-        under the cap, or without a selector."""
+        under the cap, or without a selector. `selects` is the turn's one answer to `_selection_applies`."""
         selector = self.tool_selector
-        if selector is None or not selector.applies(registry):
+        if selector is None or not selects:
             return None
         core = selector.core(registry)
         _record_surfaced(core, _schema_names(tools), carrier, history)

@@ -709,6 +709,45 @@ async def test_the_retry_after_a_cut_does_not_surface_again_what_the_kept_turns_
 NO_CORE = [n for n in NAMES if n not in (DEFAULT_TOOL, MEMORY_TOOL)]  # above the cap (10 tools), no default, no memory
 
 
+class _ConnectsDuringSelection(ToolSelector):
+    """A selector that cannot rank at the start of a turn and can once the turn has selected its tools (the memory
+    server connected while the ranking was awaited)."""
+
+    def __init__(self, settings) -> None:
+        super().__init__(cast("Any", Manager([MEMORY_TOOL])), settings, unranked_ok=False)
+        self.connected = False
+
+    def applies(self, schemas: list[dict[str, Any]]) -> bool:
+        return len(schemas) > self._settings.tool_selection_max and self.connected
+
+    async def select(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        try:
+            return await super().select(*args, **kwargs)
+        finally:
+            self.connected = True
+
+
+async def test_a_selector_that_starts_applying_during_a_turn_leaves_that_turn_whole_and_defers_the_next(
+    deferred_settings, session_manager, cost_tracker
+):
+    """The turn decides once whether selection applies: the tools it sends and the record of what was surfaced
+    must agree, or a turn that sent every tool untrimmed would also surface them all in additions."""
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(deferred_settings, _replies(2))
+    async with llm:
+        agent = Agent(deferred_settings, llm.provider, session_manager, cost_tracker, _registry())
+        agent.tool_selector = _ConnectsDuringSelection(deferred_settings)
+        await _turns(agent, "alpha", "beta")
+
+    first, second = llm.requests
+    assert _declared(first) == sorted(NAMES, key=NAMES.index)  # the whole registry, as a list
+    assert _deferred(first) == []
+    assert "system" not in _roles(first)  # no addition: nothing was recorded as surfaced
+    assert BETA not in _betas(llm, 0)
+    assert _deferred(second) != []  # from the next turn the conversation is selected and deferred
+    assert BETA in _betas(llm, 1)
+
+
 def _assert_list_mode(llm: ScriptedAnthropic) -> None:
     [request] = llm.requests
     assert len(_declared(request)) == 4  # a fresh list: the cap less the headroom
