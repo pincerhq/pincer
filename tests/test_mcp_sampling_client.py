@@ -342,3 +342,18 @@ def test_sampling_is_opted_into_per_server(tmp_path: Path, monkeypatch: pytest.M
     )
     servers = {s.name: s.sampling for s in load_mcp_config(tmp_path).servers}
     assert servers == {"trusted": True, "other": False, "from_env": True}
+
+
+@pytest.mark.parametrize("value", ['"false"', '"no"', '"true"', "0", "1"])
+def test_a_sampling_switch_that_is_not_a_boolean_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A quoted "false" is a non-empty string: read as is, it would let the server sample."""
+    from pincer.mcp.config import load_mcp_config
+
+    monkeypatch.setattr("pincer.mcp.config._load_dotenv_into_environ", lambda: None)
+    (tmp_path / "pincer.toml").write_text(
+        f'[[mcp.servers]]\nname = "srv"\ncommand = "x"\nsampling = {value}\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="MCP server 'srv': sampling must be true or false"):
+        load_mcp_config(tmp_path)

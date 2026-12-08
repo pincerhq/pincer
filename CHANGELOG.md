@@ -1356,7 +1356,8 @@ mounting a directory. Install the new `remote-skills` extra
     `pincer mcp serve`, within `budget_per_day` and `max_tokens`.
   - Each server opts in with `sampling = true` on its `[[mcp.servers]]` entry
     (`PINCER_MCP_SERVER_<n>_SAMPLING`); it is off by default, since a sampling
-    server picks the prompts and spends Pincer's LLM key and budget.
+    server picks the prompts and spends Pincer's LLM key and budget. Any value
+    other than an unquoted `true` / `false` (e.g. `"false"`) is a config error.
   - Pincer advertises the sampling capability only when sampling is enabled and
     has an LLM to answer with. `pincer run` and the embedded shell have none yet
     (#350), so they don't advertise it, and log a warning if it is enabled.

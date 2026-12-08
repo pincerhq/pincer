@@ -161,6 +161,11 @@ class MCPServerConfig:
             raise ValueError(f"MCP server '{self.name}': streamable-http transport requires 'url'")
         if not re.match(r"^[a-zA-Z0-9_]+$", self.name):
             raise ValueError(f"MCP server name must be alphanumeric/underscore: '{self.name}'")
+        # Only a real boolean: a quoted "false" or "no" is a non-empty string, which would open the switch
+        if not isinstance(self.sampling, bool):
+            raise ValueError(
+                f"MCP server '{self.name}': sampling must be true or false (unquoted), got {self.sampling!r}"
+            )
 
 
 @dataclass(frozen=True)
