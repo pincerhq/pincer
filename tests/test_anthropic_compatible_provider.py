@@ -1252,6 +1252,61 @@ class TestOneBearerCredential:
         assert seen[0].headers["authorization"] == "Bearer none"
         assert "x-api-key" not in seen[0].headers
 
+    # What the SDK reads from ANTHROPIC_CUSTOM_HEADERS: a credential line replaced the explicit key (2.x reads it)
+    _AMBIENT = "Authorization: Bearer decoy-custom\nX-Api-Key: decoy-custom-key\nX-Custom: kept"
+
+    @pytest.mark.parametrize("retries", [True, False], ids=["sdk-retries", "no-retry-copy"])
+    @pytest.mark.parametrize("compatible", [False, True], ids=["anthropic", "compatible"])
+    async def test_an_authorization_header_in_the_environment_never_replaces_the_key(
+        self, anthropic_settings, monkeypatch, compatible, retries
+    ):
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+        from pincer.llm.base import rate_limit_retries
+
+        seen = self._install(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", self._AMBIENT)
+        settings = anthropic_settings.model_copy(
+            update={
+                "anthropic_api_key": SecretStr("sk-ant-the-key"),
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_api_key": SecretStr("proxy-the-key"),
+            }
+        )
+        provider = AnthropicCompatibleProvider(settings, "my-claude" if compatible else "anthropic")
+        with rate_limit_retries(retries):
+            await provider.complete(_HI)
+        await provider.close()
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        assert headers["x-custom"] == "kept"  # precondition: the SDK did read the variable
+        expected = "proxy-the-key" if compatible else "sk-ant-the-key"
+        assert headers.get_list("authorization") == [f"Bearer {expected}"]
+
+    @pytest.mark.parametrize("compatible", [False, True], ids=["anthropic", "compatible"])
+    async def test_an_x_api_key_header_in_the_environment_is_not_sent_either(
+        self, anthropic_settings, monkeypatch, compatible
+    ):
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        seen = self._install(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", self._AMBIENT)
+        settings = anthropic_settings.model_copy(
+            update={
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_api_key": SecretStr("proxy-the-key"),
+            }
+        )
+        provider = AnthropicCompatibleProvider(settings, "my-claude" if compatible else "anthropic")
+        await provider.complete(_HI)
+        await provider.close()
+
+        assert len(seen) == 1
+        assert seen[0].headers["x-custom"] == "kept"  # precondition: the SDK did read the variable
+        assert "x-api-key" not in seen[0].headers
+
     async def test_a_request_made_inside_a_traced_span_carries_no_trace_context(self, anthropic_settings, monkeypatch):
         """With a tracer provider registered (the `telemetry` extra) the 2.x SDK would open a span per call and
         send `traceparent` to the endpoint. Pincer keeps the SDK's tracing off."""
@@ -1350,6 +1405,19 @@ class TestXApiKeyHeader:
         assert "authorization" not in headers
         assert not any(decoy in str(headers) for decoy in self._DECOYS)
 
+    async def test_a_credential_in_the_environments_custom_headers_does_not_become_the_key_header(
+        self, anthropic_settings, monkeypatch
+    ):
+        seen = self._install(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer decoy-custom\nX-Api-Key: decoy-key")
+
+        await self._complete(self._settings(anthropic_settings))
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        assert headers.get_list("x-api-key") == ["proxy-the-key"]
+        assert "authorization" not in headers
+
     async def test_the_built_in_anthropic_provider_ignores_the_setting(self, anthropic_settings, monkeypatch):
         seen = self._install(monkeypatch)
 
@@ -1409,6 +1477,18 @@ class TestXApiKeyHeader:
             ("proxy.example", "proxy-the-key", None),
             ("other.example", None, None),
             ("proxy.example", None, None),
+        ]
+
+    async def test_an_upgrade_to_https_on_the_same_host_does_not_carry_the_key(self, anthropic_settings, monkeypatch):
+        """Same scheme only, on purpose (it fails safe): an `http` base URL that redirects to `https` on one host
+        is another origin, so the second hop goes without the key. The base URL to configure is the `https` one."""
+        seen = self._install(monkeypatch, [self._redirect("https://proxy.example/v1/v1/messages")])
+
+        await self._complete(self._settings(anthropic_settings, base_url="http://proxy.example/v1"))
+
+        assert [(r.url.scheme, *self._credentials(r)) for r in seen] == [
+            ("http", "proxy.example", "proxy-the-key", None),
+            ("https", "proxy.example", None, None),
         ]
 
     @pytest.mark.parametrize(

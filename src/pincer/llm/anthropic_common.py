@@ -12,7 +12,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 import anthropic
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, omit
 
 from pincer.exceptions import LLMError, LLMRateLimitError
 from pincer.llm.anthropic_http import key_header_client
@@ -103,8 +103,11 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             )
 
         # One explicit credential (the SDK then reads none from the environment), sent as `Authorization: Bearer`.
-        # The SDK's own OpenTelemetry tracing is off: with a tracer provider registered (the `telemetry` extra) it
-        # would open a span per call and send `traceparent` to the endpoint
+        # The 2.x SDK also reads ANTHROPIC_CUSTOM_HEADERS, whose `Authorization` replaces the key and whose
+        # `X-Api-Key` goes out beside it: both are pinned here, so the configured key is the only credential sent
+        # (the other lines of that variable still are). The SDK's own OpenTelemetry tracing is off: with a tracer
+        # provider registered (the `telemetry` extra) it would open a span per call and send `traceparent`
+        client_options["default_headers"] = {"Authorization": f"Bearer {api_key}", "X-Api-Key": omit}
         self._set_client(
             AsyncAnthropic(api_key=api_key, base_url=base_url, max_retries=2, open_telemetry=False, **client_options)
         )
