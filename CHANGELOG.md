@@ -1341,6 +1341,18 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
+- **The embedded MCP server no longer serves without the auth it was configured
+  with (#467).**
+  - `[mcp.server.auth]` in `pincer.toml` was never read, so OAuth 2.1 was never
+    turned on. It is read now.
+  - If auth is configured but cannot be set up, the MCP server does not start.
+    Examples: an unknown key such as `enable = true`, a value of the wrong type,
+    or a signing key that cannot be written to `~/.pincer`. `pincer run` prints
+    `MCP server not started: …` in red, logs the cause at ERROR, and keeps
+    running without the MCP server. Before, the error was swallowed and the
+    tools were served with no auth on the configured host and port.
+  - Behaviour change: a `[mcp.server.auth]` table that used to be ignored now
+    takes effect, or stops the MCP server if it is invalid.
 - **MCP clients see the real parameters of exported tools (#466).** Every tool
   exported by `pincer mcp serve` / the embedded MCP server, and every tool of the
   standalone Google Workspace server, advertised one required `kwargs` parameter,

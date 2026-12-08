@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from pincer.llm.cost_tracker import CostTracker
     from pincer.llm.router import LLMRouter
     from pincer.mcp import MCPClientManager
+    from pincer.mcp.channel_approval import MCPApprovalRouter
     from pincer.memory.base import BaseMemoryBackend
     from pincer.security.audit import AuditLogger
     from pincer.security.rate_limiter import RateLimiter
@@ -1191,9 +1192,6 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
     if agent.tool_selector is not None:
         agent.tool_selector.start_sync(tools.get_schemas())
 
-    # MCP server export (optional — exposes Pincer tools to external MCP clients)
-    mcp_server = None
-
     # Message handler bridge
     async def on_message(incoming: IncomingMessage) -> str:
         from pincer.exceptions import RateLimitExceeded
@@ -1897,6 +1895,21 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
             console.print(f"[yellow]Briefing schedule error: {e}[/yellow]")
 
     # MCP server export (Sprint 4: expose Pincer tools to Claude Desktop / Cursor / etc.)
+    await _start_mcp_server(settings, agent, tools, mcp_approvals, channel_approvals, arm_mcp_server_stop)
+
+    return await _serve_api_and_announce(settings, agent, ms, router, shutdown, lease)
+
+
+async def _start_mcp_server(
+    settings: Settings,
+    agent: Agent,
+    tools: ToolRegistry,
+    mcp_approvals: MCPApprovalRouter,
+    channel_approvals: bool,
+    arm_stop: Callable[[Callable[[], Awaitable[object]]], None],
+) -> None:
+    """Start the MCP server when ``[mcp.server]`` is enabled. Never raises: a failure is
+    printed and stops only the MCP server, and the agent is given the server only once it serves."""
     try:
         from pincer.mcp import PincerMCPServer
         from pincer.mcp import load_mcp_config as _load_mcp_cfg
@@ -1915,16 +1928,14 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
                     (lambda q: agent._ask_user_on_active_channel(q)) if agent._ask_user_callback else None
                 ),
             )
-            agent.mcp_server = mcp_server
             await mcp_server.start()
-            arm_mcp_server_stop(mcp_server.stop)
+            agent.mcp_server = mcp_server
+            arm_stop(mcp_server.stop)
             console.print(
                 f"[green]MCP server started at {mcp_server.endpoint} ({mcp_server.exposed_tool_count} tool(s))[/green]"
             )
     except Exception as e:
-        console.print(f"[yellow]MCP server startup error: {e}[/yellow]")
-
-    return await _serve_api_and_announce(settings, agent, ms, router, shutdown, lease)
+        console.print(f"[red]MCP server not started: {e}[/red]")
 
 
 async def _serve_api_and_announce(

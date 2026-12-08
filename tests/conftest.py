@@ -1086,6 +1086,11 @@ def mock_cloud_client(tmp_path: Path) -> Callable[..., Any]:
     and is shared by every client made for it; `cache` names each client's own
     file cache (`<tmp_path>/<backend>-<cache>`). Extra keyword arguments go to
     the client (e.g. `file_cache_mode`).
+
+    The S3 and GCS mocks list keys in lexical order, as the real services do
+    (code may rely on it, e.g. the encryption job's resume cursor). Unpatched,
+    they list in the filesystem's directory order, which on Linux CI differs
+    from disk to disk.
     """
 
     def make(backend: str, cache: str = "cache", **kwargs: Any) -> Any:
@@ -1096,12 +1101,23 @@ def mock_cloud_client(tmp_path: Path) -> Callable[..., Any]:
             **kwargs,
         }
         if backend == "s3":
-            return local.LocalS3Client(**common)
+            return _list_in_key_order(local.LocalS3Client(**common))
         if backend == "azure":
             return local.LocalAzureBlobClient(connection_string=_FAKE_AZURE_CONNECTION_STRING, **common)
-        return local.LocalGSClient(**common)
+        return _list_in_key_order(local.LocalGSClient(**common))
 
     return make
+
+
+def _list_in_key_order(client: Any) -> Any:
+    """Make an offline mock client list keys in lexical order, like S3 and GCS."""
+    unordered = client._list_dir
+
+    def _list_dir(cloud_path: Any, recursive: bool = False) -> Any:
+        return iter(sorted(unordered(cloud_path, recursive=recursive), key=lambda item: str(item[0])))
+
+    client._list_dir = _list_dir
+    return client
 
 
 @pytest.fixture(params=["local", "s3", "azure", "gs"])

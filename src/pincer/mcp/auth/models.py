@@ -70,6 +70,10 @@ class AuthServerConfig:
     max_scopes: str = "tools:all resources:read prompts:read admin:ask_user offline_access"
 
 
+# How a client may authenticate at /token: a public PKCE client, or a client secret in the form body.
+TOKEN_ENDPOINT_AUTH_METHODS = ("none", "client_secret_post")
+
+
 class GrantType(StrEnum):
     AUTHORIZATION_CODE = "authorization_code"
     CLIENT_CREDENTIALS = "client_credentials"

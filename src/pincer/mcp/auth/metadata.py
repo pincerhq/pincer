@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 from starlette.responses import JSONResponse
 
+from pincer.mcp.auth.models import TOKEN_ENDPOINT_AUTH_METHODS, GrantType
+
 if TYPE_CHECKING:
     from starlette.requests import Request
 
@@ -31,12 +33,8 @@ def build_authorization_server_metadata(issuer: str, scopes: str) -> dict[str, A
         "jwks_uri": f"{issuer}/.well-known/jwks.json",
         "scopes_supported": scopes.split(),
         "response_types_supported": ["code"],
-        "grant_types_supported": [
-            "authorization_code",
-            "client_credentials",
-            "refresh_token",
-        ],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "grant_types_supported": [g.value for g in GrantType],
+        "token_endpoint_auth_methods_supported": list(TOKEN_ENDPOINT_AUTH_METHODS),
         "code_challenge_methods_supported": ["S256"],
     }
 

@@ -35,7 +35,7 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from pincer.config.toml_loader import read_toml_raw as _read_toml_raw
 from pincer.utils.csv_list import split_csv
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from pincer.config.main import Settings
+    from pincer.mcp.auth.models import AuthServerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,28 @@ DEFAULT_EXPOSE_TOOLS = (
     "load_skill",
     "load_skill_reference",
 )
+# The keys [mcp.server.auth] accepts and their TOML types. host/port/path come from [mcp.server].
+_AUTH_KEY_TYPES: dict[str, Any] = {
+    "enabled": bool,
+    "localhost_bypass": bool,
+    "token_lifetime": int,
+    "refresh_token_lifetime": int,
+    "dcr_enabled": bool,
+    "dcr_max_clients": int,
+    "default_scopes": str,
+    "max_scopes": str,
+    "static_clients": list[dict[str, Any]],
+}
+# The keys a [[mcp.server.auth.static_clients]] entry accepts (client_id is required).
+_STATIC_CLIENT_KEY_TYPES: dict[str, Any] = {
+    "client_id": str,
+    "client_name": str,
+    "redirect_uris": list[str],
+    "grant_types": list[str],
+    "token_endpoint_auth_method": str,
+    "client_secret": str,
+    "auto_consent": bool,
+}
 
 
 def missing_export_log_level(tool_name: str) -> int:
@@ -167,6 +190,39 @@ class MCPSamplingConfig:
     max_tokens: int = 1024
 
 
+def _toml_type_name(expected: Any) -> str:
+    """``str``, ``list[str]``, ``list[dict]``: the TOML-facing name of a type in a key-type map."""
+    origin = get_origin(expected)
+    if origin is list:
+        return f"list[{_toml_type_name(get_args(expected)[0])}]"
+    return str((origin or expected).__name__)
+
+
+def _is_toml_type(value: object, expected: Any) -> bool:
+    """isinstance() for a TOML value; ``list[X]`` also checks the items, and a bool is not an int."""
+    origin = get_origin(expected)
+    if origin is list:
+        (item_type,) = get_args(expected)
+        return isinstance(value, list) and all(_is_toml_type(item, item_type) for item in value)
+    return isinstance(value, origin or expected) and not (expected is int and isinstance(value, bool))
+
+
+def _checked_table(where: str, raw: object, key_types: Mapping[str, Any]) -> dict[str, Any]:
+    """*raw* as a table, after checking it has only *key_types*' keys, each of its type, ints positive."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be a table, got {type(raw).__name__}")
+    unknown = sorted(set(raw) - set(key_types))
+    if unknown:
+        raise ValueError(f"{where} unknown key(s): {', '.join(unknown)}")
+    for key, value in raw.items():
+        expected = key_types[key]
+        if not _is_toml_type(value, expected):
+            raise ValueError(f"{where} {key} must be {_toml_type_name(expected)}, got {type(value).__name__}")
+        if expected is int and value <= 0:
+            raise ValueError(f"{where} {key} must be positive, got {value}")
+    return raw
+
+
 @dataclass(frozen=True)
 class MCPServerExportConfig:
     """Config for Pincer's outbound MCP server (exposes Pincer tools to MCP clients)."""
@@ -183,8 +239,9 @@ class MCPServerExportConfig:
     sampling: MCPSamplingConfig = field(default_factory=MCPSamplingConfig)
     # Webhook URL for webhook approval mode
     webhook_url: str | None = None
-    # OAuth 2.1 auth config (None = disabled, uses localhost bypass)
-    auth: Any | None = None
+    # [mcp.server.auth] exactly as written in pincer.toml, or an AuthServerConfig; read it via
+    # checked_auth(). None means no OAuth. Kept raw so a bad value stops only the MCP server.
+    auth: object = None
     # `approver` exactly as written in pincer.toml; read it via checked_approver().
     # Kept raw so a bad value stops only the MCP server, not the [mcp] section.
     approver: object = None
@@ -206,6 +263,41 @@ class MCPServerExportConfig:
         if not raw.strip():
             raise ValueError('[mcp.server] approver is blank; set a pincer_user_id or remove the key (or use "")')
         return raw.strip()
+
+    def checked_auth(self) -> AuthServerConfig | None:
+        """The OAuth 2.1 settings from ``[mcp.server.auth]``, or None when the table is absent.
+
+        Raises:
+            ValueError: an unknown key or a value of the wrong type, in the table or in a
+                ``static_clients`` entry; a non-positive lifetime or client limit; a static
+                client without a ``client_id``, with a grant type or token endpoint auth method
+                the server doesn't support, or with ``client_secret_post`` but no secret. This
+                setting protects the server, so a typo must stop it at start rather than leave it
+                open or fail on a client's request.
+        """
+        from pincer.mcp.auth.models import TOKEN_ENDPOINT_AUTH_METHODS, AuthServerConfig, GrantType
+
+        raw = self.auth
+        if raw is None or isinstance(raw, AuthServerConfig):
+            return raw
+        table = _checked_table("[mcp.server.auth]", raw, _AUTH_KEY_TYPES)
+        for i, client in enumerate(table.get("static_clients", [])):
+            where = f"[mcp.server.auth] static_clients[{i}]"
+            _checked_table(where, client, _STATIC_CLIENT_KEY_TYPES)
+            if "client_id" not in client:
+                raise ValueError(f"{where} needs a client_id")
+            bad_grants = sorted(set(client.get("grant_types", [])) - {g.value for g in GrantType})
+            if bad_grants:
+                raise ValueError(f"{where} grant_types not supported: {', '.join(bad_grants)}")
+            method = client.get("token_endpoint_auth_method", "none")
+            if method not in TOKEN_ENDPOINT_AUTH_METHODS:
+                raise ValueError(
+                    f"{where} token_endpoint_auth_method must be one of {', '.join(TOKEN_ENDPOINT_AUTH_METHODS)}, "
+                    f"got {method!r}"
+                )
+            if method == "client_secret_post" and "client_secret" not in client:
+                raise ValueError(f"{where} token_endpoint_auth_method = 'client_secret_post' needs a client_secret")
+        return AuthServerConfig(**table)
 
 
 @dataclass(frozen=True)
@@ -498,6 +590,7 @@ def _parse_mcp_config(mcp_raw: dict[str, Any], pincer_vars: dict[str, str] | Non
         approval_policy=approval_policy,
         sampling=sampling,
         webhook_url=srv_raw.get("webhook_url"),
+        auth=srv_raw.get("auth"),
         approver=srv_raw.get("approver"),
     )
     return MCPConfig(

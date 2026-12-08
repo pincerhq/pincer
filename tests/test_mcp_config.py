@@ -839,3 +839,94 @@ def test_bad_approver_keeps_mcp_client_servers(tmp_path: Path) -> None:
     )
     cfg = load_mcp_config(tmp_path)
     assert [s.name for s in cfg.servers] == ["websearch"]
+
+
+# ── [mcp.server.auth] ─────────────────────────────────────────────────────────
+
+
+def test_server_export_auth_is_read_from_toml(tmp_path: Path) -> None:
+    from pincer.mcp.auth.models import AuthServerConfig
+
+    (tmp_path / "pincer.toml").write_text(
+        "[mcp.server]\nenabled = true\n"
+        "[mcp.server.auth]\nenabled = true\nlocalhost_bypass = false\ntoken_lifetime = 600\ndcr_enabled = false\n"
+        '[[mcp.server.auth.static_clients]]\nclient_id = "my-cursor"\n'
+    )
+    auth = load_mcp_config(tmp_path).server.checked_auth()
+    assert auth == AuthServerConfig(
+        enabled=True,
+        localhost_bypass=False,
+        token_lifetime=600,
+        dcr_enabled=False,
+        static_clients=[{"client_id": "my-cursor"}],
+    )
+
+
+def test_server_export_auth_accepts_a_fully_specified_static_client(tmp_path: Path) -> None:
+    (tmp_path / "pincer.toml").write_text(
+        "[mcp.server]\nenabled = true\n[mcp.server.auth]\n"
+        "[[mcp.server.auth.static_clients]]\n"
+        'client_id = "my-cursor"\nclient_name = "Cursor"\nredirect_uris = ["http://127.0.0.1:*/callback"]\n'
+        'grant_types = ["authorization_code", "refresh_token"]\ntoken_endpoint_auth_method = "client_secret_post"\n'
+        'client_secret = "s3cret"\nauto_consent = false\n'
+    )
+    auth = load_mcp_config(tmp_path).server.checked_auth()
+    assert auth is not None
+    assert auth.static_clients[0]["redirect_uris"] == ["http://127.0.0.1:*/callback"]
+
+
+def test_server_export_auth_defaults_to_none(tmp_path: Path) -> None:
+    (tmp_path / "pincer.toml").write_text("[mcp.server]\nenabled = true\n")
+    assert load_mcp_config(tmp_path).server.checked_auth() is None
+
+
+@pytest.mark.parametrize(
+    ("table", "match"),
+    [
+        ("enable = true", "unknown key"),  # a typo must not silently leave the server open
+        ('enabled = "true"', "enabled must be bool, got str"),
+        ("token_lifetime = true", "token_lifetime must be int, got bool"),
+        ("dcr_max_clients = 0", "dcr_max_clients must be positive"),
+        ("host = '0.0.0.0'", "unknown key"),  # host/port/path belong to [mcp.server]
+        ("static_clients = ['my-cursor']", r"static_clients must be list\[dict\], got list"),
+        ("static_clients = [{ client_name = 'x' }]", r"static_clients\[0\] needs a client_id"),
+        ("static_clients = [{ client_id = 5 }]", "client_id must be str, got int"),
+        # Each static client field is checked at start, not when the client first logs in.
+        *(
+            (f"static_clients = [{{ client_id = 'c', {field} }}]", match)
+            for field, match in [
+                ("client_name = 5", "client_name must be str, got int"),
+                ("redirect_uris = 'https://app.example/cb'", r"redirect_uris must be list\[str\], got str"),
+                ("redirect_uris = [5]", r"redirect_uris must be list\[str\], got list"),
+                ("grant_types = 'authorization_code'", r"grant_types must be list\[str\], got str"),
+                ("grant_types = ['password']", "grant_types not supported: password"),
+                ("token_endpoint_auth_method = 5", "token_endpoint_auth_method must be str, got int"),
+                ("token_endpoint_auth_method = 'client_secret_basic'", "token_endpoint_auth_method must be one of"),
+                ("client_secret = 5", "client_secret must be str, got int"),
+                ("token_endpoint_auth_method = 'client_secret_post'", "client_secret_post' needs a client_secret"),
+                ("auto_consent = 'yes'", "auto_consent must be bool, got str"),
+                ("redirect_uri = []", r"static_clients\[0\] unknown key\(s\): redirect_uri"),
+            ]
+        ),
+    ],
+)
+def test_server_export_bad_auth_fails_closed(tmp_path: Path, table: str, match: str) -> None:
+    (tmp_path / "pincer.toml").write_text(f"[mcp.server]\nenabled = true\n[mcp.server.auth]\n{table}\n")
+    with pytest.raises(ValueError, match=match):
+        load_mcp_config(tmp_path).server.checked_auth()
+
+
+def test_server_export_auth_that_is_not_a_table_fails_closed(tmp_path: Path) -> None:
+    (tmp_path / "pincer.toml").write_text("[mcp.server]\nenabled = true\nauth = true\n")
+    with pytest.raises(ValueError, match=r"\[mcp.server.auth\] must be a table, got bool"):
+        load_mcp_config(tmp_path).server.checked_auth()
+
+
+def test_bad_auth_keeps_mcp_client_servers(tmp_path: Path) -> None:
+    # Only the MCP server is stopped by a bad auth table; [[mcp.servers]] still load.
+    (tmp_path / "pincer.toml").write_text(
+        '[[mcp.servers]]\nname = "websearch"\ntransport = "stdio"\ncommand = "python"\n'
+        "[mcp.server]\nenabled = true\n[mcp.server.auth]\nenable = true\n"
+    )
+    cfg = load_mcp_config(tmp_path)
+    assert [s.name for s in cfg.servers] == ["websearch"]
