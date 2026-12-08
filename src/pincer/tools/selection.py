@@ -41,7 +41,7 @@ import hashlib
 import logging
 from typing import TYPE_CHECKING, Any
 
-from pincer.core.log_once import LogOncePerKey
+from pincer.core.log_once import LogOnce, LogOncePerKey
 from pincer.mcp.results import raise_on_error, result_json
 
 if TYPE_CHECKING:
@@ -55,6 +55,9 @@ logger = logging.getLogger(__name__)
 _SEARCH_TOOL = "tool_index_search"
 _SYNC_TOOL = "tool_index_sync"
 _INDEX_DESCRIPTION_CHARS = 1000
+_WAITING_FOR_RANKING = (
+    "memory MCP server not connected: sending every tool as a list (no deferred mode) until it connects"
+)
 # One search, plus one retry after re-syncing an index the server lost (it is in memory).
 _SEARCH_ATTEMPTS = 2
 
@@ -107,6 +110,8 @@ class ToolSelector:
         self._server = settings.memory_mcp_server
         self._unranked_ok = unranked_ok
         self._can_rank_seen = False
+        # Said once per episode of waiting for the memory server, then at debug
+        self._waiting_log = LogOnce(logger, logging.INFO)
         self._synced_version: str | None = None
         self._sync_task: asyncio.Task[None] | None = None
         self._sync_task_version: str | None = None
@@ -124,7 +129,15 @@ class ToolSelector:
         connected. Asked on every turn, so a server that failed to start or comes up later is handled when it does.
         Once the server has been seen connected a drop does not switch selection off, which would change a
         conversation's tool list under it."""
-        return len(schemas) > self._settings.tool_selection_max and (self._unranked_ok or self._can_rank())
+        if len(schemas) <= self._settings.tool_selection_max:
+            return False
+        if self._unranked_ok:
+            return True
+        if self._can_rank():
+            self._waiting_log.clear()
+            return True
+        self._waiting_log.log(_WAITING_FOR_RANKING)
+        return False
 
     def _can_rank(self) -> bool:
         if not self._can_rank_seen and self._mcp_manager is not None:

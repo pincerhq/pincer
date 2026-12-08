@@ -131,6 +131,30 @@ async def test_without_a_wire_that_caps_the_tools_selection_waits_for_the_memory
     assert selector.applies(schemas) is True
 
 
+def test_a_selector_waiting_for_the_memory_server_says_so_once_until_it_connects(
+    selection_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    manager = FakeManager(FakeIndexSession())
+    manager.connected = False
+    selector = ToolSelector(cast("MCPClientManager", manager), selection_settings, unranked_ok=False)
+    schemas = _schemas(_registry_names())
+    said = "memory MCP server not connected: sending every tool as a list (no deferred mode) until it connects"
+
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        for _ in range(3):  # three turns
+            assert selector.applies(schemas) is False
+
+    infos = [r for r in caplog.records if r.levelno == logging.INFO and r.getMessage() == said]
+    assert len(infos) == 1  # said once, at INFO
+    assert sum(r.getMessage() == said for r in caplog.records) == 3  # the repeats go to debug
+    caplog.clear()
+
+    manager.connected = True  # it connects, and drops again before the next episode would matter
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        assert selector.applies(schemas) is True
+    assert not [r for r in caplog.records if r.getMessage() == said]
+
+
 @pytest.mark.parametrize("manager", [None, "disconnected"], ids=["no-manager", "server-down"])
 async def test_a_selector_that_may_select_unranked_applies_above_the_cap_whatever_the_server(
     selection_settings: Settings, manager: str | None
