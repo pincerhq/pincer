@@ -64,8 +64,9 @@ class ToolSettings(BaseModel):
             "With more than tool_selection_max tools, send each chat turn only: the tool_selection_default tools, "
             "every tool of memory_mcp_server, tools used earlier in the conversation, and the best semantic "
             "matches for the request (ranked on memory_mcp_server). Applies on every provider. Ranking and the "
-            "memory tools need memory_mcp_server; without it (standalone 'pincer serve') selection only trims by "
-            "registry order, so that server builds a selector only when an OpenAI-wire provider is reachable"
+            "memory tools need memory_mcp_server; without it (standalone 'pincer serve', or a 'pincer run' that "
+            "does not configure it) selection only trims by registry order, so a selector is built only when an "
+            "OpenAI-wire provider is reachable"
         ),
     )
     tool_selection_max: int = Field(
