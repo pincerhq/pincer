@@ -289,12 +289,17 @@ REJECT_UNDECLARED_TOOL = "probe_never_declared"
 # ── Cache-read probe (slice 11): is an addition read back when an assistant reply follows it? ──
 CACHEPROBE_MAX_COST_USD = 0.14
 # What the three chains are expected to cost (the first request pays the 1h write of the prefix once)
-CACHEPROBE_EXPECTED_COST_USD = 0.12
+CACHEPROBE_EXPECTED_COST_USD = 0.10
 # Tools the first turn surfaces (as R1's turn 1 did) and the second turn adds
 CACHEPROBE_FIRST_TOOLS = 15
 CACHEPROBE_NEXT_TOOLS = 7
-CACHEPROBE_MAX_TOKENS = 100
+CACHEPROBE_MAX_TOKENS = 600
 CACHEPROBE_TURNS = ("Say hi in one short sentence.", "Now say bye in one short sentence.")
+# The per-turn context block of a real user message: its date and time, about 380 characters, the same on every turn
+CACHEPROBE_CONTEXT = (
+    "[Current date and time]\nTuesday, 08 December 2026, 10:15 (Europe/Kyiv)\n"
+    + "Context for this turn: today's date and time are given above; answer briefly and do not mention them. " * 4
+)[:378] + "."
 # The registry: 20 core tools (the last tool declared is core, as in production) and 30 deferred ones
 CACHEPROBE_CORE_COUNT = 20
 CACHEPROBE_TOOL_COUNT = 30
@@ -303,11 +308,14 @@ CACHEPROBE_SYSTEM_REPEATS = 2
 CACHEPROBE_SYSTEM = "You are a terse assistant. Reference table: {facts}"
 # The API allows at most this many explicit and automatic cache breakpoints in a request
 CACHEPROBE_MAX_BREAKPOINTS = 4
-# The chains: (name, what it tests, a new addition after the second user turn, an explicit marker on sys15's last block)
+# The chains: (name, what it tests, request parameters, a new addition after the second user turn, an explicit marker
+# on the last block of the first addition). Parameters: "r1" = adaptive thinking, effort medium, block binding
+# (drop_block) and its beta, as R1's requests had; "plain" = none of them; "no-binding" = adaptive thinking and effort
+# medium, without the binding and its beta.
 CACHEPROBE_CHAINS = (
-    ("x", "reproduce R1's miss", True, False),
-    ("y", "control: no new addition", False, False),
-    ("z", "candidate fix: a marker on the last addition", True, True),
+    ("c1", "R1's request parameters", "r1", True, False),
+    ("c2", "no thinking, effort, binding or binding beta", "plain", True, False),
+    ("c3", "adaptive thinking and effort, no binding", "no-binding", True, False),
 )
 
 Status = Literal["PASS", "FAIL", "SKIP"]
@@ -1456,6 +1464,12 @@ def _layout(kwargs: dict[str, Any]) -> dict[str, Any]:
         if isinstance(system, list)
         else [{"blocks": 1, "cache_control": None}],
         "messages": [{"role": m["role"], "blocks": blocks(m["content"])} for m in kwargs.get("messages") or []],
+        "params": {
+            "max_tokens": kwargs.get("max_tokens"),
+            "thinking": kwargs.get("thinking"),
+            "effort": (kwargs.get("output_config") or {}).get("effort"),
+            "betas": list(kwargs.get("betas") or []),
+        },
     }
 
 
@@ -2763,8 +2777,9 @@ def _chain_requests(
     registry: list[dict[str, Any]],
     *,
     chain_nonce: str,
-    new_addition: bool,
-    marker: bool,
+    variant: str = "r1",
+    new_addition: bool = True,
+    marker: bool = False,
     reply: LLMResponse | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The two requests of a chain as Pincer builds them (`_build_kwargs` with a ToolPlan): A is [user, addition of the
@@ -2780,6 +2795,7 @@ def _chain_requests(
     user1 = LLMMessage(
         role=MessageRole.USER,
         content=f"{CACHEPROBE_TURNS[0]} [chain {chain_nonce}]",
+        context=CACHEPROBE_CONTEXT,
         tool_additions=list(first_names),
     )
     answer = LLMMessage(
@@ -2790,20 +2806,31 @@ def _chain_requests(
         wire=reply.wire if reply else "",
     )
     user2 = LLMMessage(
-        role=MessageRole.USER, content=CACHEPROBE_TURNS[1], tool_additions=list(next_names) if new_addition else []
+        role=MessageRole.USER,
+        content=CACHEPROBE_TURNS[1],
+        context=CACHEPROBE_CONTEXT,
+        tool_additions=list(next_names) if new_addition else [],
     )
 
     def build(history: list[LLMMessage]) -> dict[str, Any]:
-        return provider._build_kwargs(
+        kwargs = provider._build_kwargs(
             history,
             kept,
             BASELINE_MODEL,
             CACHEPROBE_MAX_TOKENS,
             system,
-            reasoning_effort="low",
-            thinking="disabled",
+            reasoning_effort="medium",
+            thinking="adaptive",
             tool_plan=plan,
         )
+        if variant == "plain":
+            kwargs.pop("thinking", None)
+            kwargs.pop("output_config", None)
+        elif variant == "no-binding":
+            kwargs["thinking"] = {k: v for k, v in kwargs["thinking"].items() if k != "block_binding"}
+        if variant != "r1":
+            kwargs["betas"] = [b for b in kwargs.get("betas", []) if b != BINDING_BETA]
+        return kwargs
 
     first, second = build([user1]), build([user1, answer, user2])
     if marker:
@@ -2831,11 +2858,20 @@ def _layout_line(layout: dict[str, Any]) -> str:
     )
 
 
+def _params_line(kwargs: dict[str, Any]) -> str:
+    """A request's parameters apart from its content: what the thinking, effort and binding settings made of it."""
+    effort = (kwargs.get("output_config") or {}).get("effort", "-")
+    return (
+        f"max_tokens={kwargs['max_tokens']} model={kwargs['model']} thinking={kwargs.get('thinking', '-')} "
+        f"effort={effort} betas={kwargs.get('betas', [])}"
+    )
+
+
 def cache_probe_plan(settings: Settings) -> list[PlannedRequest]:
     target = f"{settings.default_provider}:{BASELINE_MODEL}"
     return [
         PlannedRequest(
-            target, f"cache-probe/{name}-{part}", BASELINE_MODEL, CACHEPROBE_MAX_TOKENS, "low", "disabled", False
+            target, f"cache-probe/{name}-{part}", BASELINE_MODEL, CACHEPROBE_MAX_TOKENS, "medium", "adaptive", False
         )
         for name, *_ in CACHEPROBE_CHAINS
         for part in ("A", "B")
@@ -2859,26 +2895,25 @@ async def run_cache_probe(
     reply A returned, sent back as Pincer stores it."""
     registry = mark_nonce(_cacheprobe_registry(), nonces[0], [t["name"] for t in _cacheprobe_registry()[:1]])
     probe = CacheProbe()
-    for (
-        _name,
-        _label,
-        new_addition,
-        marker,
-    ) in CACHEPROBE_CHAINS:  # a request over the breakpoint limit: nothing is sent
-        _chain_requests(provider, registry, chain_nonce=nonces[1], new_addition=new_addition, marker=marker, reply=None)
+    for _name, _label, variant, new_addition, marker in CACHEPROBE_CHAINS:  # over the limit: nothing is sent
+        _chain_requests(
+            provider, registry, chain_nonce=nonces[1], variant=variant, new_addition=new_addition, marker=marker,
+            reply=None,
+        )  # fmt: skip
     with capture_requests(gate, "anthropic", prices) as calls:
-        for index, (name, label, new_addition, marker) in enumerate(CACHEPROBE_CHAINS):
+        for index, (name, label, variant, new_addition, marker) in enumerate(CACHEPROBE_CHAINS):
             chain_nonce = nonces[1 + index]
             first, _ = _chain_requests(
-                provider, registry, chain_nonce=chain_nonce, new_addition=new_addition, marker=marker, reply=None
-            )
+                provider, registry, chain_nonce=chain_nonce, variant=variant, new_addition=new_addition,
+                marker=marker, reply=None,
+            )  # fmt: skip
             records: list[RequestRecord] = []
             reply: LLMResponse | None = None
             for part in ("A", "B"):
                 if part == "B":
                     _, second = _chain_requests(
-                        provider, registry, chain_nonce=chain_nonce, new_addition=new_addition, marker=marker,
-                        reply=reply,
+                        provider, registry, chain_nonce=chain_nonce, variant=variant, new_addition=new_addition,
+                        marker=marker, reply=reply,
                     )  # fmt: skip
                 try:
                     message = await provider._call_with_retry(first if part == "A" else second)
@@ -2925,7 +2960,8 @@ def cache_probe_notes(probe: CacheProbe) -> list[str]:
         lines.append(
             f"chain {chain.name} ({chain.label}): B read {u.cache_read_tokens} of A's {chain.a.usage.prompt_tokens} "
             f"tokens (unread {chain.unread}), wrote {u.cache_write_5m_tokens} at 5m and {u.cache_write_1h_tokens} at "
-            f"1h, uncached {u.input_tokens}: {verdict}"
+            f"1h, uncached {u.input_tokens}, thinking blocks A {chain.a.thinking_blocks} / "
+            f"B {chain.b.thinking_blocks}, dropped by the API {chain.b.thinking_dropped}: {verdict}"
         )
     return lines
 
@@ -2961,12 +2997,14 @@ def cache_probe_layouts(provider: AnthropicCompatibleProvider) -> list[str]:
     """What every request of the probe would be, built the way a live run builds it and not sent: one line each."""
     registry = mark_nonce(_cacheprobe_registry(), "0" * 16, [t["name"] for t in _cacheprobe_registry()[:1]])
     lines = []
-    for name, _label, new_addition, marker in CACHEPROBE_CHAINS:
+    for name, _label, variant, new_addition, marker in CACHEPROBE_CHAINS:
         first, second = _chain_requests(
-            provider, registry, chain_nonce="0" * 16, new_addition=new_addition, marker=marker, reply=None
-        )
+            provider, registry, chain_nonce="0" * 16, variant=variant, new_addition=new_addition, marker=marker,
+            reply=None,
+        )  # fmt: skip
         for part, request in (("A", first), ("B", second)):
             lines.append(f"chain {name} request {part}: {_layout_line(_layout(request))}")
+            lines.append(f"chain {name} request {part}: params: {_params_line(request)}")
     return lines
 
 
@@ -3013,8 +3051,7 @@ async def _cache_probe_live(settings: Settings, build: BuildFn, out_dir: Path, p
         await provider.close()
     meta = {
         "model": BASELINE_MODEL,
-        "thinking": "disabled",
-        "effort": "low",
+        "chains": [c[0] + ":" + c[2] for c in CACHEPROBE_CHAINS],
         "prompt_cache_ttl": settings.prompt_cache_ttl,
         "nonces": nonces,
         "source": source_state(Path(__file__).resolve().parents[1]),
