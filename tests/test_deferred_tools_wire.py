@@ -532,6 +532,29 @@ async def test_a_rejected_tool_changes_beta_is_retried_in_list_mode_in_the_same_
     assert "defer_loading" not in llm.raw_requests[1]
 
 
+async def test_a_missing_beta_header_is_retried_in_list_mode_in_the_same_call(settings, caplog):
+    """A gateway that strips the beta header makes the API answer 400 to the `tool_addition` block (measured live
+    on Anthropic direct): the user's message is answered in list mode, not failed."""
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    rejected = f"messages.1.content.0: `tool_addition` blocks require anthropic-beta: {BETA}"
+    script = [Reject(400, rejected), ([text("ok")], "end_turn")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        response = await llm.provider.complete(
+            [user("alpha", "t5", "t6")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN
+        )
+
+    first, retry = llm.requests
+    assert response.content == "ok"  # the user gets an answer
+    assert len(llm.requests) == 2
+    assert roles(first) == ["user", "system"]  # precondition: the first try was deferred, with an addition
+    assert [t["name"] for t in retry["tools"]] == [t["name"] for t in KEPT]  # the kept list, not the registry
+    assert roles(retry) == ["user"]
+    assert BETA not in betas(llm, 1)
+    assert "defer_loading" not in llm.raw_requests[1]
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [_off_log("anthropic")]
+    assert not endpoint_capabilities(settings, "anthropic").tool_changes
+
+
 def _off_log(endpoint: str) -> str:
     return (
         f"Endpoint {endpoint} rejected the mid-conversation tool-changes beta (HTTP 400): deferred tools are off for "

@@ -23,9 +23,12 @@ logger = logging.getLogger(__name__)
 COMPACTION_BETA = "compact-2026-09-04"
 BINDING_BETA = "thinking-binding-controls-2026-08-01"
 TOOL_CHANGES_BETA = "inline-tools-2026-09-15"
-# The two message shapes that prove an Anthropic-wire endpoint lacks a beta (deliberately not the bare
+# The message shapes that prove an Anthropic-wire endpoint lacks a beta (deliberately not the bare
 # words: the prefix-check 400 names `block_binding` and `compaction_*` codes name `compaction`)
 _UNKNOWN_BETA = re.compile(r"Unexpected value\(s\) (.+?) for the `anthropic-beta` header")
+# What the API answers to a `tool_addition` block sent without the header (measured live, Anthropic direct): the
+# header was lost on the way, as a gateway that strips it does. The beta it names decides the feature
+_BETA_REQUIRED = re.compile(r"`tool_addition` blocks require anthropic-beta: ([\w-]+)")
 _EXTRA_FIELD = re.compile(
     r"(?:^|[\s.`'\"])(block_binding|compaction|defer_loading|tool_addition): Extra inputs are not permitted"
 )
@@ -162,7 +165,8 @@ def unsupported_features(error: BaseException) -> frozenset[Feature]:
 
     - OpenAI wire: 404, 405 or 501 on `/responses`; 404 on `/responses/compact`; in neither case a 404 whose
       body code names a missing model or deployment (`model_not_found`, `DeploymentNotFound`);
-    - Anthropic wire, a 400 whose message is Anthropic's unknown-beta text naming a beta, or
+    - Anthropic wire, a 400 whose message is Anthropic's unknown-beta text naming a beta, or its "`tool_addition`
+      blocks require anthropic-beta: <beta>" (the header was stripped; only a beta Pincer sends counts), or
       `<field>: Extra inputs are not permitted` for `block_binding`, `compaction`, `defer_loading` or
       `tool_addition`. Our own 400s about deferred tools (an addition naming an undeclared tool, a breakpoint on a
       deferred tool) are bugs in a request, not a missing feature, and prove nothing.
@@ -182,6 +186,8 @@ def unsupported_features(error: BaseException) -> frozenset[Feature]:
         if (beta := _UNKNOWN_BETA.search(message)) is not None:
             named = re.findall(r"`([^`]+)`", beta.group(1))
             features |= {_BETA_FEATURES[name] for name in named if name in _BETA_FEATURES}
+        if (required := _BETA_REQUIRED.search(message)) is not None and required.group(1) in _BETA_FEATURES:
+            features.add(_BETA_FEATURES[required.group(1)])
         if (field := _EXTRA_FIELD.search(message)) is not None:
             features.add(_FIELD_FEATURES[field.group(1)])
         return frozenset(features)

@@ -25,6 +25,8 @@ from pincer.llm.model_params import ReasoningWire
 
 _BASE = "https://api.example.test/v1"
 _TOOL_CHANGES = "inline-tools-2026-09-15"
+# The 400 for a `tool_addition` block sent without its beta header (measured live, Anthropic direct)
+_BETA_REQUIRED = "messages.1.content.0: `tool_addition` blocks require anthropic-beta: {}"
 _PREFIX_CHECK = (
     "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different "
     'conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block".'
@@ -130,6 +132,32 @@ _ROWS: list[tuple[str, BaseException, frozenset[Feature]]] = [
         "tool_addition field",
         _anthropic(400, "messages.1.content.0.tool_addition: Extra inputs are not permitted"),
         frozenset({Feature.TOOL_CHANGES}),
+    ),
+    # The beta header stripped on the way (a gateway): the wording measured live on Anthropic direct
+    (
+        "tool_addition without the inline-tools beta header",
+        _anthropic(400, _BETA_REQUIRED.format(_TOOL_CHANGES)),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "the same wording naming another beta",
+        _anthropic(400, _BETA_REQUIRED.format("some-other-beta-2099-01-01")),
+        _NOTHING,
+    ),
+    (
+        "the same wording on a 500",
+        _anthropic(500, _BETA_REQUIRED.format(_TOOL_CHANGES), "api_error"),
+        _NOTHING,
+    ),
+    (
+        "the same wording on a 429",
+        _anthropic(429, _BETA_REQUIRED.format(_TOOL_CHANGES), "rate_limit_error"),
+        _NOTHING,
+    ),
+    (
+        "tool_addition not supported on this model",
+        _anthropic(400, "messages.1.content.0: tool_addition/tool_removal is not supported on this model"),
+        _NOTHING,
     ),
     # Our own mistakes, never an endpoint's missing feature: switching the feature off would hide a bug
     (
