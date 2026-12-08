@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 from pincer.exceptions import ToolReportedError
 from pincer.mcp.config import MCPTransport
+from pincer.mcp.security import redact_sensitive
+from pincer.tools.registry import cap_output
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,6 +32,9 @@ if TYPE_CHECKING:
     from pincer.tools.registry import ToolRegistry
 
 logger = logging.getLogger("pincer.mcp")
+
+# Longest tool-reported error text written to the application log (as in the MCP audit log).
+_LOG_ERROR_CHARS = 200
 
 
 def _requires_approval(tool: Any, approval_patterns: list[str]) -> bool:
@@ -308,8 +313,11 @@ class MCPToolBridge:
                 # as unsuccessful, and the agent hands it to the LLM as an error result. Checked
                 # here rather than with results.raise_on_error so the error text is the full,
                 # sanitized output (raise_on_error keeps only the first item, unsanitized).
+                # Capped like a normal result (the registry's cap never sees a raised error),
+                # and redacted, shortened, for the agent's log line.
                 if getattr(result, "is_error", False):
-                    raise ToolReportedError(f"{label} failed: {output}")
+                    message = f"{label} failed: {cap_output(output)}"
+                    raise ToolReportedError(message, log_message=redact_sensitive(message)[:_LOG_ERROR_CHARS])
 
                 await audit.log_tool_call(
                     session.name,

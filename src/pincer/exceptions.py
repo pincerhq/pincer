@@ -61,7 +61,15 @@ class ToolNotFoundError(ToolError):
 
 
 class ToolReportedError(ToolError):
-    """The tool ran and reported a failure itself (e.g. an MCP result with is_error); not a crash."""
+    """The tool ran and reported a failure itself (e.g. an MCP result with is_error); not a crash.
+
+    The message goes to the LLM. ``log_message`` is the copy for application logs: the raiser
+    passes one with secrets redacted when the message carries text from outside Pincer.
+    """
+
+    def __init__(self, message: str, *, log_message: str | None = None) -> None:
+        super().__init__(message)
+        self.log_message = message if log_message is None else log_message
 
 
 class ChannelError(PincerError):

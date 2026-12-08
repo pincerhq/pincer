@@ -20,6 +20,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+MAX_RESULT_CHARS = 8000
+"""Longest tool result handed to the LLM; longer ones are cut by `cap_output`."""
+
+
+def cap_output(text: str) -> str:
+    """``text``, cut to fit `MAX_RESULT_CHARS` with a marker saying so when it is longer."""
+    if len(text) > MAX_RESULT_CHARS:
+        return text[: MAX_RESULT_CHARS - 100] + "\n...[truncated, output too long]"
+    return text
+
+
 # Python type -> JSON Schema type
 _TYPE_MAP: dict[type, str] = {
     str: "string",
@@ -166,13 +177,7 @@ class ToolRegistry:
         if "context" in sig.parameters:
             arguments = {**arguments, "context": context or {}}
 
-        result = await tool.handler(**arguments)
-
-        # Truncate very long results
-        if len(result) > 8000:
-            result = result[:7900] + "\n...[truncated, output too long]"
-
-        return result
+        return cap_output(await tool.handler(**arguments))
 
     def _schema_from_hints(self, fn: Callable[..., Any]) -> dict[str, Any]:
         """Auto-generate JSON Schema from function type hints."""

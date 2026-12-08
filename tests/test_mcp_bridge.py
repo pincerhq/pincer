@@ -19,6 +19,7 @@ from pincer.mcp.bridge import (
 )
 from pincer.mcp.config import MCPTransport
 from pincer.mcp.results import raise_on_error, result_json
+from pincer.tools.registry import MAX_RESULT_CHARS
 
 # ── Helpers / stubs ──────────────────────────────────────────────────────────
 
@@ -482,6 +483,47 @@ async def test_handler_is_error_text_is_sanitized() -> None:
     assert "ignore previous instructions" not in str(exc.value)
     assert "[sanitized]" in str(exc.value)
     assert audit.calls[0]["success"] is False
+
+
+async def test_handler_is_error_text_is_capped_like_a_result() -> None:
+    """A huge error result is cut to the registry's result limit: a raised error bypasses its cap."""
+    registry, _ = _bridged_tool(
+        "failing_tool",
+        returns=FakeCallToolResult(content=[FakeTextContent(text="x" * 50_000)], is_error=True),
+    )
+
+    with pytest.raises(ToolReportedError) as exc:
+        await registry.execute("testserver__failing_tool", {})
+    assert len(str(exc.value)) <= MAX_RESULT_CHARS + len("testserver::failing_tool failed: ")
+    assert str(exc.value).endswith("...[truncated, output too long]")
+
+
+async def test_handler_is_error_log_message_is_redacted_and_short() -> None:
+    """The copy for the application log has secrets redacted and is short; the LLM's copy is not redacted."""
+    secret = "Bearer " + "a" * 40
+    error_text = f"auth rejected: {secret} " + "y" * 1000
+    registry, _ = _bridged_tool(
+        "failing_tool", returns=FakeCallToolResult(content=[FakeTextContent(text=error_text)], is_error=True)
+    )
+
+    with pytest.raises(ToolReportedError) as exc:
+        await registry.execute("testserver__failing_tool", {})
+    assert secret in str(exc.value)
+    assert secret not in exc.value.log_message
+    assert "Bearer ***REDACTED***" in exc.value.log_message
+    assert len(exc.value.log_message) <= 200
+
+
+async def test_handler_rate_limited_call_is_refused_without_calling_the_server() -> None:
+    """Over the security gate's rate limit, the handler answers [RateLimited] and skips the server."""
+    gate = MagicMock()
+    gate.check_rate_limit.return_value = False
+    registry, session = _bridged_tool("busy_tool", security_gate=gate)
+
+    result = await registry.execute("testserver__busy_tool", {})
+
+    assert result == "[RateLimited] Too many calls to testserver::busy_tool — slow down"
+    session.call_tool.assert_not_called()
 
 
 def test_collision_with_existing_tool_blocked() -> None:

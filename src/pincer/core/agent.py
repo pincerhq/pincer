@@ -3102,7 +3102,7 @@ class Agent:
                 )
             except ToolReportedError as e:
                 # An expected failure the tool reported, not a crash: no traceback.
-                logger.warning("Tool '%s' reported an error: %s", tool_call.name, e)
+                logger.warning("Tool '%s' reported an error: %s", tool_call.name, e.log_message)
                 return ToolResult(
                     tool_call_id=tool_call.id,
                     content=f"Error executing {tool_call.name}: {e}",
