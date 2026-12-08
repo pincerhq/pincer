@@ -424,8 +424,11 @@ a selector could only cut the registry in registry order. There it only selects
 provider is reachable, whose 128-tool limit can bite, and sends every tool
 otherwise: an Anthropic-only deployment keeps sending its whole list, with no
 deferred mode (that needs the selector). Pincer asks on every turn, so a memory
-server that connects later turns selection on from then, and once it has been
-seen connected a drop does not switch selection off under a conversation. With
+server that connects later turns selection on from then (the conversation's next
+request re-writes its tools and system prompt cache once, because the tools sent
+and the prompt's tool hints change), and once it has been seen connected a drop
+does not switch selection off under a conversation; nothing reverses it. While it
+waits, one INFO line says that every tool is sent as a list. With
 the memory server connected, `pincer run` selects above the cap, and the web chat
 shares that agent.
 

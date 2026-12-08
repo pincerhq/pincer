@@ -286,8 +286,10 @@ Always on, without setting anything:
 - Without the memory MCP server connected nothing can be ranked, and a selector would only cut the registry in
   registry order, so an Anthropic-only `pincer run` or `pincer serve` without it (not configured, or down at
   startup) keeps sending every tool, as a list (no deferred mode: that needs the selector). This is decided on
-  every turn: a memory server that connects later turns selection on from then, and once it has been seen
-  connected a drop does not switch it off under a conversation. An OpenAI-wire provider in the failover chain still
+  every turn: a memory server that connects later turns selection on from then (the conversation's next request
+  re-writes its tools and system prompt cache once, because the tools sent and the prompt's tool hints change), and
+  once it has been seen connected a drop does not switch it off under a conversation; nothing reverses it. While it
+  waits, Pincer logs one INFO line saying that every tool is sent as a list. An OpenAI-wire provider in the failover chain still
   gets the selector, as before.
 - To go back: `PINCER_TOOL_SELECTION_MAX=127` and `PINCER_TOOL_SELECTION_HEADROOM=27` restore the old sizes, but not
   the old gating (a deployment with the memory MCP server and more than 127 tools still selects).
