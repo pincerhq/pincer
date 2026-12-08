@@ -488,7 +488,7 @@ async def test_a_kept_tool_no_longer_registered_leaves_the_list(selection_settin
     assert selected == ["filler_005", "filler_001", *HEAD, "filler_150"]
 
 
-# ── What a turn adds ─────────────────────────────────────────────────────────
+# ── What a turn sends ────────────────────────────────────────────────────────
 
 REGISTRY = [f"t{i}" for i in range(12)]
 
@@ -501,61 +501,37 @@ def capped(settings: Settings) -> Settings:
     )
 
 
-async def test_a_fresh_list_adds_every_tool_in_it(capped: Settings) -> None:
-    selector = _selector(FakeManager(FakeIndexSession(["t9", "t5"]), memory_tools=[]), capped)
-
-    selection = await selector.select(_schemas(REGISTRY), "hello")
-
-    assert _names(selection.tools) == ["t0", "t1", "t5", "t9"]  # precondition: a fresh list of 7 - 3
-    assert selection.added == ["t0", "t1", "t5", "t9"]
-
-
-async def test_an_append_adds_only_the_appended_tail(capped: Settings) -> None:
+async def test_an_append_keeps_the_list_and_puts_the_new_tool_at_its_end(capped: Settings) -> None:
     selector = _selector(FakeManager(FakeIndexSession(["t9", "t5"]), memory_tools=[]), capped)
     kept = ["t0", "t1", "t5", "t9"]
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
 
-    assert _names(selection.tools) == kept  # precondition: everything ranked is already in the list
-    assert selection.added == []
+    assert _names(selection.tools) == kept  # everything ranked is already in the list
     selector = _selector(FakeManager(FakeIndexSession(["t9", "t7"]), memory_tools=[]), capped)
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
 
     assert _names(selection.tools) == [*kept, "t7"]
-    assert selection.added == ["t7"]
 
 
-async def test_a_registry_at_the_cap_adds_nothing(capped: Settings) -> None:
-    selector = _selector(FakeManager(FakeIndexSession(["t5"]), memory_tools=[]), capped)
-    schemas = _schemas(REGISTRY[:7])
-
-    selection = await selector.select(schemas, "hello")
-
-    assert selection.tools is schemas  # precondition: not applying
-    assert selection.added == []
-
-
-async def test_a_reselect_past_the_cap_adds_what_the_kept_list_lacked(capped: Settings) -> None:
+async def test_a_list_that_would_pass_the_cap_is_selected_afresh(capped: Settings) -> None:
     selector = _selector(FakeManager(FakeIndexSession(["t9", "t10", "t11"]), memory_tools=[]), capped)
     kept = ["t0", "t1", "t2", "t3", "t4", "t5"]  # six kept, three more would make nine, past seven
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
 
-    assert _names(selection.tools) == ["t0", "t9", "t10", "t11"]  # precondition: selected afresh, not appended
-    assert selection.added == ["t9", "t10", "t11"]  # t0 was kept; t1-t5 are dropped and listed nowhere
+    assert _names(selection.tools) == ["t0", "t9", "t10", "t11"]  # t1-t5 are dropped
 
 
-async def test_kept_tools_that_are_gone_are_neither_kept_nor_added(capped: Settings) -> None:
+async def test_kept_tools_that_are_gone_are_not_kept(capped: Settings) -> None:
     selector = _selector(FakeManager(FakeIndexSession(["t9"]), memory_tools=[]), capped)
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=["t3", "slack__gone"])
 
     assert _names(selection.tools) == ["t3", "t9"]
-    assert selection.added == ["t9"]
     fresh = await selector.select(_schemas(REGISTRY), "hello", kept=["slack__gone"])  # nothing left: fresh
-    assert fresh.added == _names(fresh.tools)
-    assert "slack__gone" not in fresh.added
+    assert "slack__gone" not in _names(fresh.tools)
 
 
 # ── The head: default, memory and recent tools ───────────────────────────────

@@ -2136,7 +2136,7 @@ class _RecordingSelector(ToolSelector):
         self.calls.append((query, list(recent_tool_names)))
         keep = self.keeps[min(len(self.calls), len(self.keeps)) - 1]
         tools = [s for s in schemas if s["name"] in keep]
-        return Selection(tools, [s["name"] for s in tools])
+        return Selection(tools)
 
 
 def _phone_and_google_registry(skill_text: str = "skill") -> ToolRegistry:

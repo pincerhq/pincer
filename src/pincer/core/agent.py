@@ -2475,7 +2475,7 @@ class Agent:
         plus the assistant message it answers (see ``_selection_query``).
         """
         if self.tool_selector is None or not schemas:
-            return Selection(schemas, [])
+            return Selection(schemas)
         recent = [tc.name for msg in (history or [])[-_RECENT_TOOL_MESSAGES:] for tc in msg.tool_calls]
         if query is None:
             query = _selection_query(text, history)

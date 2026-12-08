@@ -1679,12 +1679,13 @@ async def warm_selection(
         return SelectionCheck(True, True, len(kept), (), True, f"turn 1's list holds {len(kept)} tools")
     later = await selector.select(schemas, topic_prompt, kept=kept)
     offered = [t["name"] for t in later.tools]
+    added = [name for name in offered if name not in kept]
     found = any(name.startswith(expected_prefix) for name in offered)
     detail = (
-        f"turn 1's list holds {len(kept)} tools; turn 3 appends {len(later.added)}: {', '.join(later.added) or '-'}; "
+        f"turn 1's list holds {len(kept)} tools; turn 3 appends {len(added)}: {', '.join(added) or '-'}; "
         f"{'a tool starting' if found else 'no tool starting'} {expected_prefix!r} is offered"
     )
-    return SelectionCheck(True, True, len(kept), tuple(later.added), found, detail)
+    return SelectionCheck(True, True, len(kept), tuple(added), found, detail)
 
 
 async def _canned_execute(name: str, arguments: dict[str, Any], context: dict[str, Any] | None = None) -> str:

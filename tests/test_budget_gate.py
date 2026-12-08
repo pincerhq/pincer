@@ -1156,7 +1156,7 @@ class _RecordingSelector:
 
     async def select(self, schemas: list[dict[str, Any]], query: str, *args: Any, **kwargs: Any) -> Any:
         self.calls.append(query)
-        return Selection(schemas, [])
+        return Selection(schemas)
 
 
 @pytest.mark.parametrize("budget", ["reached", "unreadable"])

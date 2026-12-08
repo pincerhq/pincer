@@ -616,7 +616,7 @@ class _Selector(ToolSelector):
         self.calls += 1
         keep = self.keeps[min(self.calls, len(self.keeps)) - 1]
         tools = [s for s in schemas if s["name"] in keep]
-        return Selection(tools, [s["name"] for s in tools])
+        return Selection(tools)
 
 
 def _skill_tools() -> _Tools:

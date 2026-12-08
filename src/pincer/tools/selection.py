@@ -24,8 +24,7 @@ they need at the end (the head tools above that are missing, then the top
 ``headroom`` ranked matches), so the tools already sent stay a cached prefix. Only
 a list that would pass the max is selected afresh (issue #357, Q21).
 
-``select`` returns a ``Selection``: the turn's whole list and the names in it that
-the conversation's kept list did not have.
+``select`` returns a ``Selection``: the turn's whole list.
 
 The index syncs in the background, so a cold start (model download, first
 embedding of every tool) never blocks a turn: until it is ready, and whenever
@@ -85,11 +84,9 @@ def _index_version(schemas: list[dict[str, Any]]) -> str:
 
 @dataclass(frozen=True)
 class Selection:
-    """A turn's tools: the whole list in sent order, and the names in it that were not in the `kept` list
-    the turn started from (all of them for a fresh list, only the appended tail for an append)."""
+    """A turn's tools: the whole list, in sent order."""
 
     tools: list[dict[str, Any]]
-    added: list[str]
 
 
 def _grown(
@@ -145,7 +142,7 @@ class ToolSelector:
         tools are selected fresh, filling to max - headroom in registry order (issue #357, Q21)."""
         limit = self._settings.tool_selection_max
         if not self.applies(schemas):
-            return Selection(schemas, [])
+            return Selection(schemas)
 
         registered = {s["name"] for s in schemas}
         head = self._fit_head(self._head(schemas, recent_tool_names))
@@ -184,8 +181,7 @@ class ToolSelector:
             self._last_fallback = None
         else:
             self._log_fallback(fallback, [s["name"] for s in schemas if s["name"] not in chosen], len(schemas))
-        previous = set(kept)
-        return Selection(selected, [s["name"] for s in selected if s["name"] not in previous])
+        return Selection(selected)
 
     # ── Selection ─────────────────────────────────────────
 
