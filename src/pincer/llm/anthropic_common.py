@@ -634,19 +634,21 @@ def _tag_last(converted: list[dict[str, Any]], surfaced: list[str]) -> None:
 
 def _place_additions(messages: list[dict[str, Any]], deferrable: frozenset[str] | None) -> list[dict[str, Any]]:
     """The validated messages without their tags, each run of user messages followed by one system message that
-    surfaces what the run's messages recorded (`_addition_message`).
+    surfaces what the run's messages recorded (`_addition_message`), less what an earlier one already surfaced.
 
     The validator has merged every run by now, so a system message lands only where an assistant message or
     the end of the request comes next, which is the one place the API takes it. A tag on a message that goes
     out as an assistant (a compaction block) is dropped: a system message after it would face a user turn."""
     placed: list[dict[str, Any]] = []
+    seen: set[str] = set()  # a tool is surfaced once in the whole request, where the model first reads it
     for message in messages:
-        names = message.get(_SURFACED, [])
+        names = [name for name in message.get(_SURFACED, []) if name not in seen]
         if _SURFACED in message:
             message = {key: value for key, value in message.items() if key != _SURFACED}
         placed.append(message)
         if deferrable is not None and message["role"] == "user" and (surfaced := _addition_message(names, deferrable)):
             placed.append(surfaced)
+            seen.update(block["tool"]["name"] for block in surfaced["content"])
     return placed
 
 

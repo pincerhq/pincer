@@ -493,6 +493,18 @@ def test_a_system_message_is_only_ever_followed_by_an_assistant_or_nothing(setti
     assert "_surfaced" not in json.dumps(out)
 
 
+def test_a_tool_is_surfaced_once_in_the_whole_request_not_once_per_message(settings):
+    provider = AnthropicCompatibleProvider(settings, "anthropic")
+    deferrable = frozenset({"t5", "t6", "t7", "t8"})
+    history = [user("a", "t5", "t6"), _reply(), user("b", "t5", "t8"), _reply(), user("c", "t5", "t6")]
+
+    out = provider._convert_messages(history, SONNET, deferrable)
+
+    # the second message names t5 again and adds t8; the third names only tools already surfaced
+    assert [m for m in out if m["role"] == "system"] == [addition("t5", "t6"), addition("t8")]
+    assert roles({"messages": out}) == ["user", "system", "assistant", "user", "system", "assistant", "user"]
+
+
 @pytest.mark.parametrize("deferrable", [frozenset({"t5"}), None], ids=["deferred", "list mode"])
 def test_no_caller_of_the_converter_ever_sees_the_private_tag(settings, deferrable):
     provider = AnthropicCompatibleProvider(settings, "anthropic")
