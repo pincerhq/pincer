@@ -210,6 +210,29 @@ Always on, without setting anything:
   without Telegram, WhatsApp or Teams, tools that need approval ran without
   asking.
 
+#### BREAKING: `openai` 3.x SDK: OS trust store, shorter error messages, `OPENAI_CUSTOM_HEADERS`
+
+- Pincer now runs on `openai` 3.65 (was 2.32), for Chat Completions, the Responses API, `/responses/compact`
+  and voice transcription. Its HTTP layer is `httpx2`, which no longer installs `httpx` (Pincer declares it
+  itself) and checks TLS certificates against the operating system's trust store, not `certifi`. A minimal
+  image needs `ca-certificates` (the project's `Dockerfile` installs it); behind a TLS-inspecting proxy or with
+  a private CA, install the CA in the system store or set `SSL_CERT_FILE` / `SSL_CERT_DIR`.
+- The SDK's error message now holds only the server's `error.message`, and a bare `Error code: 422` when the body
+  has none (a `detail`, a string `error`, plain text). Pincer adds the body (or its `code`) back to the error
+  text of an HTTP error, because the agent recognises a history that is too long from that text; without this
+  the history-shrink retry silently stopped for gateways that answer in those shapes.
+- The environment variable `OPENAI_CUSTOM_HEADERS` is now read by the SDK, and an `Authorization` line in it
+  replaced the key Pincer passed. Pincer sends its configured key (and for transcription too) whatever the
+  variable holds; its other headers are still sent. `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID` are read as before.
+- Chat Completions request bodies list `model` (and `stream`) first; the content is unchanged.
+- The SDK honours a `Retry-After` of up to two minutes (60 seconds before) and does not retry above that, so a
+  rate-limited request may wait longer inside the SDK before Pincer's own handling.
+- A transport exception that is not an `httpx2` error (an `OSError` from a custom transport, say) no longer
+  becomes `APIConnectionError`, so it is not turned into a failover; ordinary network failures are unchanged.
+- Known gap: OpenAI may report cache writes split by lifetime (30 minutes, 12 hours); Pincer still records every
+  write as a 5-minute write and prices it so.
+- Not yet verified against the live API; the live smoke check runs before this release is merged.
+
 #### BREAKING: `anthropic` 2.x SDK: no temperature on Claude, keys sent as a bearer token
 
 - Pincer now runs on `anthropic` 2.17 (was 0.97). Its HTTP layer is `httpx2` and it
