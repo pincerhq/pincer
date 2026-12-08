@@ -63,6 +63,31 @@ def serve_anthropic(
     provider._set_client(AsyncAnthropic(api_key="sk-ant-test", http_client=httpx2.AsyncClient(transport=transport)))
 
 
+def marker_lifetimes(request: dict[str, Any]) -> list[int]:
+    """The lifetime in seconds of every cache breakpoint of a request body, in the order the API renders it: the
+    tools, the system prompt, the messages, then the top-level automatic breakpoint (placed after the last
+    message). A breakpoint that names no `ttl` is the 5-minute kind."""
+
+    def seconds(marker: dict[str, Any]) -> int:
+        return 3600 if marker.get("ttl") == "1h" else 300
+
+    def marked(blocks: Any) -> list[int]:
+        found: list[int] = []
+        for block in blocks if isinstance(blocks, list) else []:
+            if isinstance(block, dict):
+                if "cache_control" in block:
+                    found.append(seconds(block["cache_control"]))
+                found.extend(marked(block.get("content")))
+        return found
+
+    found = marked(request.get("tools")) + marked(request.get("system"))
+    for message in request.get("messages", []):
+        found.extend(marked(message.get("content")))
+    if "cache_control" in request:
+        found.append(seconds(request["cache_control"]))
+    return found
+
+
 def thinking(text: str, signature: str) -> dict[str, Any]:
     return {"type": "thinking", "thinking": text, "signature": signature}
 

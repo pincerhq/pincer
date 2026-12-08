@@ -1,5 +1,5 @@
-"""Anthropic prompt caching: tools and system for 1 hour, the conversation automatically for 5 minutes
-(issue #357 slice 10, owner ruling Q17)."""
+"""Anthropic prompt caching: tools and system for `prompt_cache_ttl` (5 minutes by default, 1 hour on request),
+the conversation automatically for 5 minutes (issue #357 slice 10; the default is owner ruling D9)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from anthropic_sse import ScriptedAnthropic, text, tool_use
+from anthropic_sse import ScriptedAnthropic, marker_lifetimes, text, tool_use
 
 from pincer.config.pricing import load_price_table
 from pincer.core.agent import Agent, StreamEventType
@@ -65,16 +65,16 @@ async def agent_llm(settings, session_manager, cost_tracker):
     return build
 
 
-async def test_a_chat_request_caches_tools_and_system_for_an_hour_and_the_conversation_automatically(agent_llm):
+async def test_a_chat_request_caches_tools_system_and_the_conversation_for_five_minutes_by_default(agent_llm):
     llm, make_agent = agent_llm([([text("Hi")], "end_turn")])
     async with llm:
         await make_agent().handle_message("user1", "test", "hello", memory=False)
 
     [request] = llm.requests
-    assert [t.get("cache_control") for t in request["tools"]] == [None, _ONE_HOUR]
+    assert [t.get("cache_control") for t in request["tools"]] == [None, _AUTOMATIC]
     [system] = request["system"]
     assert system["type"] == "text"
-    assert system["cache_control"] == _ONE_HOUR
+    assert system["cache_control"] == _AUTOMATIC
     assert system["text"].strip()
     assert request["cache_control"] == _AUTOMATIC
     assert _markers(request["messages"]) == 0
@@ -131,8 +131,8 @@ async def test_a_streamed_request_with_tools_carries_the_same_breakpoints(settin
 
     assert events[-1].response is not None
     [request] = llm.requests
-    assert [t.get("cache_control") for t in request["tools"]] == [None, _ONE_HOUR]
-    assert request["system"] == [{"type": "text", "text": "You are Pincer.", "cache_control": _ONE_HOUR}]
+    assert [t.get("cache_control") for t in request["tools"]] == [None, _AUTOMATIC]
+    assert request["system"] == [{"type": "text", "text": "You are Pincer.", "cache_control": _AUTOMATIC}]
     assert request["cache_control"] == _AUTOMATIC
     assert request["messages"] == [{"role": "user", "content": "hello"}]
     assert _TOOLS[-1].get("cache_control") is None  # the caller's schemas are never changed
@@ -284,14 +284,37 @@ async def _sent(settings, ttl: str | None, method: str = "complete") -> str:
     return raw
 
 
-async def test_the_default_ttl_and_an_explicit_one_hour_send_the_same_bytes(settings):
+async def test_the_default_ttl_and_an_explicit_five_minutes_send_the_same_bytes(settings):
     default = await _sent(settings, None)
-    explicit = await _sent(settings, "1h")
+    explicit = await _sent(settings, "5m")
 
     request = json.loads(explicit)
-    assert request["tools"][-1]["cache_control"] == _ONE_HOUR  # precondition: the longer kind is on the wire
-    assert request["system"][0]["cache_control"] == _ONE_HOUR
+    assert request["tools"][-1]["cache_control"] == _AUTOMATIC  # precondition: the setting's kind is on the wire
+    assert request["system"][0]["cache_control"] == _AUTOMATIC
+    assert '"ttl"' not in explicit
     assert default == explicit
+
+
+async def test_a_one_hour_ttl_puts_the_one_hour_kind_on_the_tools_and_the_system_prompt(settings):
+    """What the default sent before D9, byte for byte: the breakpoint names its hour."""
+    raw = await _sent(settings, "1h")
+
+    request = json.loads(raw)
+    assert _markers(request) == 3  # precondition: both explicit breakpoints and the conversation's are placed
+    assert [t.get("cache_control") for t in request["tools"]] == [None, _ONE_HOUR]
+    assert request["system"][0]["cache_control"] == _ONE_HOUR
+    assert request["cache_control"] == _AUTOMATIC
+    assert raw.count('"ttl":"1h"') + raw.count('"ttl": "1h"') == 2  # the tools' and the system prompt's, no other
+
+
+@pytest.mark.parametrize("ttl", ["5m", "1h"])
+async def test_a_one_hour_breakpoint_never_comes_after_a_five_minute_one(settings, ttl):
+    """The API requires longer lifetimes first, in the order it renders: tools, system, then the messages."""
+    request = json.loads(await _sent(settings, ttl))
+
+    lifetimes = marker_lifetimes(request)
+    assert len(lifetimes) == 3  # precondition: the tools, the system prompt and the conversation are all marked
+    assert lifetimes == sorted(lifetimes, reverse=True)
 
 
 @pytest.mark.parametrize("method", ["complete", "stream_turn"])
@@ -373,3 +396,18 @@ async def test_a_five_minute_write_is_stored_and_priced_at_the_five_minute_rate(
     )
     assert row.cost_usd == pytest.approx(cost / 1e6)
     assert response.cost_usd == pytest.approx(cost / 1e6)
+
+
+async def test_the_default_request_carries_the_five_minute_kind_without_a_ttl(agent_llm):
+    """D9: with no setting the tools and system breakpoints are the API's default kind, no `ttl` key."""
+    llm, make_agent = agent_llm([([text("Hi")], "end_turn")])
+    async with llm:
+        await make_agent().handle_message("user1", "test", "hello", memory=False)
+
+    [raw] = llm.raw_requests
+    request = json.loads(raw)
+    assert _markers(request) == 3  # precondition: the tools, the system prompt and the conversation are all marked
+    assert [t.get("cache_control") for t in request["tools"]] == [None, _AUTOMATIC]
+    assert request["system"][0]["cache_control"] == _AUTOMATIC
+    assert request["cache_control"] == _AUTOMATIC
+    assert '"ttl"' not in raw

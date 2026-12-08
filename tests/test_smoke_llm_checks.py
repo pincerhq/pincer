@@ -386,7 +386,8 @@ def test_cache_reads_reported_for_two_turns_with_the_thinking_kept(smoke, capsys
     assert len(requests) == 3
     for body in requests:
         assert len(body["tools"]) == 2
-        assert body["tools"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}  # production's breakpoints
+        # production's breakpoints, the 5-minute kind by default
+        assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
         assert body["cache_control"] == {"type": "ephemeral"}
 
     def thinking_count(body: dict[str, Any]) -> int:

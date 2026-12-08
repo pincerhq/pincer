@@ -56,9 +56,9 @@ logger = logging.getLogger(__name__)
 
 # Content block types that carry a response's thinking
 _THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
-# Prompt cache breakpoints (owner ruling Q17): tools and system live for an hour by default, so messages
-# minutes apart reuse them; the conversation uses top-level automatic caching (5 minutes). The tools and system
-# lifetime is the `prompt_cache_ttl` setting: the API's default kind is 5 minutes, "1h" names the longer one
+# Prompt cache breakpoints: the conversation uses top-level automatic caching (5 minutes). The tools and system
+# lifetime is the `prompt_cache_ttl` setting (owner ruling D9: 5 minutes by default, the API's default kind, which
+# carries no `ttl`; "1h" names the longer one, so messages up to an hour apart reuse the prefix)
 _ONE_HOUR: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
 _AUTOMATIC: dict[str, str] = {"type": "ephemeral"}
 _BREAKPOINTS: dict[str, dict[str, str]] = {"5m": _AUTOMATIC, "1h": _ONE_HOUR}
@@ -150,11 +150,12 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         prefix is sent again on every request. One-shot calls (summaries, extractions) send no
         tools, and caching their prompt would only pay the write premium for nothing read back.
         Three breakpoints, in TTL order: the last tool and the end of the system prompt for the
-        `prompt_cache_ttl` (an hour by default), then the conversation through top-level automatic
-        caching (5 minutes). Messages are never marked, so stored history is sent unchanged. The API
-        answers 400 to a breakpoint on a deferred tool, so it goes on the last tool that is not deferred
-        (the last tool, in list mode, where none is); with every tool deferred the tools carry none, and
-        the system prompt's breakpoint covers them.
+        `prompt_cache_ttl` (5 minutes by default), then the conversation through top-level automatic
+        caching (5 minutes); a 1-hour breakpoint thus always comes before a 5-minute one, as the API requires.
+        Messages are never marked, so stored history is sent unchanged. The API answers 400 to a breakpoint
+        on a deferred tool, so it goes on the last tool that is not deferred (the last tool, in list mode,
+        where none is); with every tool deferred the tools carry none, and the system prompt's breakpoint
+        covers them.
         """
         kwargs: dict[str, Any] = {}
         cache = bool(tools) and getattr(self._settings, "prompt_cache_tools", True)

@@ -99,6 +99,10 @@ def deferred_settings(settings):
             "memory_mcp_server": "memory",
             "reasoning_effort": "medium",
             "thinking": "adaptive",
+            # The tests below price requests and pin markers as 1-hour writes (the probe's worst-case arithmetic,
+            # the layout's markers, the recorded meta); the 5-minute default of the setting is pinned in
+            # test_anthropic_caching.py
+            "prompt_cache_ttl": "1h",
         }
     )
 

@@ -226,13 +226,11 @@ async def test_complete_passes_system_and_tools(anthropic_settings):
         )
 
     kwargs = mock_client.messages.stream.call_args.kwargs
-    # tools and system pass through with their 1-hour cache breakpoints (issue #357 slice 10)
-    assert kwargs["system"] == [
-        {"type": "text", "text": "be nice", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
-    ]
+    # tools and system pass through with their cache breakpoints, the 5-minute kind by default (issue #357, D9)
+    assert kwargs["system"] == [{"type": "text", "text": "be nice", "cache_control": {"type": "ephemeral"}}]
     sent = kwargs["tools"]
     assert [{k: v for k, v in t_.items() if k != "cache_control"} for t_ in sent] == tools
-    assert sent[-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert sent[-1]["cache_control"] == {"type": "ephemeral"}
 
 
 @pytest.mark.asyncio

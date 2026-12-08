@@ -194,13 +194,14 @@ class LLMSettings(BaseModel):
     prompt_cache_tools: bool = Field(
         default=True,
         description="Anthropic prompt caching on requests with tools: the tools and the system prompt for "
-        "1 hour, the conversation automatically for 5 minutes (issue #357). False sends no cache breakpoint.",
+        "`prompt_cache_ttl` (5 minutes by default), the conversation automatically for 5 minutes (issue #357). "
+        "False sends no cache breakpoint.",
     )
     prompt_cache_ttl: PromptCacheTTL = Field(
-        default="1h",
-        description="Lifetime of the Anthropic cache breakpoints on the tools and the system prompt: '1h' (writes "
-        "cost 2x the input price) or '5m' (1.25x). The conversation's automatic breakpoint is always 5 minutes. "
-        "No effect on OpenAI-wire endpoints",
+        default="5m",
+        description="Lifetime of the Anthropic cache breakpoints on the tools and the system prompt: '5m' (the "
+        "default; writes cost 1.25x the input price) or '1h' (2x, the prefix stays cached through an hour of "
+        "silence). The conversation's automatic breakpoint is always 5 minutes. No effect on OpenAI-wire endpoints",
     )
     max_tokens: int = Field(default=8192, ge=1, le=128000)
     temperature: float = Field(

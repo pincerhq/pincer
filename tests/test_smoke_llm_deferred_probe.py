@@ -318,8 +318,8 @@ async def test_the_tools_breakpoint_sits_on_the_last_tool_which_is_a_core_one_as
     assert marked == [_SCHEMAS[-1]["name"]]  # exactly one breakpoint, on the last declared tool
     assert _SCHEMAS[-1]["name"] in _CORE  # precondition: that tool is core, so it is declared in full
     assert "defer_loading" not in b1["tools"][-1]  # the API refuses a breakpoint on a deferred tool
-    assert b1["tools"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
-    assert b1["system"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert b1["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert b1["system"][-1]["cache_control"] == {"type": "ephemeral"}
     step = run.probe.step("b1")
     assert (step.cache_control_on, step.cache_control_deferred) == (_SCHEMAS[-1]["name"], False)
 
@@ -1287,7 +1287,7 @@ def test_the_saved_json_keeps_the_raw_usage_the_drops_the_layout_and_the_block_s
     shapes = document["shapes"]
     assert shapes["tool_addition_message"] == smoke.tool_addition([_WEATHER])
     assert shapes["deferred_tool"]["defer_loading"] is True and "description" in shapes["deferred_tool"]
-    assert shapes["tool_with_breakpoint"]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert shapes["tool_with_breakpoint"]["cache_control"] == {"type": "ephemeral"}
     assert shapes["thinking"] == {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
     assert smoke.PROBE_BETA in shapes["betas"] and smoke.BINDING_BETA in shapes["betas"]
     assert document["headers"] == {

@@ -13,7 +13,7 @@ import logging
 from typing import Any
 
 import pytest
-from anthropic_sse import Reject, ScriptedAnthropic, text
+from anthropic_sse import Reject, ScriptedAnthropic, marker_lifetimes, text
 from openai_wire import ScriptedOpenAI, chat_completions_settings
 
 from pincer.exceptions import LLMError
@@ -37,7 +37,7 @@ REGISTRY = [{"name": n, "description": f"{n} tool", "input_schema": {"type": "ob
 CORE = frozenset({DEFAULT_TOOL, MEMORY_TOOL})
 PLAN = ToolPlan(registry=REGISTRY, core=CORE)
 KEPT = [s for s in REGISTRY if s["name"] in {DEFAULT_TOOL, "t5", "t6", MEMORY_TOOL}]  # a conversation's list
-ONE_HOUR = {"type": "ephemeral", "ttl": "1h"}
+FIVE_MINUTES = {"type": "ephemeral"}  # the breakpoint kind of the default `prompt_cache_ttl`
 BETA = "inline-tools-2026-09-15"
 
 
@@ -109,7 +109,7 @@ async def test_the_declared_tools_are_the_same_bytes_on_every_request_whatever_w
     ]  # the earlier addition is sent again in place
 
 
-async def test_the_one_hour_breakpoint_sits_on_the_last_tool_that_is_not_deferred(settings):
+async def test_the_tools_breakpoint_sits_on_the_last_tool_that_is_not_deferred(settings):
     llm = await ask(settings, [user("alpha", "t5")])
 
     [request] = llm.requests
@@ -117,9 +117,22 @@ async def test_the_one_hour_breakpoint_sits_on_the_last_tool_that_is_not_deferre
     assert request["tools"][-1].get("defer_loading")  # precondition: the registry ends on a deferred tool
     marked = [t["name"] for t in request["tools"] if "cache_control" in t]
     assert marked == [MEMORY_TOOL]  # the API answers 400 to a breakpoint on a deferred tool
-    assert next(t for t in request["tools"] if t["name"] == MEMORY_TOOL)["cache_control"] == ONE_HOUR
-    assert request["system"][0]["cache_control"] == ONE_HOUR
+    assert next(t for t in request["tools"] if t["name"] == MEMORY_TOOL)["cache_control"] == FIVE_MINUTES
+    assert request["system"][0]["cache_control"] == FIVE_MINUTES
     assert request["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.parametrize("ttl", ["5m", "1h"])
+async def test_a_one_hour_breakpoint_never_comes_after_a_five_minute_one_in_deferred_mode(settings, ttl):
+    """The API renders the tools, the system prompt, then the messages (additions included), and wants the longer
+    lifetimes first."""
+    llm = await ask(settings.model_copy(update={"prompt_cache_ttl": ttl}), [user("alpha", "t5")])
+
+    [request] = llm.requests
+    assert [m["role"] for m in request["messages"]] == ["user", "system"]  # precondition: an addition is sent
+    lifetimes = marker_lifetimes(request)
+    assert len(lifetimes) == 3  # precondition: the last non-deferred tool, the system prompt, the conversation
+    assert lifetimes == sorted(lifetimes, reverse=True)
 
 
 async def test_a_plan_with_no_core_tool_puts_no_breakpoint_on_the_tools_and_keeps_the_others(settings):
@@ -128,7 +141,7 @@ async def test_a_plan_with_no_core_tool_puts_no_breakpoint_on_the_tools_and_keep
     [request] = llm.requests
     assert all(t.get("defer_loading") for t in request["tools"])  # precondition: nothing is declared normally
     assert not any("cache_control" in t for t in request["tools"])
-    assert request["system"][0]["cache_control"] == ONE_HOUR
+    assert request["system"][0]["cache_control"] == FIVE_MINUTES
     assert request["cache_control"] == {"type": "ephemeral"}
 
 
