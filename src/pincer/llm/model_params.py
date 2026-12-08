@@ -203,6 +203,14 @@ _CLAUDE_DISABLED_FORMS: dict[tuple[str, int, int], dict[str, str]] = {
     ("opus", 5, 0): {"type": "disabled"},
 }
 
+# The Claude models that take mid-conversation tool changes (`defer_loading` and `tool_addition`, the beta
+# `inline-tools-2026-09-15`): Sonnet 5.5, the one model measured live (slice 2 of the deferred-tools initiative).
+# The documentation also names Opus 4.8, Opus 5 and 5.5, Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2 and
+# Haiku 5.5 (not Sonnet 5): documented, not measured, so not enabled. A rejection switches the feature off per
+# endpoint, which would turn it off for the measured model on that endpoint too. An allow-list, like
+# `thinking_is_bound`: a model released later is on the restrictive side.
+_TOOL_CHANGES_MODELS = frozenset({("sonnet", 5, 5)})
+
 
 def model_max_output_tokens(model: str) -> int | None:
     """The model's own limit on `max_tokens` (its synchronous output limit), or None when
@@ -431,15 +439,6 @@ def thinking_is_bound(model: str, params: ReasoningParams) -> bool:
     if rule is None or not (rule.adaptive and rule.thinks_by_default):
         return False
     return model_thinks(ReasoningWire.ANTHROPIC, model, params) is True
-
-
-# The Claude models that take mid-conversation tool changes (`defer_loading` and `tool_addition`, the beta
-# `inline-tools-2026-09-15`): Sonnet 5.5, the one model measured live (slice 2 of the deferred-tools initiative).
-# The documentation also names Opus 4.8, Opus 5 and 5.5, Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2 and
-# Haiku 5.5 (not Sonnet 5): documented, not measured, so not enabled. A rejection switches the feature off per
-# endpoint, which would turn it off for the measured model on that endpoint too. An allow-list, like
-# `thinking_is_bound`: a model released later is on the restrictive side.
-_TOOL_CHANGES_MODELS = frozenset({("sonnet", 5, 5)})
 
 
 def takes_tool_changes(model: str) -> bool:
