@@ -129,6 +129,17 @@ async def test_start_sync_warms_the_index_on_an_anthropic_only_deployment(settin
     assert session.count("tool_index_sync") == 1
 
 
+async def test_start_sync_leaves_the_index_alone_for_a_registry_at_the_cap(settings: Settings) -> None:
+    session = FakeIndexSession(["filler_150"])
+    selector = _selector(FakeManager(session), settings)
+    schemas = _schemas([f"t{i}" for i in range(settings.tool_selection_max)])  # nothing to trim
+
+    selector.start_sync(schemas)
+    await asyncio.sleep(0)
+
+    assert session.calls == []
+
+
 async def test_an_openai_failover_selects_what_an_anthropic_only_deployment_selects(settings: Settings) -> None:
     settings = settings.model_copy(update={"tool_selection_max": 127, "tool_selection_headroom": 27})
     failover = settings.model_copy(update={"fallback_providers": ["openai"]})

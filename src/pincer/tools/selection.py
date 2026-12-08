@@ -126,7 +126,7 @@ class ToolSelector:
 
     def start_sync(self, schemas: list[dict[str, Any]]) -> None:
         """Warm the index up in the background (no-op when selection doesn't apply or without a server)."""
-        if self._mcp_manager is not None and len(schemas) > self._settings.tool_selection_max:
+        if self._mcp_manager is not None and self.applies(schemas):
             self._ensure_sync_task(_index_version(schemas), schemas)
 
     async def select(
