@@ -780,11 +780,29 @@ async def check_signature_tamper(t: VoiceTarget) -> Outcome:
     return await _expect_400(t, messages, "tampered signature")
 
 
+@contextmanager
+def strict_thinking_binding(provider: BaseLLMProvider) -> Iterator[None]:
+    """Send `prefix_mismatch_behavior: "error"` instead of Pincer's default `drop_block` while the block runs: under
+    drop_block the API drops a thinking block that no longer fits its history and accepts the request, by design, so
+    a check that needs the refusal asks for it. Only a real Anthropic-wire provider has the setting."""
+    if not isinstance(provider, AnthropicCompatibleProvider):
+        yield
+        return
+    original = provider._settings
+    provider._settings = original.model_copy(update={"strict_thinking_binding": True})
+    try:
+        yield
+    finally:
+        provider._settings = original
+
+
 async def check_edited_history(t: VoiceTarget) -> Outcome:
-    """Q2c: a thinking block is valid only while everything before it is unchanged."""
+    """Q2c: a thinking block is valid only while everything before it is unchanged. The first request and the control
+    are Pincer's own (drop_block); only the edited request asks the API to refuse a mismatch."""
     messages, _ = await _tool_step(t)
     messages[0] = LLMMessage(role=MessageRole.USER, content=messages[0].content + " Keep it short.")
-    return await _expect_400(t, messages, "edited history")
+    with strict_thinking_binding(t.provider):
+        return await _expect_400(t, messages, "edited history")
 
 
 async def check_changed_tools_continuation(t: VoiceTarget) -> Outcome:
@@ -2447,9 +2465,10 @@ def pair_verdict(pair: CompactionPair) -> FinalVerdict:
               f"{pair.block_first}"),
         Check(
             "one addition",
-            len(pair.additions_after) == 1 and ours == set(pair.surfaced_before),
+            len(pair.additions_after) == 1 and set(pair.surfaced_before) <= ours,
             f"{len(pair.additions_after)} addition message(s) after the compaction naming {len(ours)} tools; "
-            f"{len(pair.surfaced_before)} were surfaced before it",
+            f"{len(ours & set(pair.surfaced_before))} of the {len(pair.surfaced_before)} surfaced before it are in it "
+            "(tools the new turn picked may be in it too)",
         ),
         Check(
             "next request accepted",

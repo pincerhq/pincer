@@ -303,6 +303,26 @@ def test_edited_history_rejected_with_400_passes(smoke, capsys):
     assert _assistant_blocks(edited)[0] == _assistant_blocks(control)[0]  # the thinking is unchanged
 
 
+def test_the_edited_history_request_asks_the_api_to_refuse_it_and_every_other_request_keeps_drop_block(smoke, capsys):
+    """Pincer's default drop_block binding makes the API drop a block that no longer fits and accept the request, so
+    the check asks for "error" itself, for its edited request only: its first request and control are Pincer's."""
+    code, build = _run(smoke, ["--check", "edited-history"], {_VOICE: [_STEP1, _ANSWER, _STEP1, 400]})
+
+    assert code == 0, capsys.readouterr().out
+    modes = [r["thinking"]["block_binding"]["prefix_mismatch_behavior"] for r in build.requests()]
+    assert modes == ["drop_block", "drop_block", "drop_block", "error"]  # step 1, the control's two steps, the edit
+
+
+def test_the_strict_binding_of_the_edited_history_check_does_not_outlive_it(smoke, capsys):
+    code, build = _run(smoke, ["--check", "edited-history", "--check", "changed-tools-continuation"], {
+        _VOICE: [_STEP1, _ANSWER, _STEP1, 400, _STEP1, _ANSWER]
+    })  # fmt: skip
+
+    assert code == 0, capsys.readouterr().out
+    after = build.requests()[-1]  # a later check on the same provider
+    assert after["thinking"]["block_binding"]["prefix_mismatch_behavior"] == "drop_block"
+
+
 def test_edited_history_accepted_fails(smoke, capsys):
     code, _ = _run(smoke, ["--check", "edited-history"], {_VOICE: [_STEP1, _ANSWER, _STEP1, _ANSWER]})
 

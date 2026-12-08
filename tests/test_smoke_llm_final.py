@@ -1971,3 +1971,25 @@ async def test_the_gate_uses_the_5_minute_write_rate_when_the_cache_lifetime_is_
 
     assert len(llm.requests) == 1  # A went out; B (the spend so far plus its worst case) did not
     assert "worst case $0.0333" in probe.refused
+
+
+def test_one_addition_after_the_compaction_may_name_new_tools_beside_every_tool_surfaced_before(smoke):
+    """The turn after a compaction ranks tools of its own: they go in the same one message, beside the whole earlier
+    list (R3 measured 19 earlier tools and 6 new ones in one addition, which the API accepted)."""
+    surfaced = ("t5", "t6", WEATHER)
+    ok = smoke.CompactionPair(
+        block_first=True, surfaced_before=surfaced, additions_after=((*surfaced, "t8", "t9"),), accepted=True
+    )
+    two = smoke.CompactionPair(
+        block_first=True, surfaced_before=surfaced, additions_after=(surfaced, ("t8",)), accepted=True
+    )
+    missing = smoke.CompactionPair(
+        block_first=True, surfaced_before=surfaced, additions_after=(("t5", "t6", "t8"),), accepted=True
+    )
+
+    one = {n: next(c for c in smoke.pair_verdict(p).checks if c.name == "one addition") for n, p in
+           (("ok", ok), ("two", two), ("missing", missing))}  # fmt: skip
+
+    assert one["ok"].passed is True and "naming 5 tools" in one["ok"].detail
+    assert one["two"].passed is False  # two messages are not one addition
+    assert one["missing"].passed is False and "2 of the 3" in one["missing"].detail
