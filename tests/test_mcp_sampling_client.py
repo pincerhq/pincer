@@ -230,6 +230,16 @@ async def test_a_request_with_tools_is_refused() -> None:
     assert backend.calls == []
 
 
+async def test_a_request_with_stop_sequences_is_refused() -> None:
+    """The providers can't stop at them, so the reply would run past the server's delimiter."""
+    backend = _Backend()
+    result = await _handler(backend).create_message(_CTX, _params(stop_sequences=["END"]))
+    assert isinstance(result, types.ErrorData)
+    assert result.code == types.INVALID_REQUEST
+    assert "stop sequences" in result.message
+    assert backend.calls == []
+
+
 @pytest.mark.parametrize(
     ("error", "message"),
     [

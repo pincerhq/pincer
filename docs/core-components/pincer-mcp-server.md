@@ -404,8 +404,9 @@ Disabled by default.
   with. `pincer run` and the embedded shell have no sampling LLM yet (#350), so
   servers connected there can't sample; enabling it logs a warning.
 - `model` always answers: a server's model preferences don't override it.
-- A refused request (sampling off, daily budget, unsupported content such as audio
-  or tools) comes back to the server as an MCP error, never as model text.
+- `budget_per_day` counts each call's priced cost, input and output tokens alike.
+- A refused request (sampling off, daily budget, unsupported content such as audio,
+  tools or stop sequences) comes back to the server as an MCP error, never as model text.
 
 ---
 

@@ -1361,9 +1361,11 @@ mounting a directory. Install the new `remote-skills` extra
   - The configured `model` always answers; a server's model preferences don't
     override it. The server's system prompt is sent as the system prompt, and
     the reply names the model that answered and why it stopped.
-  - Refused requests (sampling off, budget, unsupported content, tools) come
-    back to the server as an MCP error, and backend failures as an internal
-    error, never as model text.
+  - `budget_per_day` counts what each call cost, priced from its input and
+    output tokens, so a large prompt with a short reply can't spend past it.
+  - Refused requests (sampling off, budget, unsupported content, tools, stop
+    sequences) come back to the server as an MCP error, and backend failures as
+    an internal error, never as model text.
   - Behaviour change for code using `pincer.mcp`: `SamplingHandler.handle()` and
     `register_on()` and `PincerMCPServer(sampling_handler=...)` are removed;
     use `SamplingHandler.sample()` / `create_message()`. `LLMBackend.complete()`

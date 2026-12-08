@@ -120,6 +120,29 @@ async def test_sampling_tracks_spend():
     assert handler.budget_remaining < initial_budget
 
 
+async def test_the_backends_priced_cost_counts_against_the_budget():
+    """A large prompt with a one-word reply still spends what the call cost."""
+    backend = AsyncMock()
+    backend.complete = AsyncMock(return_value=SamplingReply("ok", cost_usd=0.6))
+    handler = SamplingHandler(llm_backend=backend, enabled=True, budget_per_day=1.0)
+
+    await handler.sample([{"role": "user", "content": "hi"}])
+    assert handler.budget_remaining == pytest.approx(0.4)
+    await handler.sample([{"role": "user", "content": "hi"}])
+    with pytest.raises(SamplingRefusedError, match="budget exhausted"):
+        await handler.sample([{"role": "user", "content": "hi"}])
+
+
+async def test_without_a_priced_cost_the_estimate_counts_the_prompt_too():
+    backend = AsyncMock()
+    backend.complete = AsyncMock(return_value=SamplingReply("ok"))
+    handler = SamplingHandler(llm_backend=backend, enabled=True, budget_per_day=100.0, cost_per_token=0.01)
+
+    await handler.sample([{"role": "user", "content": "x" * 4000}], system="y" * 400)
+
+    assert 100.0 - handler.budget_remaining >= (4000 + 400) / 4 * 0.01
+
+
 @pytest.mark.asyncio
 async def test_sampling_llm_error_is_a_failure_not_a_refusal():
     mock_backend = AsyncMock()
@@ -145,6 +168,16 @@ async def test_agent_llm_backend_complete():
     backend = AgentLLMBackend(llm_router=mock_router)
     result = await backend.complete([{"role": "user", "content": "hi"}])
     assert result.text == "agent response"
+
+
+async def test_agent_llm_backend_sends_the_system_prompt_first():
+    mock_router = AsyncMock()
+    mock_router.complete = AsyncMock(return_value="agent response")
+
+    await AgentLLMBackend(llm_router=mock_router).complete([{"role": "user", "content": "hi"}], system="Be brief.")
+
+    sent = mock_router.complete.call_args.args[0]
+    assert sent == [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]
 
 
 @pytest.mark.asyncio
@@ -374,18 +407,22 @@ async def test_a_client_asking_for_an_unpriced_model_gets_the_configured_one(
     )
 
 
-async def test_a_standalone_reply_names_the_model_sent_and_carries_the_system_prompt(
+async def test_a_standalone_reply_names_the_answering_model_and_carries_the_system_prompt(
     tmp_path, anthropic_api, use_settings
 ):  # type: ignore[no-untyped-def]
-    """The API's system prompt, not a user turn; the reply names the model actually sent (the
-    configured one, when the requested model is unpriced) and the stop reason in MCP's terms."""
-    use_settings(_settings(tmp_path))
+    """The API's system prompt, not a user turn. The reply names the model the API reports (the
+    fake stream says "claude-x"), the stop reason in MCP's terms, and the cost the log recorded,
+    priced from the input as well as the output."""
+    settings = use_settings(_settings(tmp_path))
     backend = await _shell("test-fixture-model")._build_llm_backend()
 
     reply = await backend.complete([{"role": "user", "content": "hi"}], model="claude-unpriced", system="Be brief.")
 
-    assert reply == SamplingReply("sampled", model="test-fixture-model", stop_reason="endTurn")
+    [(_, recorded)] = await _stored(settings)
+    assert recorded > 0
+    assert reply == SamplingReply("sampled", model="claude-x", stop_reason="endTurn", cost_usd=pytest.approx(recorded))
     [request] = anthropic_api.requests
+    assert request["model"] == "test-fixture-model"
     assert "Be brief." in str(request["system"])
     assert [m["role"] for m in request["messages"]] == ["user"]
 

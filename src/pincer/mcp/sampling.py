@@ -22,6 +22,7 @@ The SamplingHandler wraps a LLMBackend and enforces:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -79,11 +80,14 @@ class SamplingReply:
         model:       The model that answered; "" when the backend can't tell.
         stop_reason: Why generation stopped, in MCP's terms (`endTurn`, `maxTokens`, ...);
                      None when the backend can't tell.
+        cost_usd:    What the call cost, priced from its input and output usage; None when
+                     the backend can't price it (the handler then estimates it).
     """
 
     text: str
     model: str = ""
     stop_reason: str | None = None
+    cost_usd: float | None = None
 
 
 # ── LLM backend abstraction ────────────────────────────────────────────────────
@@ -214,7 +218,10 @@ class StandaloneLLMBackend(LLMBackend):
             pinned=True,
         )
         stop = _MCP_STOP_REASONS.get(response.stop_reason, response.stop_reason) or None
-        return SamplingReply(text=response.content, model=sent, stop_reason=stop)
+        # Priced as the cost log prices it: under the model sent, for the provider that served it
+        cost = self._prices.cost(response.provider or SAMPLING_PROVIDER, sent, response.usage)
+        # The model the API reports (a dated snapshot of an alias), else the one sent
+        return SamplingReply(text=response.content, model=response.model or sent, stop_reason=stop, cost_usd=cost)
 
 
 class MeteringUnavailableBackend(LLMBackend):
@@ -307,7 +314,8 @@ class SamplingHandler:
     before the LLM is called.
 
     Features:
-    - Daily budget enforcement (cost estimated by token count × rate)
+    - Daily budget enforcement: the backend's priced cost of each call, or a conservative
+      estimate over the whole request and reply (chars / 4 × `cost_per_token`) when it has none
     - Per-request max_tokens cap
     - Refusals reported to the server as MCP errors, never as model output
 
@@ -316,7 +324,7 @@ class SamplingHandler:
         enabled:         Whether to handle sampling requests (default False).
         budget_per_day:  Maximum USD spend per day (default 5.00).
         max_tokens:      Cap per-request token count (default 1024).
-        cost_per_token:  Estimated cost per output token in USD (default 0.000003).
+        cost_per_token:  Estimated USD per token, for backends that can't price a call (default 0.000003).
         default_model:   The model every request is sent to (`[mcp.server.sampling] model`).
     """
 
@@ -397,17 +405,17 @@ class SamplingHandler:
             logger.exception("Sampling request failed: %s", e)
             raise SamplingFailedError(f"[Sampling error: {type(e).__name__}: {e}]") from e
 
-        # Estimate cost by output length (chars / 4 ≈ tokens)
-        estimated_tokens = len(reply.text) / 4
-        estimated_cost = estimated_tokens * self._cost_per_token
-        self._budget.record(estimated_cost)
-        logger.debug(
-            "Sampling: ~%.0f tokens, ~$%.5f (remaining budget: $%.4f)",
-            estimated_tokens,
-            estimated_cost,
-            self._budget.remaining(),
-        )
+        cost = reply.cost_usd if reply.cost_usd is not None else self._estimate(messages, system, reply.text)
+        self._budget.record(cost)
+        logger.debug("Sampling: $%.5f (remaining budget: $%.4f)", cost, self._budget.remaining())
         return reply
+
+    def _estimate(self, messages: list[dict[str, Any]], system: str | None, reply: str) -> float:
+        """USD for a call the backend couldn't price: every character sent (images included, as
+        their base64) and received, at chars / 4 ≈ tokens. It overcounts rather than letting a large
+        prompt with a short reply slip past the budget."""
+        chars = len(json.dumps(messages)) + len(system or "") + len(reply)
+        return chars / 4 * self._cost_per_token
 
     async def create_message(
         self,
@@ -427,13 +435,19 @@ class SamplingHandler:
 
         Returns:
             The reply, or `ErrorData`: `INVALID_REQUEST` for a refused request (sampling off,
-            budget, unsupported content or tools), `INTERNAL_ERROR` when the backend failed.
+            budget, unsupported content, tools or stop sequences), `INTERNAL_ERROR` when the
+            backend failed.
         """
         from mcp.types import INTERNAL_ERROR, INVALID_REQUEST, CreateMessageResult, ErrorData, TextContent
 
         # Pincer advertises sampling without tools, so a server sending them expects what it won't get
         if params.tools:
             return ErrorData(code=INVALID_REQUEST, message="[Sampling: tool use is not supported, request not sent]")
+        # The providers take no stop sequences; answering without them would return text past the delimiter
+        if params.stop_sequences:
+            return ErrorData(
+                code=INVALID_REQUEST, message="[Sampling: stop sequences are not supported, request not sent]"
+            )
         # The wire form (`mimeType`, not `mime_type`) is what `_to_llm_message` reads
         messages = [m.model_dump(by_alias=True, exclude_none=True, mode="json") for m in params.messages]
         try:
