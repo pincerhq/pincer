@@ -132,6 +132,8 @@ class Transport(CountingTransport):
     """The scripted API plus a token counter that refuses what the real one refuses: an addition that names a
     tool the body does not declare."""
 
+    fixed: int | None = None  # a token count to answer every count with (the cache probe's gate counts a prompt)
+
     async def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.url.path.endswith("/count_tokens"):
             body = json.loads(request.content)
@@ -150,7 +152,8 @@ class Transport(CountingTransport):
                         }
                         return httpx2.Response(400, json=error)
             self.bodies.append(body)
-            return httpx2.Response(200, json={"input_tokens": fake_tokens(body) + ADDITION_TOKENS * _additions(body)})
+            tokens = fake_tokens(body) + ADDITION_TOKENS * _additions(body) if self.fixed is None else self.fixed
+            return httpx2.Response(200, json={"input_tokens": tokens})
         return await super().__call__(request)
 
 
@@ -1503,14 +1506,24 @@ NONCES = ("pppp0000", "cccc1111", "dddd2222", "eeee3333")
 C123 = ["c1", "c2", "c3"]  # probe 2's chains: R1's parameters, plain, no binding (two-block user message)
 
 
-async def _cache_probe(smoke, settings, scripted, prices, *, gate=None, chains=None):
+async def _cache_probe(smoke, settings, scripted, prices, *, gate=None, chains=None, prefix="full"):
     async with ScriptedAnthropic(settings, scripted) as llm:
+        _serve_counts(llm)
         gate = gate or smoke.RequestGate(20, 5.0)
         probe = await smoke.run_cache_probe(
             llm.provider, settings, gate=gate, prices=prices, nonces=NONCES, emit=lambda _line: None,
-            chains=smoke.cache_probe_chains(chains) if chains else (),
+            chains=smoke.cache_probe_chains(chains) if chains else (), prefix=prefix,
         )  # fmt: skip
     return probe, llm, gate
+
+
+def _serve_counts(llm, tokens=12_900):
+    """The scripted API's token counter (free in the real one): `Transport` serves `/count_tokens` itself, with the
+    same count for every prompt (the size of the probe's A)."""
+    counting = Transport(llm)
+    counting.fixed = tokens
+    serve_anthropic(llm.provider, counting)
+    llm.counts = counting.bodies
 
 
 def _added(request):
@@ -1591,12 +1604,26 @@ async def test_a_first_request_that_is_not_cold_stops_the_probe_at_once(smoke, d
     assert len(llm.requests) == 1 and probe.verdict == "INVALID" and "not a cold start" in probe.invalid
 
 
-async def test_the_chains_stop_at_the_spend_cap(smoke, deferred_settings, prices):
-    probe, llm, _ = await _cache_probe(
-        smoke, deferred_settings, _cp_script(), prices, gate=smoke.RequestGate(20, 0.01)
-    )  # request 1 alone costs $0.05
+async def test_the_gate_refuses_a_request_whose_worst_case_would_pass_the_cap_before_it_is_sent(
+    smoke, deferred_settings, prices
+):
+    # each prompt counts 12,900 tokens: a worst case of $0.0576 (all written at 1h, 600 reply tokens). A is admitted
+    # (0.0576 <= 0.10) and costs $0.0469; B's worst case would take the spend to $0.1045
+    probe, llm, gate = await _cache_probe(
+        smoke, deferred_settings, _cp_script(), prices, gate=smoke.RequestGate(20, 0.10)
+    )
 
-    assert len(llm.requests) == 1 and "spend cap" in probe.refused and probe.verdict == "INCOMPLETE"
+    assert len(llm.requests) == 1 and probe.verdict == "INCOMPLETE"  # B was never sent
+    assert "worst case $0.0576 would pass the spend cap of $0.10 ($0.0469 spent)" in probe.refused
+    assert gate.spent < 0.05
+
+
+async def test_a_request_that_does_not_fit_even_alone_is_refused_before_anything_is_sent(
+    smoke, deferred_settings, prices
+):
+    probe, llm, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices, gate=smoke.RequestGate(20, 0.05))
+
+    assert llm.requests == [] and "would pass the spend cap" in probe.refused
 
 
 async def test_a_request_over_the_breakpoint_limit_is_refused_before_anything_is_sent(
@@ -1632,15 +1659,16 @@ def _provider_builder(settings, scripted):
     class Build:
         def __call__(self, settings_, name, model):
             self.llm = ScriptedAnthropic(settings, scripted)
-            self.llm.provider._client = AsyncAnthropic(
-                api_key="sk-ant-test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.llm._serve))
-            )
+            _serve_counts(self.llm)
             return self.llm.provider
 
     return Build()
 
 
-def test_the_dry_run_prints_every_request_with_its_layout_and_parameters_and_no_text(smoke, capsys, deferred_settings):
+def test_the_dry_run_prints_every_request_with_its_layout_and_parameters_and_no_text(
+    smoke, capsys, monkeypatch, deferred_settings, prices
+):
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
     build = _provider_builder(deferred_settings, [])
 
     code = smoke.main(["--cache-probe", "--dry-run"], settings=deferred_settings, build=build)
@@ -1653,7 +1681,11 @@ def test_the_dry_run_prints_every_request_with_its_layout_and_parameters_and_no_
     assert [line.split(" check=")[1].split(" ")[0] for line in plan] == [
         f"cache-probe/p{n}-{x}" for n in (1, 2, 3) for x in "AB"
     ]
-    assert "worst case $0.106; live stop at 9 requests or $0.14; nothing was sent" in out
+    # each of the six prompts counts 12,900 tokens; the worst case of one is 12,900 x $4 + 600 x $10 = $0.0576
+    assert "chain p1 request A: 12900 prompt tokens, worst case $0.0576" in out
+    assert "the sum of the worst cases is $0.3456 " in out and "cache ttl 1h, full prefix" in out
+    assert "the gate refuses a request whose own worst case plus the spend so far passes $0.14" in out
+    assert "live stop at 9 requests; nothing was sent" in out
     assert (
         "chain p1 request A: messages: user[text:2], system[tool_addition:15]; tools: 50 declared, 30 deferred"
         in layouts[0]
@@ -1678,12 +1710,15 @@ def test_the_dry_run_prints_every_request_with_its_layout_and_parameters_and_no_
         assert text_ not in out
 
 
-def test_the_chains_to_run_can_be_chosen_and_an_unknown_one_is_refused(smoke, capsys, deferred_settings):
+def test_the_chains_to_run_can_be_chosen_and_an_unknown_one_is_refused(
+    smoke, capsys, monkeypatch, deferred_settings, prices
+):
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
     build = _provider_builder(deferred_settings, [])
     code = smoke.main(["--cache-probe", "--cache-chains", "p4", "--dry-run"], settings=deferred_settings, build=build)
     out = capsys.readouterr().out
     assert code == 0 and "chain p4 request A:" in out and "chain p1 request A:" not in out
-    assert "worst case $0.060; live stop at 5 requests" in out
+    assert "the sum of the worst cases is $0.1152 " in out and "live stop at 5 requests" in out
 
     for argv, message in [
         (["--cache-probe", "--cache-chains", "p1,zz", "--dry-run"], "unknown chain(s) zz"),
@@ -1802,7 +1837,8 @@ async def test_chain_d_is_probe_1s_parameters_with_the_two_block_message_and_cha
     assert "[Current date" not in json.dumps(e_b["messages"])  # not in the second turn either
 
 
-def test_a_cache_probe_can_be_given_its_own_spend_cap(smoke, capsys, deferred_settings):
+def test_a_cache_probe_can_be_given_its_own_spend_cap(smoke, capsys, monkeypatch, deferred_settings, prices):
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
     build = _provider_builder(deferred_settings, [])
 
     smoke.main(
@@ -1812,5 +1848,96 @@ def test_a_cache_probe_can_be_given_its_own_spend_cap(smoke, capsys, deferred_se
     )
 
     out = capsys.readouterr().out
-    assert "worst case $0.083; live stop at 7 requests or $0.11; nothing was sent" in out
+    assert "passes $0.11; live stop at 7 requests; nothing was sent" in out
     assert "check=cache-probe/d-A max_tokens=100 effort=low thinking=disabled" in out
+
+
+# ── 17. The gate admits a request only if its own worst case fits under the cap ─────────────────────────────
+
+
+def test_a_request_is_admitted_only_if_the_spend_so_far_plus_its_worst_case_fits_under_the_cap(smoke):
+    gate = smoke.RequestGate(10, 0.10)
+    gate.add_cost(0.06)
+
+    gate.check(0.04)  # exactly the cap: fine
+    with pytest.raises(smoke.LiveLimitReached, match="worst case \\$0.0450 would pass the spend cap of \\$0.10"):
+        gate.check(0.045)
+
+    assert gate.sent == 0  # `check` counts nothing: `admit` does
+
+
+def test_the_worst_case_of_a_request_is_every_prompt_token_written_at_the_dearest_rate_plus_every_reply_token(
+    smoke, prices
+):
+    # sonnet-5-5 per MTok: input 2, 5m write 2.5, 1h write 4, output 10
+    worst = smoke.worst_case_usd(prices, "claude-sonnet-5-5", prompt_tokens=10_000, max_tokens=600)
+
+    assert worst == pytest.approx((10_000 * 4.0 + 600 * 10.0) / 1e6)  # the 1h write is the dearest
+
+
+async def test_chains_f_g_h_change_one_request_parameter_each(smoke, deferred_settings, prices):
+    script = [_cp_reply(9700, 3200, 0), _cp_reply(0, 3400, 9900)] * 3
+    _, llm, _ = await _cache_probe(smoke, deferred_settings, script, prices, chains=["f", "g", "h"], prefix="small")
+    f_a, f_b, g_a, g_b, h_a, h_b = llm.requests
+
+    for request in (f_a, f_b):  # F: nothing about thinking or effort, 100 tokens
+        assert "thinking" not in request and "output_config" not in request and request["max_tokens"] == 100
+    for request in (g_a, g_b):  # G: thinking disabled (between_tools) only, 600 tokens
+        assert request["thinking"] == {"type": "between_tools"} and "output_config" not in request
+        assert request["max_tokens"] == 600
+    for request in (h_a, h_b):  # H: effort low only, 600 tokens
+        assert request["output_config"] == {"effort": "low"} and "thinking" not in request
+        assert request["max_tokens"] == 600
+    # all of them the same two-block user message and the plain betas
+    assert all([b["type"] for b in r["messages"][0]["content"]] == ["text", "text"] for r in llm.requests)
+    assert all(llm.headers[i].get("anthropic-beta") == BETA for i in range(6))
+
+
+async def test_with_the_small_prefix_each_chain_writes_a_smaller_prefix_of_its_own(smoke, deferred_settings, prices):
+    script = [_cp_reply(1500, 3200, 0), _cp_reply(0, 3400, 4700)] * 3
+    probe, small, _ = await _cache_probe(
+        smoke, deferred_settings, script, prices, chains=["f", "g", "h"], prefix="small"
+    )
+    _, full, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices, chains=["f", "g", "h"])
+
+    assert probe.verdict == "DONE"  # precondition: every A started cold on its own prefix
+    a_requests = [small.requests[i] for i in (0, 2, 4)]
+    # 4 core tools and a shorter system prompt than the full prefix's 20 and 2 x the table
+    core = lambda r: [t["name"] for t in r["tools"] if t["name"].startswith("probe_core_")]  # noqa: E731
+    assert len(core(a_requests[0])) == 4 and len(core(full.requests[0])) == 20
+    assert len(a_requests[0]["system"][0]["text"]) < len(full.requests[0]["system"][0]["text"]) / 2
+    # each chain's nonce is on its own first core tool: three different prefixes, nothing shared
+    carriers = [
+        [t["name"] for t in r["tools"] if n in t["description"]] for r, n in zip(a_requests, NONCES[1:], strict=True)
+    ]
+    assert carriers == [["probe_core_00"]] * 3
+    assert len({json.dumps(r["tools"]) for r in a_requests}) == 3
+
+
+async def test_with_the_small_prefix_a_chain_whose_first_request_reads_a_prefix_voids_the_probe(
+    smoke, deferred_settings, prices
+):
+    script = [_cp_reply(1500, 3200, 0), _cp_reply(0, 3400, 4700), _cp_reply(0, 3200, 1500)]  # g's A read a prefix
+
+    probe, llm, _ = await _cache_probe(smoke, deferred_settings, script, prices, chains=["f", "g"], prefix="small")
+
+    assert (
+        len(llm.requests) == 3
+        and probe.verdict == "INVALID"
+        and "chain g request A was not a cold start" in probe.invalid
+    )
+
+
+async def test_a_cold_start_is_a_first_request_that_wrote_and_read_nothing_at_the_5_minute_rate_too(
+    smoke, deferred_settings, prices
+):
+    settings = deferred_settings.model_copy(update={"prompt_cache_ttl": "5m"})
+    script = [_cp_reply(0, 12_900, 0), _cp_reply(0, 3400, 9900)]
+
+    probe, llm, _ = await _cache_probe(smoke, settings, script, prices, chains=["f"], prefix="small")
+
+    assert probe.verdict == "DONE"  # no 1h write anywhere: the old check called this INVALID
+    marked = [t for t in llm.requests[0]["tools"] if "cache_control" in t]
+    assert marked[0]["cache_control"] == {"type": "ephemeral"} and llm.requests[0]["system"][0]["cache_control"] == {
+        "type": "ephemeral"
+    }

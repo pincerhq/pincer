@@ -288,11 +288,6 @@ REJECT_UNDECLARED_TOOL = "probe_never_declared"
 
 # ── Cache-read probe (slice 11): is an addition read back when an assistant reply follows it? ──
 CACHEPROBE_MAX_COST_USD = 0.14
-# What a chain costs at most (measured in probes 1 and 2): the first chain's A pays the 1h prefix write, the others' A
-# read it; a B that misses re-writes the addition's tail
-CACHEPROBE_FIRST_A_USD = 0.047
-CACHEPROBE_NEXT_A_USD = 0.0096
-CACHEPROBE_B_MISS_USD = 0.0132
 # Tools the first turn surfaces (as R1's turn 1 did) and the second turn adds
 CACHEPROBE_FIRST_TOOLS = 15
 CACHEPROBE_NEXT_TOOLS = 7
@@ -309,6 +304,11 @@ CACHEPROBE_TOOL_COUNT = 30
 # The system prompt: this table, this many times (about 2,900 tokens; the real one is 3,900)
 CACHEPROBE_SYSTEM_REPEATS = 2
 CACHEPROBE_SYSTEM = "You are a terse assistant. Reference table: {facts}"
+# The small prefix (`--cache-prefix small`): about 1,500 tokens of tools and system prompt instead of 9,700, so that a
+# chain that has to write its own prefix costs cents. The prefix has to stay above the 1,024 tokens a cache entry needs.
+CACHEPROBE_SMALL_CORE_COUNT = 4
+CACHEPROBE_SMALL_CORE_REPEATS = 3
+CACHEPROBE_SMALL_SYSTEM_CHARS = 2400
 # The API allows at most this many explicit and automatic cache breakpoints in a request
 CACHEPROBE_MAX_BREAKPOINTS = 4
 # The chains: (name, what it tests, request parameters, how the user message is laid out, an explicit marker, and
@@ -316,7 +316,8 @@ CACHEPROBE_MAX_BREAKPOINTS = 4
 # Parameters: "r1" = adaptive thinking, effort medium, block binding (drop_block) and its beta, as R1's requests had;
 # "plain" = none of them; "no-binding" = adaptive thinking and effort medium, without the binding and its beta;
 # "off-low" = thinking "disabled" and effort low (what probe 1 asked for; with tools Pincer sends it as thinking
-# between_tools). Layout: "two" = a context block, then the text (R1's); "merged" = one block holding both; "last" =
+# between_tools); "between" = that thinking alone, "effort-low" = that effort alone.
+# Layout: "two" = a context block, then the text (R1's); "merged" = one block holding both; "last" =
 # the text, then the context block; "single" = the text alone, no context. Marker: "" = none beyond the automatic
 # one; "addition" = an explicit 5-minute cache_control on the last block of the first addition; "context" = on the
 # context block of the first user message.
@@ -332,6 +333,10 @@ CACHEPROBE_CHAIN_SPECS = (
     ("d", "probe 1's parameters, two-block user message", "off-low", "two", "", 100),
     # probe 2's plain parameters with probe 1's short single-block message (no context block at all)
     ("e", "plain parameters, short single-block user message", "plain", "single", ""),
+    # one parameter of probe 1's request at a time, on R1's two-block user message
+    ("f", "plain parameters, max_tokens 100 only", "plain", "two", "", 100),
+    ("g", "thinking between_tools only", "between", "two", ""),
+    ("h", "effort low only, no thinking", "effort-low", "two", ""),
 )
 # The chains a probe runs unless told otherwise
 CACHEPROBE_DEFAULT_CHAINS = ("p1", "p2", "p3")
@@ -1212,8 +1217,30 @@ class RequestGate:
             )
         self.sent += 1
 
+    def check(self, worst_case_usd: float) -> None:
+        """Refuse a request whose own worst case would take the spend so far past the cap. Counts nothing: `admit`
+        does, when the request is really sent."""
+        if self.spent + worst_case_usd > self.max_cost_usd + 1e-9:
+            raise LiveLimitReached(
+                f"a request with a worst case ${worst_case_usd:.4f} would pass the spend cap of "
+                f"${self.max_cost_usd:.2f} (${self.spent:.4f} spent); nothing more was sent"
+            )
+
     def add_cost(self, usd: float) -> None:
         self.spent += usd
+
+
+def worst_case_usd(
+    prices: PriceTable, model: str, *, prompt_tokens: int, max_tokens: int, provider: str = "anthropic"
+) -> float:
+    """The most one request can cost: every prompt token written to the cache at the dearest rate (nothing read, the
+    cheapest outcome never counts) and every reply token the request allows."""
+    rates = prices.rates(model)
+    if rates is None:
+        raise UnpricedModelError(model)
+    factor = prices.multipliers.get(provider, 1.0)
+    dearest = max(rates.input, rates.cache_write, rates.cache_write_1h)
+    return factor * (prompt_tokens * dearest + max_tokens * rates.output) / 1e6
 
 
 @dataclass
@@ -2761,7 +2788,7 @@ class CacheProbe:
         return 0 if self.verdict == "DONE" else 1
 
 
-def _cacheprobe_registry() -> list[dict[str, Any]]:
+def _cacheprobe_registry(prefix: str = "full") -> list[dict[str, Any]]:
     """Twenty core tools, thirty deferred ones, and a core tool last (the tools breakpoint then sits on the last tool,
     as in production). Each description is long enough for a definition to cost a hundred tokens or more, so the
     prefix (core tools and system prompt) is about 9,700 tokens, as the real one is 9,200."""
@@ -2774,7 +2801,9 @@ def _cacheprobe_registry() -> list[dict[str, Any]]:
             "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
         }
 
-    core = [tool(f"probe_core_{i:02d}", 7) for i in range(CACHEPROBE_CORE_COUNT)]
+    small = prefix == "small"
+    count = CACHEPROBE_SMALL_CORE_COUNT if small else CACHEPROBE_CORE_COUNT
+    core = [tool(f"probe_core_{i:02d}", CACHEPROBE_SMALL_CORE_REPEATS if small else 7) for i in range(count)]
     deferred = [tool(f"probe_tool_{i:02d}", 5) for i in range(CACHEPROBE_TOOL_COUNT)]
     return [*core[:-1], *deferred, core[-1]]
 
@@ -2807,6 +2836,7 @@ def _chain_requests(
     chain_nonce: str,
     chain: ProbeChain,
     reply: LLMResponse | None,
+    prefix: str = "full",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The two requests of a chain as Pincer builds them (`_build_kwargs` with a ToolPlan): A is [user, addition of the
     first tools]; B is A's messages, the reply (a stand-in text when `reply` is None, for a dry run), a second user
@@ -2816,7 +2846,12 @@ def _chain_requests(
     breakpoint limit is refused here, before anything is sent."""
     core, first_names, next_names = _cacheprobe_names()
     plan = ToolPlan(registry, core)
-    system = CACHEPROBE_SYSTEM.format(facts=" ".join([_CITY_FACTS] * CACHEPROBE_SYSTEM_REPEATS))
+    facts = (
+        _CITY_FACTS[:CACHEPROBE_SMALL_SYSTEM_CHARS]
+        if prefix == "small"
+        else " ".join([_CITY_FACTS] * CACHEPROBE_SYSTEM_REPEATS)
+    )
+    system = CACHEPROBE_SYSTEM.format(facts=facts)
     surfaced = {*first_names, *next_names}
     kept = [t for t in registry if t["name"] in core or t["name"] in surfaced]
     merged = chain.blocks == "merged"  # the context goes into the text itself: one block, not two
@@ -2843,7 +2878,7 @@ def _chain_requests(
     )
 
     def build(history: list[LLMMessage]) -> dict[str, Any]:
-        off = chain.variant == "off-low"
+        off = chain.variant in ("off-low", "between", "effort-low")
         kwargs = provider._build_kwargs(
             history,
             kept,
@@ -2859,7 +2894,11 @@ def _chain_requests(
             kwargs.pop("output_config", None)
         elif chain.variant == "no-binding":
             kwargs["thinking"] = {k: v for k, v in kwargs["thinking"].items() if k != "block_binding"}
-        if chain.variant not in ("r1", "off-low"):
+        if chain.variant == "between":
+            kwargs.pop("output_config", None)
+        elif chain.variant == "effort-low":
+            kwargs.pop("thinking", None)
+        if chain.variant not in ("r1", "off-low", "between", "effort-low"):
             kwargs["betas"] = [b for b in kwargs.get("betas", []) if b != BINDING_BETA]
         if chain.blocks == "last":  # the context block moves behind the text
             for message in kwargs["messages"]:
@@ -2932,11 +2971,6 @@ def cache_probe_chains(names: Sequence[str] = CACHEPROBE_DEFAULT_CHAINS) -> list
     return [known[n] for n in names]
 
 
-def cache_probe_worst_case(chains: int) -> float:
-    """The most a probe of `chains` chains costs when every B misses (measured costs of probes 1 and 2)."""
-    return CACHEPROBE_FIRST_A_USD + (chains - 1) * CACHEPROBE_NEXT_A_USD + chains * CACHEPROBE_B_MISS_USD
-
-
 def cache_probe_plan(settings: Settings, chains: Sequence[ProbeChain]) -> list[PlannedRequest]:
     target = f"{settings.default_provider}:{BASELINE_MODEL}"
     return [
@@ -2945,8 +2979,10 @@ def cache_probe_plan(settings: Settings, chains: Sequence[ProbeChain]) -> list[P
             f"cache-probe/{chain.name}-{part}",
             BASELINE_MODEL,
             chain.max_tokens,
-            {"plain": "-", "off-low": "low"}.get(chain.variant, "medium"),
-            {"plain": "-", "off-low": "disabled"}.get(chain.variant, "adaptive"),
+            {"plain": "-", "off-low": "low", "between": "-", "effort-low": "low"}.get(chain.variant, "medium"),
+            {"plain": "-", "off-low": "disabled", "between": "disabled", "effort-low": "-"}.get(
+                chain.variant, "adaptive"
+            ),
             False,
         )
         for chain in chains
@@ -2962,31 +2998,46 @@ async def run_cache_probe(
     prices: PriceTable,
     nonces: Sequence[str],
     chains: Sequence[ProbeChain] = (),
+    prefix: str = "full",
     emit: Callable[[str], object] = print,
 ) -> CacheProbe:
-    """Three chains, each request A then request B, usage only: X reproduces R1's miss (B ends with a new addition,
-    only the automatic breakpoint), Y is the control (B has no new addition), Z is the candidate fix (X plus one
-    explicit 5-minute marker on the last block of A's addition). `nonces` is the prefix nonce, on the first core
-    tool of every request (so the whole probe starts cold and shares one tools + system prefix), then one per
-    chain in the first user message (so each chain's own tail is new to the cache). B follows A through the
-    reply A returned, sent back as Pincer stores it."""
-    registry = mark_nonce(_cacheprobe_registry(), nonces[0], [t["name"] for t in _cacheprobe_registry()[:1]])
-    probe = CacheProbe()
+    """Chains of two requests, A then B, usage only. With the full prefix `nonces` is one prefix nonce, on the first
+    core tool of every request (the whole probe starts cold and the chains share one tools + system prefix), then one
+    per chain in the first user message (each chain's own tail is new to the cache). With the small prefix every
+    chain writes a prefix of its own (its nonce is also on its first core tool): chains with other request parameters
+    cannot be relied on to read each other's prefix. B follows A through the reply A returned, sent back as Pincer
+    stores it. Before each request its prompt is counted (free) and the gate admits it only if the spend so far plus
+    its worst case fits under the cap."""
+    small = prefix == "small"
     chains = chains or cache_probe_chains()
+    base = _cacheprobe_registry(prefix)
+    first_core = [base[0]["name"]]
+    shared = mark_nonce(base, nonces[0], first_core)
+    probe = CacheProbe()
     for chain in chains:  # a request over the breakpoint limit: nothing is sent
-        _chain_requests(provider, registry, chain_nonce=nonces[1], chain=chain, reply=None)
+        _chain_requests(provider, shared, chain_nonce=nonces[1], chain=chain, reply=None, prefix=prefix)
     with capture_requests(gate, "anthropic", prices) as calls:
         for index, chain in enumerate(chains):
             name, label = chain.name, chain.label
             chain_nonce = nonces[1 + index]
-            first, _ = _chain_requests(provider, registry, chain_nonce=chain_nonce, chain=chain, reply=None)
+            registry = mark_nonce(base, chain_nonce, first_core) if small else shared
+            first, _ = _chain_requests(
+                provider, registry, chain_nonce=chain_nonce, chain=chain, reply=None, prefix=prefix
+            )
             records: list[RequestRecord] = []
             reply: LLMResponse | None = None
             for part in ("A", "B"):
                 if part == "B":
-                    _, second = _chain_requests(provider, registry, chain_nonce=chain_nonce, chain=chain, reply=reply)
+                    _, second = _chain_requests(
+                        provider, registry, chain_nonce=chain_nonce, chain=chain, reply=reply, prefix=prefix
+                    )
+                request = first if part == "A" else second
                 try:
-                    message = await provider._call_with_retry(first if part == "A" else second)
+                    tokens = await _count_prompt(provider, request)
+                    gate.check(
+                        worst_case_usd(prices, BASELINE_MODEL, prompt_tokens=tokens, max_tokens=chain.max_tokens)
+                    )
+                    message = await provider._call_with_retry(request)
                 except LiveLimitReached as e:
                     probe.refused = str(e)
                     return probe
@@ -3007,15 +3058,26 @@ async def run_cache_probe(
                     f"write1h={u.cache_write_1h_tokens} uncached={u.input_tokens} prompt={u.prompt_tokens} "
                     f"cost=${record.cost_usd:.6f}"
                 )
-                if part == "A" and index == 0 and (u.cache_read_tokens != 0 or not u.cache_write_1h_tokens):
+                writes = u.cache_write_5m_tokens + u.cache_write_1h_tokens
+                if part == "A" and (index == 0 or small) and (u.cache_read_tokens != 0 or not writes):
                     probe.invalid = (
-                        f"chain {name} request A was not a cold start: it wrote {u.cache_write_1h_tokens} tokens at "
-                        f"1h and read {u.cache_read_tokens}"
+                        f"chain {name} request A was not a cold start: it wrote {writes} tokens and read "
+                        f"{u.cache_read_tokens}"
                     )
                     return probe
             else:
                 probe.chains.append(CacheChain(name, label, records[0], records[1]))
     return probe
+
+
+async def _count_prompt(provider: AnthropicCompatibleProvider, request: dict[str, Any]) -> int:
+    """The prompt tokens of a request, from the API's free token counter (the same betas, tools, system and messages;
+    the thinking and effort settings do not change a count)."""
+    body = {k: request[k] for k in ("model", "messages", "system", "tools") if k in request}
+    betas = request.get("betas")
+    if betas:
+        return int((await provider._client.beta.messages.count_tokens(betas=list(betas), **body)).input_tokens)
+    return int((await provider._client.messages.count_tokens(**body)).input_tokens)
 
 
 def cache_probe_notes(probe: CacheProbe) -> list[str]:
@@ -3063,16 +3125,31 @@ def save_cache_probe(probe: CacheProbe, meta: dict[str, Any], out_dir: Path) -> 
     return path
 
 
-def cache_probe_layouts(provider: AnthropicCompatibleProvider, chains: Sequence[ProbeChain]) -> list[str]:
-    """What every request of the probe would be, built the way a live run builds it and not sent: one line each."""
-    registry = mark_nonce(_cacheprobe_registry(), "0" * 16, [t["name"] for t in _cacheprobe_registry()[:1]])
-    lines = []
+async def cache_probe_layouts(
+    provider: AnthropicCompatibleProvider,
+    chains: Sequence[ProbeChain],
+    prices: PriceTable,
+    prefix: str = "full",
+) -> tuple[list[str], float]:
+    """What every request of the probe would be, built the way a live run builds it and not sent: its layout and
+    parameters, its prompt tokens (the free counter) and its worst case. Also the sum of the worst cases: the most
+    the probe could cost if every request wrote its whole prompt and used every reply token it allows."""
+    base = _cacheprobe_registry(prefix)
+    registry = mark_nonce(base, "0" * 16, [base[0]["name"]])
+    lines: list[str] = []
+    total = 0.0
     for chain in chains:
-        first, second = _chain_requests(provider, registry, chain_nonce="0" * 16, chain=chain, reply=None)
+        first, second = _chain_requests(
+            provider, registry, chain_nonce="0" * 16, chain=chain, reply=None, prefix=prefix
+        )
         for part, request in (("A", first), ("B", second)):
+            tokens = await _count_prompt(provider, request)
+            worst = worst_case_usd(prices, BASELINE_MODEL, prompt_tokens=tokens, max_tokens=chain.max_tokens)
+            total += worst
             lines.append(f"chain {chain.name} request {part}: {_layout_line(_layout(request))}")
             lines.append(f"chain {chain.name} request {part}: params: {_params_line(request)}")
-    return lines
+            lines.append(f"chain {chain.name} request {part}: {tokens} prompt tokens, worst case ${worst:.4f}")
+    return lines, total
 
 
 def _cache_probe_main(args: argparse.Namespace, settings: Settings, build: BuildFn, out_dir: Path | None) -> int:
@@ -3081,25 +3158,43 @@ def _cache_probe_main(args: argparse.Namespace, settings: Settings, build: Build
             print(f"  FAIL  cache probe target: {problem}")
         return 1
     chains = _selected_chains(args)
+    prefix = args.cache_prefix or "full"
     planned = cache_probe_plan(settings, chains)
-    footer = (
-        f"{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); worst case "
-        f"${cache_probe_worst_case(len(chains)):.3f}; live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests "
-        f"or ${_cache_probe_cap(args):.2f}"
-    )
+    cap = _cache_probe_cap(args)
     if args.dry_run:
-        for request in planned:
-            print(redact(_plan_line(request), settings))
-        provider = build(settings, "anthropic", BASELINE_MODEL)
-        try:
-            for line in cache_probe_layouts(cast("AnthropicCompatibleProvider", provider), chains):
-                print(line)
-        finally:
-            asyncio.run(provider.close())
-        print(f"\n{footer}; nothing was sent")
-        return 0
+        return asyncio.run(_cache_probe_dry_run(settings, build, chains, prefix, planned, cap))
     assert out_dir is not None  # `_baseline_out_dir` requires it for a live run
-    return asyncio.run(_cache_probe_live(settings, build, out_dir, len(planned), chains, _cache_probe_cap(args)))
+    return asyncio.run(_cache_probe_live(settings, build, out_dir, len(planned), chains, cap, prefix))
+
+
+async def _cache_probe_dry_run(
+    settings: Settings,
+    build: BuildFn,
+    chains: Sequence[ProbeChain],
+    prefix: str,
+    planned: list[PlannedRequest],
+    cap: float,
+) -> int:
+    """Print every request, its layout, its parameters, its prompt tokens and its worst case. The token counts are
+    the API's free counter: nothing that is billed is sent."""
+    for request in planned:
+        print(redact(_plan_line(request), settings))
+    provider = build(settings, "anthropic", BASELINE_MODEL)
+    try:
+        lines, total = await cache_probe_layouts(
+            cast("AnthropicCompatibleProvider", provider), chains, load_price_table(), prefix
+        )
+    finally:
+        await provider.close()
+    for line in lines:
+        print(line)
+    print(
+        f"\n{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); cache ttl {settings.prompt_cache_ttl}, "
+        f"{prefix} prefix; the sum of the worst cases is ${total:.4f} (every prompt token written at the dearest "
+        f"rate, every reply token used); the gate refuses a request whose own worst case plus the spend so far "
+        f"passes ${cap:.2f}; live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests; nothing was sent"
+    )
+    return 0
 
 
 def _cache_probe_cap(args: argparse.Namespace) -> float:
@@ -3116,7 +3211,13 @@ def _selected_chains(args: argparse.Namespace) -> list[ProbeChain]:
 
 
 async def _cache_probe_live(
-    settings: Settings, build: BuildFn, out_dir: Path, planned: int, chains: Sequence[ProbeChain], cap: float
+    settings: Settings,
+    build: BuildFn,
+    out_dir: Path,
+    planned: int,
+    chains: Sequence[ProbeChain],
+    cap: float,
+    prefix: str = "full",
 ) -> int:
     provider = build(settings, "anthropic", BASELINE_MODEL)
     # the prefix nonce, then one per chain, all the same length: the same tokens, a different cache key
@@ -3129,6 +3230,7 @@ async def _cache_probe_live(
             prices=load_price_table(),
             nonces=nonces,
             chains=chains,
+            prefix=prefix,
             emit=lambda line: print(redact(line, settings)),
         )
     finally:
@@ -3137,6 +3239,7 @@ async def _cache_probe_live(
         "model": BASELINE_MODEL,
         "chains": [f"{c.name}:{c.variant}:{c.blocks}:{c.marker or '-'}" for c in chains],
         "prompt_cache_ttl": settings.prompt_cache_ttl,
+        "prefix": prefix,
         "nonces": nonces,
         "source": source_state(Path(__file__).resolve().parents[1]),
     }
@@ -4076,6 +4179,12 @@ def main(
         f"known: {','.join(spec[0] for spec in CACHEPROBE_CHAIN_SPECS)})",
     )
     ap.add_argument(
+        "--cache-prefix",
+        choices=("full", "small"),
+        help="with --cache-probe: 'full' (about 9,700 tokens of tools and system prompt, one prefix shared by all "
+        "chains; the default) or 'small' (about 1,500 tokens, a prefix of its own for each chain)",
+    )
+    ap.add_argument(
         "--rejection-probe",
         action="store_true",
         help=f"live, a few cents: six one-token requests on {BASELINE_MODEL} (a control the API must take, and five "
@@ -4144,6 +4253,8 @@ def main(
         ap.error("--max-cost goes with --cost-baseline or --cache-probe")
     if args.turns is not None and not 1 <= args.turns <= len(BASELINE_TURNS):
         ap.error(f"--turns must be between 1 and {len(BASELINE_TURNS)}")
+    if args.cache_prefix and not args.cache_probe:
+        ap.error("--cache-prefix goes with --cache-probe")
     if args.cache_chains:
         if not args.cache_probe:
             ap.error("--cache-chains goes with --cache-probe")
