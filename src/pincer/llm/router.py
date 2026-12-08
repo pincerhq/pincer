@@ -71,6 +71,11 @@ def is_openai_wire(settings: Settings, name: str) -> bool:
     return name == "openai" or (bool(name) and name == settings.openai_compatible_provider)
 
 
+def openai_wire_reachable(settings: Settings) -> bool:
+    """Whether the default or a failover provider is OpenAI-wire, i.e. capped at 128 tools."""
+    return any(is_openai_wire(settings, name) for name in (settings.default_provider, *settings.fallback_providers))
+
+
 def summary_target(settings: Settings) -> tuple[str, str]:
     """(provider name, model) the summarizer asks for.
 

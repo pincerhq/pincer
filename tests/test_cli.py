@@ -484,6 +484,62 @@ async def test_build_core_returns_core_components(monkeypatch: pytest.MonkeyPatc
     assert core.mcp_manager is None
 
 
+@pytest.mark.parametrize(
+    ("fallbacks", "memory_server", "builds"),
+    [
+        ([], False, False),  # Anthropic only, nothing to rank on: every tool is sent, as before tool selection
+        (["openai"], False, True),  # an OpenAI-wire provider is reachable: its 128-tool limit can bite
+        ([], True, True),  # the memory MCP server ranks: the selector picks the turn's tools
+    ],
+    ids=["anthropic-only-no-memory-server", "openai-fallback", "memory-server"],
+)
+@pytest.mark.asyncio
+async def test_build_core_builds_a_tool_selector_only_where_it_can_rank_or_a_wire_caps_the_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallbacks: list[str], memory_server: bool, builds: bool
+) -> None:
+    """Without ranking a selector can only cut the registry at the cap in registry order: that is for a wire that
+    rejects more tools, never for an Anthropic-only deployment, which keeps sending every tool."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from pincer.cli.run import _build_core
+    from pincer.tools.selection import ToolSelector
+
+    settings = _mock_settings_for_build_core(tmp_path)
+    settings.tool_selection_enabled = True
+    settings.default_provider = "anthropic"
+    settings.fallback_providers = fallbacks
+    settings.openai_compatible_provider = ""
+    settings.memory_mcp_server = "memory"
+    mock_router = MagicMock()
+    mock_router.get_llm.return_value = AsyncMock()
+    mock_agent = MagicMock()
+    mock_agent.tool_selector = None
+    manager = MagicMock()
+    manager.config = SimpleNamespace(servers=[SimpleNamespace(name="memory", enabled=True)])
+    manager.start = AsyncMock(return_value={"memory": True})
+    manager.total_tool_count.return_value = 3
+    monkeypatch.setattr("pincer.core.session.SessionManager", MagicMock(return_value=AsyncMock()))
+    monkeypatch.setattr("pincer.llm.cost_tracker.CostTracker", MagicMock(return_value=AsyncMock()))
+    monkeypatch.setattr("pincer.security.rate_limiter.get_rate_limiter", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr("pincer.llm.router.LLMRouter", MagicMock(return_value=mock_router))
+    monkeypatch.setattr("pincer.tools.bootstrap.register_default_tools", MagicMock(return_value={}))
+    monkeypatch.setattr("pincer.core.agent.Agent", MagicMock(return_value=mock_agent))
+    if memory_server:
+        monkeypatch.setattr("pincer.mcp.MCPClientManager", MagicMock(return_value=manager))
+        monkeypatch.setattr(
+            "pincer.mcp.load_mcp_config", MagicMock(return_value=SimpleNamespace(enabled=True, servers=[1]))
+        )
+    else:
+        monkeypatch.setattr("pincer.mcp.load_mcp_config", MagicMock(side_effect=RuntimeError("no config in test env")))
+
+    core = await _build_core(settings)
+
+    assert isinstance(core.agent.tool_selector, ToolSelector) is builds
+    if memory_server:
+        assert core.mcp_manager is manager  # precondition: the manager was built, so the memory server is there
+
+
 @pytest.mark.asyncio
 async def test_build_core_meters_the_thread_manager_s_llm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The rolling thread summary is a request like any other: the thread manager `pincer run`
