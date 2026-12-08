@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+import httpx2
 from anthropic import DefaultAsyncHttpxClient
-
-if TYPE_CHECKING:
-    import httpx2
 
 # Ports of the schemes an Anthropic-wire endpoint is reached by, for comparing origins
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -28,7 +25,8 @@ def key_header_client(base_url: str) -> httpx2.AsyncClient:
     where a hop has left the endpoint's origin the header is dropped (the HTTP layer drops `Authorization` there
     by itself, but copies any other header, so the key would follow the redirect to the other host).
     """
-    origin = _origin(base_url)
+    # Spelled as the request URLs the hook sees are: an internationalised host is punycode there
+    origin = _origin(str(httpx2.URL(base_url)))
 
     async def send_key_as_x_api_key(request: httpx2.Request) -> None:
         if _origin(str(request.url)) != origin:

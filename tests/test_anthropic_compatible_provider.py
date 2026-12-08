@@ -1479,12 +1479,18 @@ class TestXApiKeyHeader:
             ("proxy.example", None, None),
         ]
 
-    async def test_an_upgrade_to_https_on_the_same_host_does_not_carry_the_key(self, anthropic_settings, monkeypatch):
+    @pytest.mark.parametrize(
+        "base_url", ["http://proxy.example/v1", "http://proxy.example:443/v1"], ids=["port-80", "port-443"]
+    )
+    async def test_an_upgrade_to_https_on_the_same_host_does_not_carry_the_key(
+        self, anthropic_settings, monkeypatch, base_url
+    ):
         """Same scheme only, on purpose (it fails safe): an `http` base URL that redirects to `https` on one host
-        is another origin, so the second hop goes without the key. The base URL to configure is the `https` one."""
+        is another origin, so the second hop goes without the key, also when both hops use one port number. The
+        base URL to configure is the `https` one."""
         seen = self._install(monkeypatch, [self._redirect("https://proxy.example/v1/v1/messages")])
 
-        await self._complete(self._settings(anthropic_settings, base_url="http://proxy.example/v1"))
+        await self._complete(self._settings(anthropic_settings, base_url=base_url))
 
         assert [(r.url.scheme, *self._credentials(r)) for r in seen] == [
             ("http", "proxy.example", "proxy-the-key", None),
@@ -1503,6 +1509,20 @@ class TestXApiKeyHeader:
         assert [self._credentials(r) for r in seen] == [
             ("proxy.example", "proxy-the-key", None),
             ("proxy.example", "proxy-the-key", None),
+        ]
+
+    async def test_an_internationalised_host_is_the_endpoints_origin_as_httpx_spells_it(
+        self, anthropic_settings, monkeypatch
+    ):
+        """The request URL the hook sees is the normalised one (`https://xn--bcher-kva.example/...`): the configured
+        host must be compared in that spelling, or the key is dropped on the endpoint's own first request."""
+        seen = self._install(monkeypatch, [self._redirect("https://bücher.example/elsewhere/v1/messages")])
+
+        await self._complete(self._settings(anthropic_settings, base_url="https://bücher.example/v1"))
+
+        assert [self._credentials(r) for r in seen] == [
+            ("bücher.example", "proxy-the-key", None),
+            ("bücher.example", "proxy-the-key", None),
         ]
 
     @pytest.mark.parametrize("method", ["complete", "stream_turn"])
