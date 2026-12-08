@@ -721,3 +721,44 @@ async def test_the_retry_after_a_cut_does_not_surface_again_what_the_kept_turns_
     assert _roles(retry) == ["user", "system", "assistant", "user", "system"]  # precondition: turn 1 is gone
     # turn 2's tools stay where they are; turn 3, which had no record, gains turn 1's and nothing else
     assert _additions(retry) == [(1, ["t8", "t2"]), (4, ["t5", "t6"])]
+
+
+# ── no tool declared normally (review fix B5): list mode ─────────────────────────────────────────────────────
+
+
+NO_CORE = [n for n in NAMES if n not in (DEFAULT_TOOL, MEMORY_TOOL)]  # above the cap (10 tools), no default, no memory
+
+
+def _assert_list_mode(llm: ScriptedAnthropic) -> None:
+    [request] = llm.requests
+    assert len(_declared(request)) == 4  # a fresh list: the cap less the headroom
+    assert _deferred(request) == []
+    assert "system" not in _roles(request)
+    assert BETA not in _betas(llm, 0)
+    assert "defer_loading" not in llm.raw_requests[0]
+    assert "google__" not in _system(request)  # the prompt follows the tools sent, not the registry
+
+
+async def test_a_chat_turn_whose_registry_holds_no_core_tool_sends_its_list_not_deferred_tools(
+    deferred_settings, session_manager, cost_tracker
+):
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(deferred_settings, _replies(1))
+    async with llm:
+        agent = _agent(deferred_settings, llm, session_manager, cost_tracker, registry=_registry(NO_CORE))
+        assert agent.tool_selector is not None
+        assert agent.tool_selector.core(agent.tool_registry.get_schemas()) == []  # precondition
+        await _turns(agent, "alpha")
+
+    _assert_list_mode(llm)
+
+
+async def test_a_headless_run_whose_allowed_tools_hold_no_core_tool_sends_its_list_not_deferred_tools(
+    deferred_settings, session_manager, cost_tracker
+):
+    llm = ScriptedAnthropic(deferred_settings, _replies(1))
+    async with llm:
+        agent = _agent(deferred_settings, llm, session_manager, cost_tracker)
+        await agent.run_headless("alpha", user_id="user1", channel="scheduled", allowed_tools=NO_CORE)
+
+    _assert_list_mode(llm)

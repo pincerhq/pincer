@@ -2504,7 +2504,8 @@ class Agent:
     ) -> ToolPlan | None:
         """Record the tools this turn picked on `carrier` (its user message), and say whether the turn declares
         its tools deferred: with a `ToolPlan` (the whole registry and the core set) when the provider takes
-        them deferred (``defers_tools``), else None and the turn sends `tools`, its list, as before.
+        them deferred (``defers_tools``) and some tool is declared normally (the core set is not empty), else None
+        and the turn sends `tools`, its list, as before.
 
         Whenever the selector applies the record is written, on every wire, so a conversation that fails over
         keeps it (see `_unsurfaced`); a wire that does not defer ignores it. `history` is the messages the
@@ -2515,6 +2516,10 @@ class Agent:
             return None
         core = selector.core(registry)
         _record_surfaced(core, _schema_names(tools), carrier, history)
+        if not core:
+            # Every tool would be deferred, and the API wants one declared normally: the request is the
+            # conversation's list, as on a wire that does not defer
+            return None
         # `is True`: a double of the provider answers a truthy mock
         return ToolPlan(registry, frozenset(core)) if self._llm.defers_tools() is True else None
 
