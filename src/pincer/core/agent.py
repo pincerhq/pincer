@@ -579,15 +579,16 @@ def _unsurfaced(names: Iterable[str], core: Collection[str], history: Iterable[L
     return [name for name in dict.fromkeys(names) if name not in core and name not in surfaced]
 
 
-def _surface_after_skill(
-    plan: ToolPlan, reselected: list[dict[str, Any]], carrier: LLMMessage, history: list[LLMMessage]
+def _record_surfaced(
+    core: Collection[str], names: Iterable[str], carrier: LLMMessage, history: Iterable[LLMMessage]
 ) -> None:
-    """Record on `carrier`, the last tool result of the step that loaded a skill, the tools the reselection ranked
-    that the model has not been given (`_unsurfaced`, against `history`, in-flight results included): the provider
-    renders them as one addition after the step's merged tool results, so they reach the model on the very next
-    request while `tools` and the system prompt stay as they were. The record is saved with the next save, in
-    the same write as the kept list."""
-    carrier.tool_additions = _unsurfaced(_schema_names(reselected), plan.core, history)
+    """Add to the record of `carrier` the tools of `names` that the model has not been given (`_unsurfaced`
+    against `history`, `carrier` and in-flight results included). The record only grows: what `carrier` already
+    surfaced stays. It is written for a turn's user message, for the last tool result of a step that loaded a
+    skill (the provider renders it as one addition after the step's merged tool results, so the tools reach the
+    model on the very next request while `tools` and the system prompt stay as they were) and again for the
+    request retried after a cut. The record is saved with the next save, in the same write as the kept list."""
+    carrier.tool_additions = [*carrier.tool_additions, *_unsurfaced(names, core, history)]
 
 
 def _prompt_tools(plan: ToolPlan | None, tools: list[dict[str, Any]] | None) -> list[str]:
@@ -1285,7 +1286,7 @@ class Agent:
         else:
             registry = self._tools.get_schemas()
             tool_schemas = (await self._turn_tools(session, registry, text)).tools
-            tool_plan = self._plan_turn(registry, tool_schemas, user_msg, session.messages)
+            tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages)
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -1451,7 +1452,7 @@ class Agent:
                             language = await self._preferred_language(user_id, read=read_language)
                             system_prompt = await build_prompt(_schema_names(tool_schemas), language)
                         else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
-                            _surface_after_skill(tool_plan, reselected, result_msg, session.messages)
+                            _record_surfaced(tool_plan.core, _schema_names(reselected), result_msg, session.messages)
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -1548,7 +1549,7 @@ class Agent:
         tool_schemas = (await self._select_tools(candidates, prompt)).tools if candidates is not None else None
         # Declared deferred like a chat turn (the allowed subset is the registry), the record on the one user message
         tool_plan = (
-            self._plan_turn(candidates, tool_schemas, messages[0], messages)
+            self._record_and_plan(candidates, tool_schemas, messages[0], messages)
             if candidates is not None and tool_schemas is not None
             else None
         )
@@ -1628,7 +1629,7 @@ class Agent:
                                 tool_names=_schema_names(tool_schemas),
                             )
                         else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
-                            _surface_after_skill(tool_plan, reselected, messages[-1], messages)
+                            _record_surfaced(tool_plan.core, _schema_names(reselected), messages[-1], messages)
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -1812,7 +1813,7 @@ class Agent:
         if self._tools.has_tools:
             registry = self._tools.get_schemas()
             tool_schemas = (await self._turn_tools(session, registry, text)).tools
-            tool_plan = self._plan_turn(registry, tool_schemas, user_msg, session.messages)
+            tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages)
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -1957,7 +1958,7 @@ class Agent:
                             language = await self._preferred_language(user_id, read=memory)
                             system_prompt = await build_prompt(_schema_names(tool_schemas), language)
                         else:  # declared deferred: the prompt stays, the skill's tools arrive in an addition
-                            _surface_after_skill(tool_plan, reselected, result_msg, session.messages)
+                            _record_surfaced(tool_plan.core, _schema_names(reselected), result_msg, session.messages)
 
                 if iteration_had_error:
                     consecutive_errors += 1
@@ -2468,7 +2469,7 @@ class Agent:
         session.metadata[TOOL_LIST_KEY] = json.dumps(_schema_names(selected.tools))
         return selected
 
-    def _plan_turn(
+    def _record_and_plan(
         self,
         registry: list[dict[str, Any]],
         tools: list[dict[str, Any]],
@@ -2487,7 +2488,7 @@ class Agent:
         if selector is None or not selector.applies(registry):
             return None
         core = selector.core(registry)
-        carrier.tool_additions = _unsurfaced(_schema_names(tools), core, history)
+        _record_surfaced(core, _schema_names(tools), carrier, history)
         # `is True`: a double of the provider answers a truthy mock
         return ToolPlan(registry, frozenset(core)) if self._llm.defers_tools() is True else None
 
