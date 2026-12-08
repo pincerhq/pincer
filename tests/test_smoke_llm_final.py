@@ -1468,9 +1468,9 @@ def test_the_layout_names_a_marker_wherever_it_is_found_and_never_the_text(smoke
         {"index": 1, "name": "late", "deferred": True, "cache_control": {"type": "ephemeral"}}
     ]
     assert layout["messages"] == [
-        {"role": "user", "blocks": [["text", 2]]},
-        {"role": "user", "blocks": [["text", 1]]},
-        {"role": "assistant", "blocks": [["text:cache_control", 1]]},
+        {"role": "user", "blocks": [["text", 2]], "chars": [11, 1]},  # lengths only: "SECRET-USER" is 11
+        {"role": "user", "blocks": [["text", 1]], "chars": [14]},
+        {"role": "assistant", "blocks": [["text:cache_control", 1]], "chars": [1]},
     ]
     assert layout["system"] == [{"blocks": 1, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
     assert "SECRET" not in json.dumps(layout)
@@ -1500,12 +1500,16 @@ def _cp_script(*, c1_read=9484, c2_read=12900, c3_read=12900, cold_read=0, c1_b=
 NONCES = ("pppp0000", "cccc1111", "dddd2222", "eeee3333")
 
 
-async def _cache_probe(smoke, settings, scripted, prices, *, gate=None):
+C123 = ["c1", "c2", "c3"]  # probe 2's chains: R1's parameters, plain, no binding (two-block user message)
+
+
+async def _cache_probe(smoke, settings, scripted, prices, *, gate=None, chains=None):
     async with ScriptedAnthropic(settings, scripted) as llm:
         gate = gate or smoke.RequestGate(20, 5.0)
         probe = await smoke.run_cache_probe(
-            llm.provider, settings, gate=gate, prices=prices, nonces=NONCES, emit=lambda _line: None
-        )
+            llm.provider, settings, gate=gate, prices=prices, nonces=NONCES, emit=lambda _line: None,
+            chains=smoke.cache_probe_chains(chains) if chains else (),
+        )  # fmt: skip
     return probe, llm, gate
 
 
@@ -1516,7 +1520,7 @@ def _added(request):
 async def test_the_chains_send_r1s_shape_with_two_text_blocks_and_differ_only_in_the_request_parameters(
     smoke, deferred_settings, prices
 ):
-    probe, llm, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices)
+    probe, llm, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices, chains=C123)
 
     assert len(llm.requests) == 6  # precondition: the three chains ran
     a1, b1, a2, b2, a3, b3 = llm.requests
@@ -1557,7 +1561,7 @@ async def test_the_chains_send_r1s_shape_with_two_text_blocks_and_differ_only_in
 async def test_the_replies_are_replayed_with_their_thinking_blocks_as_pincer_stores_them(
     smoke, deferred_settings, prices
 ):
-    _, llm, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices)
+    _, llm, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices, chains=C123)
 
     reply = llm.requests[1]["messages"][2]  # C1-B's assistant message: C1-A's reply
     assert [b["type"] for b in reply["content"]] == ["thinking", "text"]  # not dropped
@@ -1566,7 +1570,7 @@ async def test_the_replies_are_replayed_with_their_thinking_blocks_as_pincer_sto
 
 async def test_the_probe_says_per_chain_how_much_b_read_back_wrote_and_thought(smoke, deferred_settings, prices):
     # C1-B read 9,484 of A's 12,902 (the R1 miss); C2-B and C3-B read 12,900
-    probe, _, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices)
+    probe, _, _ = await _cache_probe(smoke, deferred_settings, _cp_script(), prices, chains=C123)
 
     chains = {c.name: c for c in probe.chains}
     assert [(c.a.usage.prompt_tokens, c.unread) for c in chains.values()] == [(12902, 3418), (12902, 2), (12902, 2)]
@@ -1610,29 +1614,11 @@ async def test_a_request_over_the_breakpoint_limit_is_refused_before_anything_is
     assert llm.requests == []  # nothing was sent: the whole probe is checked first
 
 
-async def test_an_explicit_marker_goes_on_the_last_block_of_the_first_addition_and_makes_four_breakpoints(
-    smoke, deferred_settings
-):
-    async with ScriptedAnthropic(deferred_settings, []) as llm:
-        registry = smoke._cacheprobe_registry()
-        first, second = smoke._chain_requests(
-            llm.provider, registry, chain_nonce="n" * 8, variant="r1", new_addition=True, marker=True, reply=None
-        )
-        plain = smoke._chain_requests(
-            llm.provider, registry, chain_nonce="n" * 8, variant="r1", new_addition=True, marker=False, reply=None
-        )[1]
-
-    assert [smoke._breakpoints(r) for r in (first, second, plain)] == [3, 4, 3]
-    marked = second["messages"][1]["content"]
-    assert marked[14]["cache_control"] == {"type": "ephemeral"} and all("cache_control" not in b for b in marked[:14])
-    assert second["messages"][4]["content"][-1].get("cache_control") is None  # the second addition is not marked
-
-
 async def test_a_b_the_api_refuses_is_reported_verbatim_and_the_other_chains_go_on(smoke, deferred_settings, prices):
     wording = "thinking.block_binding: mismatch"
     script = _cp_script(c1_b=Reject(400, wording))
 
-    probe, llm, _ = await _cache_probe(smoke, deferred_settings, script, prices)
+    probe, llm, _ = await _cache_probe(smoke, deferred_settings, script, prices, chains=C123)
 
     assert len(llm.requests) == 6 and probe.verdict == "DONE"  # precondition: every request was sent
     c1 = probe.chains[0]
@@ -1664,25 +1650,104 @@ def test_the_dry_run_prints_every_request_with_its_layout_and_parameters_and_no_
     layouts = [line for line in out.splitlines() if line.startswith("chain ") and ": messages:" in line]
     params = [line for line in out.splitlines() if line.startswith("chain ") and ": params:" in line]
     assert code == 0 and len(plan) == 6 and len(layouts) == 6 and len(params) == 6 and build.llm.requests == []
-    assert "expected cost $0.10; live stop at 9 requests or $0.14; nothing was sent" in out
+    assert [line.split(" check=")[1].split(" ")[0] for line in plan] == [
+        f"cache-probe/p{n}-{x}" for n in (1, 2, 3) for x in "AB"
+    ]
+    assert "worst case $0.106; live stop at 9 requests or $0.14; nothing was sent" in out
     assert (
-        "chain c1 request A: messages: user[text:2], system[tool_addition:15]; tools: 50 declared, 30 deferred"
+        "chain p1 request A: messages: user[text:2], system[tool_addition:15]; tools: 50 declared, 30 deferred"
         in layouts[0]
     )
+    # P1: B carries the marker on the 15th block of the first addition (a run of its own)
     assert (
-        "user[text:2], system[tool_addition:15], assistant[text:1], user[text:2], system[tool_addition:7]" in layouts[1]
+        "system[tool_addition:14 tool_addition:cache_control:1], assistant[text:1], user[text:2], "
+        "system[tool_addition:7]" in layouts[1]
+    )
+    # P2: one merged block per user message; P3: the same two blocks (their order is not in a layout)
+    assert (
+        "user[text:1], system[tool_addition:15], assistant[text:1], user[text:1], system[tool_addition:7]" in layouts[3]
     )
     assert (
-        "markers: tool 49={'type': 'ephemeral', 'ttl': '1h'}; system={'type': 'ephemeral', 'ttl': '1h'}" in layouts[0]
+        "user[text:2], system[tool_addition:15], assistant[text:1], user[text:2], system[tool_addition:7]" in layouts[5]
     )
-    assert (
-        "thinking={'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}} effort=medium"
-        in params[0]
-    )
-    assert "thinking=- effort=- betas=['inline-tools-2026-09-15']" in params[2]
-    assert "thinking={'type': 'adaptive'} effort=medium betas=['inline-tools-2026-09-15']" in params[4]
+    # the block sizes show the order without any text: context 379 characters first (P1), merged (P2), last (P3)
+    assert "user text sizes: 0:379+54" in layouts[0] and "user text sizes: 0:435, 3:415" in layouts[3]
+    assert "user text sizes: 0:54+379, 3:34+379" in layouts[5]
+    assert all("thinking=- effort=- betas=['inline-tools-2026-09-15']" in line for line in params)
     for text_ in ("Say hi", "Say bye", "Reference table", "Looks up one kind", "Current date"):
         assert text_ not in out
+
+
+def test_the_chains_to_run_can_be_chosen_and_an_unknown_one_is_refused(smoke, capsys, deferred_settings):
+    build = _provider_builder(deferred_settings, [])
+    code = smoke.main(["--cache-probe", "--cache-chains", "p4", "--dry-run"], settings=deferred_settings, build=build)
+    out = capsys.readouterr().out
+    assert code == 0 and "chain p4 request A:" in out and "chain p1 request A:" not in out
+    assert "worst case $0.060; live stop at 5 requests" in out
+
+    for argv, message in [
+        (["--cache-probe", "--cache-chains", "p1,zz", "--dry-run"], "unknown chain(s) zz"),
+        (["--cache-chains", "p1", "--dry-run"], "--cache-chains goes with --cache-probe"),
+    ]:
+        with pytest.raises(SystemExit):
+            smoke.main(argv, settings=deferred_settings, build=build)
+        assert message in capsys.readouterr().err
+
+
+async def test_the_candidate_chains_differ_from_the_plain_one_only_where_they_should(smoke, deferred_settings, prices):
+    script = [_cp_reply(9700, 3200, 0), _cp_reply(0, 3400, 9900)] + [
+        _cp_reply(0, 3200, 9700),
+        _cp_reply(0, 3400, 9900),
+    ] * 2
+    _, llm, _ = await _cache_probe(smoke, deferred_settings, script, prices)  # p1, p2, p3
+    p1a, p1b, p2a, p2b, p3a, p3b = llm.requests
+
+    def blocks(request, i):
+        return (
+            [b["text"][:12] for b in request["messages"][i]["content"]]
+            if isinstance(request["messages"][i]["content"], list)
+            else None
+        )
+
+    def breakpoints(request):
+        return smoke._breakpoints(request)
+
+    # P1: the marker is on B only, on the last block of the first addition, and makes four breakpoints
+    assert [breakpoints(r) for r in (p1a, p1b)] == [3, 4]
+    assert p1b["messages"][1]["content"][14]["cache_control"] == {"type": "ephemeral"}
+    assert all("cache_control" not in b for b in p1b["messages"][1]["content"][:14])
+    assert p1b["messages"][4]["content"][-1].get("cache_control") is None  # the second addition is not marked
+    # P2: the context and the text are ONE block (context first), in both user messages
+    for request, i in ((p2a, 0), (p2b, 0), (p2b, 3)):
+        content = request["messages"][i]["content"]
+        assert not isinstance(content, list) or len(content) == 1  # a string, or a list of one block
+    merged = p2a["messages"][0]["content"]
+    merged_text = merged if isinstance(merged, str) else merged[0]["text"]
+    assert merged_text.startswith("[Current date and time]") and "[chain dddd2222]" in merged_text
+    # P3: the context block comes after the text in both user messages
+    for i in (0, 3):
+        first, second = p3b["messages"][i]["content"]
+        assert second["text"].startswith("[Current date and time]") and not first["text"].startswith("[Current")
+    # P1 and P3 have no other marker; everything else is the plain chain's
+    assert [breakpoints(r) for r in (p2a, p2b, p3a, p3b)] == [3, 3, 3, 3]
+    assert all("thinking" not in r and "output_config" not in r for r in llm.requests)
+
+
+async def test_chain_p4_marks_the_context_block_of_the_first_user_message_in_both_requests(
+    smoke, deferred_settings, prices
+):
+    script = [_cp_reply(9700, 3200, 0), _cp_reply(0, 3400, 9900)]
+    _, llm, _ = await _cache_probe(smoke, deferred_settings, script, prices, chains=["p4"])
+    a, b = llm.requests
+
+    for request in (a, b):
+        first = request["messages"][0]["content"]
+        assert first[0]["text"].startswith("[Current date and time]") and first[0]["cache_control"] == {
+            "type": "ephemeral"
+        }
+        assert "cache_control" not in first[1]
+        assert smoke._breakpoints(request) == 4
+    assert "cache_control" not in b["messages"][3]["content"][0]  # the second user message is not marked
 
 
 def test_a_live_probe_prints_the_chains_and_saves_every_layout(
@@ -1690,17 +1755,27 @@ def test_a_live_probe_prints_the_chains_and_saves_every_layout(
 ):
     monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
     monkeypatch.setattr(smoke, "source_state", lambda repo: {"head": "abc1234", "base": "def5678"})
-    build = _provider_builder(deferred_settings, _cp_script())
+    script = [_cp_reply(9700, 3200, 0), _cp_reply(0, 3400, 12900)] + [
+        _cp_reply(0, 3200, 9700),
+        _cp_reply(0, 1500, 12900),
+    ] * 2
+    build = _provider_builder(deferred_settings, script)
 
     code = smoke.main(["--cache-probe", "--out-dir", str(tmp_path / "out")], settings=deferred_settings, build=build)
 
     printed = capsys.readouterr().out
     assert code == 0, printed
-    assert "chain c1 (R1's request parameters): B read 9484 of A's 12902 tokens (unread 3418)" in printed
-    assert "cache probe: DONE" in printed
+    assert (
+        "chain p1 (marker on the last block of the first addition): B read 12900 of A's 12902 tokens (unread 2)"
+        in printed
+    )
+    assert "chain p3 (context block last): B read 12900" in printed and "cache probe: DONE" in printed
     (path,) = (tmp_path / "out").glob("cache-probe-*.json")
     document = json.loads(path.read_text())
-    assert [c["name"] for c in document["chains"]] == ["c1", "c2", "c3"]
-    b = document["chains"][0]["requests"][1]["layout"]
-    assert b["messages"][0]["blocks"] == [["text", 2]] and b["params"]["thinking"]["type"] == "adaptive"
+    assert [c["name"] for c in document["chains"]] == ["p1", "p2", "p3"]
+    assert document["meta"]["chains"][0] == "p1:plain:two:addition"
+    p1_b = document["chains"][0]["requests"][1]["layout"]
+    assert p1_b["messages"][1]["blocks"] == [["tool_addition", 14], ["tool_addition:cache_control", 1]]
+    p2_a = document["chains"][1]["requests"][0]["layout"]
+    assert p2_a["messages"][0]["blocks"] == [["text", 1]]
     assert "Say hi" not in path.read_text() and "Current date" not in path.read_text()

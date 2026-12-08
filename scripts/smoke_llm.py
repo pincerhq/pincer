@@ -288,8 +288,11 @@ REJECT_UNDECLARED_TOOL = "probe_never_declared"
 
 # ── Cache-read probe (slice 11): is an addition read back when an assistant reply follows it? ──
 CACHEPROBE_MAX_COST_USD = 0.14
-# What the three chains are expected to cost (the first request pays the 1h write of the prefix once)
-CACHEPROBE_EXPECTED_COST_USD = 0.10
+# What a chain costs at most (measured in probes 1 and 2): the first chain's A pays the 1h prefix write, the others' A
+# read it; a B that misses re-writes the addition's tail
+CACHEPROBE_FIRST_A_USD = 0.047
+CACHEPROBE_NEXT_A_USD = 0.0096
+CACHEPROBE_B_MISS_USD = 0.0132
 # Tools the first turn surfaces (as R1's turn 1 did) and the second turn adds
 CACHEPROBE_FIRST_TOOLS = 15
 CACHEPROBE_NEXT_TOOLS = 7
@@ -308,15 +311,23 @@ CACHEPROBE_SYSTEM_REPEATS = 2
 CACHEPROBE_SYSTEM = "You are a terse assistant. Reference table: {facts}"
 # The API allows at most this many explicit and automatic cache breakpoints in a request
 CACHEPROBE_MAX_BREAKPOINTS = 4
-# The chains: (name, what it tests, request parameters, a new addition after the second user turn, an explicit marker
-# on the last block of the first addition). Parameters: "r1" = adaptive thinking, effort medium, block binding
-# (drop_block) and its beta, as R1's requests had; "plain" = none of them; "no-binding" = adaptive thinking and effort
-# medium, without the binding and its beta.
-CACHEPROBE_CHAINS = (
-    ("c1", "R1's request parameters", "r1", True, False),
-    ("c2", "no thinking, effort, binding or binding beta", "plain", True, False),
-    ("c3", "adaptive thinking and effort, no binding", "no-binding", True, False),
+# The chains: (name, what it tests, request parameters, how the user message is laid out, an explicit marker).
+# Parameters: "r1" = adaptive thinking, effort medium, block binding (drop_block) and its beta, as R1's requests had;
+# "plain" = none of them; "no-binding" = adaptive thinking and effort medium, without the binding and its beta.
+# Layout: "two" = a context block, then the text (R1's); "merged" = one block holding both; "last" = the text, then the
+# context block. Marker: "" = none beyond the automatic one; "addition" = an explicit 5-minute cache_control on the last
+# block of the first addition; "context" = on the context block of the first user message.
+CACHEPROBE_CHAIN_SPECS = (
+    ("c1", "R1's request parameters", "r1", "two", ""),
+    ("c2", "no thinking, effort, binding or binding beta", "plain", "two", ""),
+    ("c3", "adaptive thinking and effort, no binding", "no-binding", "two", ""),
+    ("p1", "marker on the last block of the first addition", "plain", "two", "addition"),
+    ("p2", "context merged into one text block", "plain", "merged", ""),
+    ("p3", "context block last", "plain", "last", ""),
+    ("p4", "marker on the context block of the first user message", "plain", "two", "context"),
 )
+# The chains a probe runs unless told otherwise
+CACHEPROBE_DEFAULT_CHAINS = ("p1", "p2", "p3")
 
 Status = Literal["PASS", "FAIL", "SKIP"]
 BuildFn = Callable[[Settings, str, str], BaseLLMProvider]
@@ -1427,6 +1438,13 @@ def _addition_blocks(messages: list[dict[str, Any]]) -> int:
     )
 
 
+def _block_sizes(content: Any) -> list[int]:
+    """The length in characters of each text block of a message (a string is one block): their order, not their text."""
+    if not isinstance(content, list):
+        return [len(content)]
+    return [len(b["text"]) for b in content if b.get("type") == "text"]
+
+
 def _layout(kwargs: dict[str, Any]) -> dict[str, Any]:
     """The shape of a request, with no text: each message's role and its block types in order (a run of one type is
     `[type, count]`), the tools declared and deferred and which carry a cache marker, the system blocks and theirs,
@@ -1463,7 +1481,10 @@ def _layout(kwargs: dict[str, Any]) -> dict[str, Any]:
         "system": [{"blocks": 1, "cache_control": b.get("cache_control")} for b in system]
         if isinstance(system, list)
         else [{"blocks": 1, "cache_control": None}],
-        "messages": [{"role": m["role"], "blocks": blocks(m["content"])} for m in kwargs.get("messages") or []],
+        "messages": [
+            {"role": m["role"], "blocks": blocks(m["content"]), "chars": _block_sizes(m["content"])}
+            for m in kwargs.get("messages") or []
+        ],
         "params": {
             "max_tokens": kwargs.get("max_tokens"),
             "thinking": kwargs.get("thinking"),
@@ -2777,25 +2798,30 @@ def _chain_requests(
     registry: list[dict[str, Any]],
     *,
     chain_nonce: str,
-    variant: str = "r1",
-    new_addition: bool = True,
-    marker: bool = False,
+    chain: ProbeChain,
     reply: LLMResponse | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The two requests of a chain as Pincer builds them (`_build_kwargs` with a ToolPlan): A is [user, addition of the
     first tools]; B is A's messages, the reply (a stand-in text when `reply` is None, for a dry run), a second user
-    turn and, with `new_addition`, an addition of new tools after it. With `marker`, B also carries an explicit
-    5-minute cache_control on the last block of A's addition. A request over the API's breakpoint limit is
-    refused here, before anything is sent."""
+    turn and an addition of new tools after it. The chain says how the user messages are laid out (`blocks`), what
+    the request parameters are (`variant`) and where an explicit 5-minute cache_control goes (`marker`; B carries it,
+    on the last block of A's addition or on the first user message's context block). A request over the API's
+    breakpoint limit is refused here, before anything is sent."""
     core, first_names, next_names = _cacheprobe_names()
     plan = ToolPlan(registry, core)
     system = CACHEPROBE_SYSTEM.format(facts=" ".join([_CITY_FACTS] * CACHEPROBE_SYSTEM_REPEATS))
-    surfaced = {*first_names, *(next_names if new_addition else [])}
+    surfaced = {*first_names, *next_names}
     kept = [t for t in registry if t["name"] in core or t["name"] in surfaced]
+    merged = chain.blocks == "merged"  # the context goes into the text itself: one block, not two
+    context = "" if merged else CACHEPROBE_CONTEXT
+
+    def said(text_: str) -> str:
+        return f"{CACHEPROBE_CONTEXT}\n\n{text_}" if merged else text_
+
     user1 = LLMMessage(
         role=MessageRole.USER,
-        content=f"{CACHEPROBE_TURNS[0]} [chain {chain_nonce}]",
-        context=CACHEPROBE_CONTEXT,
+        content=said(f"{CACHEPROBE_TURNS[0]} [chain {chain_nonce}]"),
+        context=context,
         tool_additions=list(first_names),
     )
     answer = LLMMessage(
@@ -2806,10 +2832,7 @@ def _chain_requests(
         wire=reply.wire if reply else "",
     )
     user2 = LLMMessage(
-        role=MessageRole.USER,
-        content=CACHEPROBE_TURNS[1],
-        context=CACHEPROBE_CONTEXT,
-        tool_additions=list(next_names) if new_addition else [],
+        role=MessageRole.USER, content=said(CACHEPROBE_TURNS[1]), context=context, tool_additions=list(next_names)
     )
 
     def build(history: list[LLMMessage]) -> dict[str, Any]:
@@ -2823,19 +2846,29 @@ def _chain_requests(
             thinking="adaptive",
             tool_plan=plan,
         )
-        if variant == "plain":
+        if chain.variant == "plain":
             kwargs.pop("thinking", None)
             kwargs.pop("output_config", None)
-        elif variant == "no-binding":
+        elif chain.variant == "no-binding":
             kwargs["thinking"] = {k: v for k, v in kwargs["thinking"].items() if k != "block_binding"}
-        if variant != "r1":
+        if chain.variant != "r1":
             kwargs["betas"] = [b for b in kwargs.get("betas", []) if b != BINDING_BETA]
+        if chain.blocks == "last":  # the context block moves behind the text
+            for message in kwargs["messages"]:
+                content = message["content"]
+                if message["role"] == "user" and isinstance(content, list) and len(content) == 2:
+                    message["content"] = [content[1], content[0]]
         return kwargs
 
     first, second = build([user1]), build([user1, answer, user2])
-    if marker:
+    if chain.marker == "addition":
         additions = next(m for m in second["messages"] if m["role"] == "system")
         additions["content"][-1]["cache_control"] = {"type": "ephemeral"}
+    elif chain.marker == "context":
+        for request in (first, second):  # the context block of the first user message, in A and in B alike
+            next(b for b in request["messages"][0]["content"] if b["text"] == CACHEPROBE_CONTEXT)["cache_control"] = {
+                "type": "ephemeral"
+            }
     for request in (first, second):
         if (count := _breakpoints(request)) > CACHEPROBE_MAX_BREAKPOINTS:
             raise BaselineRefused(f"a probe request would carry {count} cache breakpoints; the API allows 4")
@@ -2852,9 +2885,12 @@ def _layout_line(layout: dict[str, Any]) -> str:
         for t in layout["tools"]["marked"]
     )
     system = ", ".join(str(b["cache_control"]) for b in layout["system"])
+    sizes = ", ".join(
+        f"{i}:{'+'.join(map(str, m['chars']))}" for i, m in enumerate(layout["messages"]) if m["role"] == "user"
+    )
     return (
         f"messages: {messages}; tools: {layout['tools']['declared']} declared, {layout['tools']['deferred']} deferred; "
-        f"markers: {marked or '-'}; system={system}; top-level={layout['cache_control']}"
+        f"markers: {marked or '-'}; system={system}; top-level={layout['cache_control']}; user text sizes: {sizes}"
     )
 
 
@@ -2867,13 +2903,44 @@ def _params_line(kwargs: dict[str, Any]) -> str:
     )
 
 
-def cache_probe_plan(settings: Settings) -> list[PlannedRequest]:
+@dataclass(frozen=True)
+class ProbeChain:
+    """What a chain of the cache probe tests: its request parameters, the layout of its user messages and where its
+    explicit cache marker goes (see CACHEPROBE_CHAIN_SPECS)."""
+
+    name: str
+    label: str
+    variant: str = "plain"
+    blocks: str = "two"
+    marker: str = ""
+
+
+def cache_probe_chains(names: Sequence[str] = CACHEPROBE_DEFAULT_CHAINS) -> list[ProbeChain]:
+    """The chains called `names`, in that order; an unknown name is an error."""
+    known = {spec[0]: ProbeChain(*spec) for spec in CACHEPROBE_CHAIN_SPECS}
+    if unknown := [n for n in names if n not in known]:
+        raise ValueError(f"unknown chain(s) {', '.join(unknown)}; known: {', '.join(known)}")
+    return [known[n] for n in names]
+
+
+def cache_probe_worst_case(chains: int) -> float:
+    """The most a probe of `chains` chains costs when every B misses (measured costs of probes 1 and 2)."""
+    return CACHEPROBE_FIRST_A_USD + (chains - 1) * CACHEPROBE_NEXT_A_USD + chains * CACHEPROBE_B_MISS_USD
+
+
+def cache_probe_plan(settings: Settings, chains: Sequence[ProbeChain]) -> list[PlannedRequest]:
     target = f"{settings.default_provider}:{BASELINE_MODEL}"
     return [
         PlannedRequest(
-            target, f"cache-probe/{name}-{part}", BASELINE_MODEL, CACHEPROBE_MAX_TOKENS, "medium", "adaptive", False
+            target,
+            f"cache-probe/{chain.name}-{part}",
+            BASELINE_MODEL,
+            CACHEPROBE_MAX_TOKENS,
+            "-" if chain.variant == "plain" else "medium",
+            "-" if chain.variant == "plain" else "adaptive",
+            False,
         )
-        for name, *_ in CACHEPROBE_CHAINS
+        for chain in chains
         for part in ("A", "B")
     ]
 
@@ -2885,6 +2952,7 @@ async def run_cache_probe(
     gate: RequestGate,
     prices: PriceTable,
     nonces: Sequence[str],
+    chains: Sequence[ProbeChain] = (),
     emit: Callable[[str], object] = print,
 ) -> CacheProbe:
     """Three chains, each request A then request B, usage only: X reproduces R1's miss (B ends with a new addition,
@@ -2895,26 +2963,19 @@ async def run_cache_probe(
     reply A returned, sent back as Pincer stores it."""
     registry = mark_nonce(_cacheprobe_registry(), nonces[0], [t["name"] for t in _cacheprobe_registry()[:1]])
     probe = CacheProbe()
-    for _name, _label, variant, new_addition, marker in CACHEPROBE_CHAINS:  # over the limit: nothing is sent
-        _chain_requests(
-            provider, registry, chain_nonce=nonces[1], variant=variant, new_addition=new_addition, marker=marker,
-            reply=None,
-        )  # fmt: skip
+    chains = chains or cache_probe_chains()
+    for chain in chains:  # a request over the breakpoint limit: nothing is sent
+        _chain_requests(provider, registry, chain_nonce=nonces[1], chain=chain, reply=None)
     with capture_requests(gate, "anthropic", prices) as calls:
-        for index, (name, label, variant, new_addition, marker) in enumerate(CACHEPROBE_CHAINS):
+        for index, chain in enumerate(chains):
+            name, label = chain.name, chain.label
             chain_nonce = nonces[1 + index]
-            first, _ = _chain_requests(
-                provider, registry, chain_nonce=chain_nonce, variant=variant, new_addition=new_addition,
-                marker=marker, reply=None,
-            )  # fmt: skip
+            first, _ = _chain_requests(provider, registry, chain_nonce=chain_nonce, chain=chain, reply=None)
             records: list[RequestRecord] = []
             reply: LLMResponse | None = None
             for part in ("A", "B"):
                 if part == "B":
-                    _, second = _chain_requests(
-                        provider, registry, chain_nonce=chain_nonce, variant=variant, new_addition=new_addition,
-                        marker=marker, reply=reply,
-                    )  # fmt: skip
+                    _, second = _chain_requests(provider, registry, chain_nonce=chain_nonce, chain=chain, reply=reply)
                 try:
                     message = await provider._call_with_retry(first if part == "A" else second)
                 except LiveLimitReached as e:
@@ -2993,18 +3054,15 @@ def save_cache_probe(probe: CacheProbe, meta: dict[str, Any], out_dir: Path) -> 
     return path
 
 
-def cache_probe_layouts(provider: AnthropicCompatibleProvider) -> list[str]:
+def cache_probe_layouts(provider: AnthropicCompatibleProvider, chains: Sequence[ProbeChain]) -> list[str]:
     """What every request of the probe would be, built the way a live run builds it and not sent: one line each."""
     registry = mark_nonce(_cacheprobe_registry(), "0" * 16, [t["name"] for t in _cacheprobe_registry()[:1]])
     lines = []
-    for name, _label, variant, new_addition, marker in CACHEPROBE_CHAINS:
-        first, second = _chain_requests(
-            provider, registry, chain_nonce="0" * 16, variant=variant, new_addition=new_addition, marker=marker,
-            reply=None,
-        )  # fmt: skip
+    for chain in chains:
+        first, second = _chain_requests(provider, registry, chain_nonce="0" * 16, chain=chain, reply=None)
         for part, request in (("A", first), ("B", second)):
-            lines.append(f"chain {name} request {part}: {_layout_line(_layout(request))}")
-            lines.append(f"chain {name} request {part}: params: {_params_line(request)}")
+            lines.append(f"chain {chain.name} request {part}: {_layout_line(_layout(request))}")
+            lines.append(f"chain {chain.name} request {part}: params: {_params_line(request)}")
     return lines
 
 
@@ -3013,31 +3071,42 @@ def _cache_probe_main(args: argparse.Namespace, settings: Settings, build: Build
         for problem in problems:
             print(f"  FAIL  cache probe target: {problem}")
         return 1
-    planned = cache_probe_plan(settings)
+    chains = _selected_chains(args)
+    planned = cache_probe_plan(settings, chains)
     footer = (
-        f"{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); expected cost "
-        f"${CACHEPROBE_EXPECTED_COST_USD:.2f}; live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests or "
-        f"${CACHEPROBE_MAX_COST_USD:.2f}"
+        f"{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); worst case "
+        f"${cache_probe_worst_case(len(chains)):.3f}; live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests "
+        f"or ${CACHEPROBE_MAX_COST_USD:.2f}"
     )
     if args.dry_run:
         for request in planned:
             print(redact(_plan_line(request), settings))
         provider = build(settings, "anthropic", BASELINE_MODEL)
         try:
-            for line in cache_probe_layouts(cast("AnthropicCompatibleProvider", provider)):
+            for line in cache_probe_layouts(cast("AnthropicCompatibleProvider", provider), chains):
                 print(line)
         finally:
             asyncio.run(provider.close())
         print(f"\n{footer}; nothing was sent")
         return 0
     assert out_dir is not None  # `_baseline_out_dir` requires it for a live run
-    return asyncio.run(_cache_probe_live(settings, build, out_dir, len(planned)))
+    return asyncio.run(_cache_probe_live(settings, build, out_dir, len(planned), chains))
 
 
-async def _cache_probe_live(settings: Settings, build: BuildFn, out_dir: Path, planned: int) -> int:
+def _selected_chains(args: argparse.Namespace) -> list[ProbeChain]:
+    return (
+        cache_probe_chains([n for n in args.cache_chains.split(",") if n])
+        if args.cache_chains
+        else cache_probe_chains()
+    )
+
+
+async def _cache_probe_live(
+    settings: Settings, build: BuildFn, out_dir: Path, planned: int, chains: Sequence[ProbeChain]
+) -> int:
     provider = build(settings, "anthropic", BASELINE_MODEL)
     # the prefix nonce, then one per chain, all the same length: the same tokens, a different cache key
-    nonces = tuple(secrets.token_hex(8) for _ in range(1 + len(CACHEPROBE_CHAINS)))
+    nonces = tuple(secrets.token_hex(8) for _ in range(1 + len(chains)))
     try:
         probe = await run_cache_probe(
             cast("AnthropicCompatibleProvider", provider),
@@ -3045,13 +3114,14 @@ async def _cache_probe_live(settings: Settings, build: BuildFn, out_dir: Path, p
             gate=RequestGate(planned + BASELINE_SLACK_REQUESTS, CACHEPROBE_MAX_COST_USD),
             prices=load_price_table(),
             nonces=nonces,
+            chains=chains,
             emit=lambda line: print(redact(line, settings)),
         )
     finally:
         await provider.close()
     meta = {
         "model": BASELINE_MODEL,
-        "chains": [c[0] + ":" + c[2] for c in CACHEPROBE_CHAINS],
+        "chains": [f"{c.name}:{c.variant}:{c.blocks}:{c.marker or '-'}" for c in chains],
         "prompt_cache_ttl": settings.prompt_cache_ttl,
         "nonces": nonces,
         "source": source_state(Path(__file__).resolve().parents[1]),
@@ -3986,6 +4056,12 @@ def main(
         "trailing addition, and one explicit marker on the last block of the first addition (needs --out-dir)",
     )
     ap.add_argument(
+        "--cache-chains",
+        metavar="NAMES",
+        help=f"with --cache-probe: the chains to run, comma-separated (default: {','.join(CACHEPROBE_DEFAULT_CHAINS)}; "
+        f"known: {','.join(spec[0] for spec in CACHEPROBE_CHAIN_SPECS)})",
+    )
+    ap.add_argument(
         "--rejection-probe",
         action="store_true",
         help=f"live, a few cents: six one-token requests on {BASELINE_MODEL} (a control the API must take, and five "
@@ -4052,6 +4128,13 @@ def main(
         ap.error("--turns, --compare and --max-cost go with --cost-baseline")
     if args.turns is not None and not 1 <= args.turns <= len(BASELINE_TURNS):
         ap.error(f"--turns must be between 1 and {len(BASELINE_TURNS)}")
+    if args.cache_chains:
+        if not args.cache_probe:
+            ap.error("--cache-chains goes with --cache-probe")
+        try:
+            cache_probe_chains([n for n in args.cache_chains.split(",") if n])
+        except ValueError as e:
+            ap.error(f"--cache-chains: {e}")
     if (args.compaction_pair or args.rejection_probe or args.cache_probe) and (
         args.cost_baseline or args.census or args.selection_check or args.deferred_probe
     ):
