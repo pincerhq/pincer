@@ -24,7 +24,7 @@ they need at the end (the head tools above that are missing, then the top
 ``headroom`` ranked matches), so the tools already sent stay a cached prefix. Only
 a list that would pass the max is selected afresh (issue #357, Q21).
 
-``select`` returns a ``Selection``: the turn's whole list.
+``select`` returns the turn's whole list, in sent order.
 
 The index syncs in the background, so a cold start (model download, first
 embedding of every tool) never blocks a turn: until it is ready, and whenever
@@ -38,7 +38,6 @@ import asyncio
 import fnmatch
 import hashlib
 import logging
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pincer.core.log_once import LogOncePerKey
@@ -81,13 +80,6 @@ def _index_version(schemas: list[dict[str, Any]]) -> str:
         digest.update(description.encode())
         digest.update(b"\0")
     return digest.hexdigest()
-
-
-@dataclass(frozen=True)
-class Selection:
-    """A turn's tools: the whole list, in sent order."""
-
-    tools: list[dict[str, Any]]
 
 
 def _grown(
@@ -137,14 +129,14 @@ class ToolSelector:
         query: str,
         recent_tool_names: Iterable[str] = (),
         kept: Sequence[str] = (),
-    ) -> Selection:
+    ) -> list[dict[str, Any]]:
         """The turn's tools. `kept` is the conversation's list so far: the turn's new tools (missing
         head tools, then the top `tool_selection_headroom` ranked ones) are appended after it, so the
         tools already sent stay a cached prefix. Past `tool_selection_max`, or with no list yet, the
         tools are selected fresh, filling to max - headroom in registry order (issue #357, Q21)."""
         limit = self._settings.tool_selection_max
         if not self.applies(schemas):
-            return Selection(schemas)
+            return schemas
 
         registered = {s["name"] for s in schemas}
         head = self._fit_head(self._head(schemas, recent_tool_names))
@@ -183,7 +175,7 @@ class ToolSelector:
             self._last_fallback = None
         else:
             self._log_fallback(fallback, [s["name"] for s in schemas if s["name"] not in chosen], len(schemas))
-        return Selection(selected)
+        return selected
 
     # ── Selection ─────────────────────────────────────────
 

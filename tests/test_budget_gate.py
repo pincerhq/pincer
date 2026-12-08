@@ -23,7 +23,6 @@ from pincer.llm.base import BaseLLMProvider, LLMResponse, StreamTurnEvent, ToolC
 from pincer.llm.cost_tracker import CostTracker
 from pincer.repositories.costs import CostLogRepository
 from pincer.services.costs import CostService
-from pincer.tools.selection import Selection
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -1156,7 +1155,7 @@ class _RecordingSelector:
 
     async def select(self, schemas: list[dict[str, Any]], query: str, *args: Any, **kwargs: Any) -> Any:
         self.calls.append(query)
-        return Selection(schemas)
+        return schemas
 
 
 @pytest.mark.parametrize("budget", ["reached", "unreadable"])

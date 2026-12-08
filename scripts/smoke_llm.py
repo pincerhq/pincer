@@ -1761,7 +1761,7 @@ async def warm_selection(
                 return SelectionCheck(applies=True, detail=f"the tool index was not ready after {wait_s:g}s ({reason})")
             await asyncio.sleep(min(poll_s, max(wait_s / 10, 0.01)))
     first = await selector.select(schemas, first_prompt)
-    kept = [t["name"] for t in first.tools]
+    kept = [t["name"] for t in first]
     if first_expected and not any(name.startswith(first_expected) for name in kept):
         detail = f"turn 1's list holds {len(kept)} tools and no tool starting {first_expected!r} is in it"
         return SelectionCheck(True, True, len(kept), (), False, detail)
@@ -1773,7 +1773,7 @@ async def warm_selection(
         later_added: list[tuple[str, ...]] = []
         for prompt in later_prompts:  # each turn appends to the list the turn before left
             grown = await selector.select(schemas, prompt, kept=kept)
-            offered = [t["name"] for t in grown.tools]
+            offered = [t["name"] for t in grown]
             later_added.append(tuple(name for name in offered if name not in kept))
             kept = offered
         if later_added:
@@ -1781,7 +1781,7 @@ async def warm_selection(
             detail += f"; predicted from the user text alone: {'; '.join(turns)}"
         return SelectionCheck(True, True, fresh, (), True, detail, tuple(later_added))
     later = await selector.select(schemas, topic_prompt, kept=kept)
-    offered = [t["name"] for t in later.tools]
+    offered = [t["name"] for t in later]
     added = [name for name in offered if name not in kept]
     found = any(name.startswith(expected_prefix) for name in offered)
     detail = (

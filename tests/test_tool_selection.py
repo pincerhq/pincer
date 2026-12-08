@@ -112,7 +112,7 @@ def selection_settings(settings: Settings, request: pytest.FixtureRequest) -> Se
 async def test_at_or_below_limit_returns_schemas_unchanged(selection_settings: Settings) -> None:
     session = FakeIndexSession()
     schemas = _schemas([f"t{i}" for i in range(127)])
-    assert (await _selector(FakeManager(session), selection_settings).select(schemas, "hello")).tools is schemas
+    assert (await _selector(FakeManager(session), selection_settings).select(schemas, "hello")) is schemas
     assert session.calls == []
 
 
@@ -145,10 +145,8 @@ async def test_an_openai_failover_selects_what_an_anthropic_only_deployment_sele
     failover = settings.model_copy(update={"fallback_providers": ["openai"]})
     schemas = _schemas(_registry_names())
 
-    only = (await _selector(FakeManager(FakeIndexSession(["filler_150"])), settings).select(schemas, "x")).tools
-    with_failover = (
-        await _selector(FakeManager(FakeIndexSession(["filler_150"])), failover).select(schemas, "x")
-    ).tools
+    only = await _selector(FakeManager(FakeIndexSession(["filler_150"])), settings).select(schemas, "x")
+    with_failover = await _selector(FakeManager(FakeIndexSession(["filler_150"])), failover).select(schemas, "x")
 
     assert len(only) == 127 - 27  # precondition: Anthropic-only selects, down to cap minus headroom
     assert _names(with_failover) == _names(only)
@@ -162,11 +160,7 @@ async def test_selection_tiers_budget_and_registry_order(selection_settings: Set
     session = FakeIndexSession(ranking)
 
     selected = _names(
-        (
-            await _selector(FakeManager(session), selection_settings).select(
-                _schemas(names), "Ruf mich an", ["filler_100"]
-            )
-        ).tools
+        await _selector(FakeManager(session), selection_settings).select(_schemas(names), "Ruf mich an", ["filler_100"])
     )
 
     assert len(selected) == 127
@@ -186,7 +180,7 @@ async def test_default_list_override_replaces_head(selection_settings: Settings)
     # The ranking only names tools past the budget, so everything else comes from the head.
     selector = _selector(FakeManager(FakeIndexSession(["filler_150"]), memory_tools=[]), settings)
 
-    selected = _names((await selector.select(_schemas(_registry_names()), "x")).tools)
+    selected = _names(await selector.select(_schemas(_registry_names()), "x"))
 
     assert [n for n in selected if n.startswith("filler_00")] == [f"filler_00{i}" for i in range(10)]
     assert "filler_150" in selected
@@ -221,7 +215,7 @@ async def test_stale_search_resyncs_and_retries(selection_settings: Settings) ->
     await selector.select(schemas, "a")
 
     session.version = ""  # memory server restarted and lost its in-memory index
-    selected = _names((await selector.select(schemas, "b")).tools)
+    selected = _names(await selector.select(schemas, "b"))
 
     assert session.count("tool_index_sync") == 2
     assert "filler_150" in selected
@@ -241,9 +235,7 @@ async def test_failure_falls_back_to_head_then_registry_order(
     names = _registry_names()
 
     with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
-        selected = _names(
-            (await _selector(FakeManager(session), settings).select(_schemas(names), "Ruf mich an")).tools
-        )
+        selected = _names(await _selector(FakeManager(session), settings).select(_schemas(names), "Ruf mich an"))
 
     rest = [n for n in names if n not in HEAD][: 127 - len(HEAD)]
     assert set(selected) == set(HEAD) | set(rest)
@@ -290,7 +282,7 @@ async def test_disconnected_server_is_quiet_after_one_warning(
 
     with caplog.at_level(logging.INFO, logger="pincer.tools.selection"):
         for _ in range(3):
-            selected = _names((await selector.select(schemas, "x")).tools)
+            selected = _names(await selector.select(schemas, "x"))
         await asyncio.sleep(0)
 
     assert len(selected) == 127
@@ -309,9 +301,9 @@ async def test_ranking_starts_once_server_connects(selection_settings: Settings)
     selector = _selector(manager, selection_settings)
     schemas = _schemas(_registry_names())
 
-    first = _names((await selector.select(schemas, "x")).tools)
+    first = _names(await selector.select(schemas, "x"))
     manager.connected = True
-    second = _names((await selector.select(schemas, "x")).tools)
+    second = _names(await selector.select(schemas, "x"))
 
     assert "filler_150" not in first
     assert "filler_150" in second
@@ -328,7 +320,7 @@ async def test_old_server_names_dropped_tools_once_at_info(
 
     with caplog.at_level(logging.INFO, logger="pincer.tools.selection"):
         await asyncio.sleep(0)
-        selected = _names((await selector.select(schemas, "x")).tools)
+        selected = _names(await selector.select(schemas, "x"))
         await selector.select(schemas, "y")
 
     assert len(selected) == 127
@@ -353,7 +345,7 @@ async def test_sync_still_running_falls_back_without_waiting(
     with caplog.at_level(logging.INFO, logger="pincer.tools.selection"):
         loop = asyncio.get_running_loop()
         started = loop.time()
-        first = _names((await selector.select(schemas, "x")).tools)
+        first = _names(await selector.select(schemas, "x"))
         assert loop.time() - started < 0.5  # well under the 3 s timeout
 
     assert "filler_150" not in first
@@ -361,7 +353,7 @@ async def test_sync_still_running_falls_back_without_waiting(
 
     session.sync_gate.set()
     await asyncio.sleep(0)
-    second = _names((await selector.select(schemas, "x")).tools)
+    second = _names(await selector.select(schemas, "x"))
     assert "filler_150" in second
     assert session.count("tool_index_sync") == 1
 
@@ -371,9 +363,7 @@ async def test_empty_query_skips_ranking_quietly(
 ) -> None:
     session = FakeIndexSession(["filler_150"])
     with caplog.at_level(logging.INFO, logger="pincer.tools.selection"):
-        selected = (
-            await _selector(FakeManager(session), selection_settings).select(_schemas(_registry_names()), "  ")
-        ).tools
+        selected = await _selector(FakeManager(session), selection_settings).select(_schemas(_registry_names()), "  ")
     assert len(selected) == 127
     assert session.count("tool_index_search") == 0
     assert not caplog.records
@@ -482,7 +472,7 @@ async def test_a_fresh_selection_leaves_the_headroom_free(selection_settings: Se
     settings = selection_settings.model_copy(update={"tool_selection_headroom": 27})
     selector = _selector(FakeManager(FakeIndexSession(ranking)), settings)
 
-    selected = _names((await selector.select(_schemas(_registry_names()), "hello")).tools)
+    selected = _names(await selector.select(_schemas(_registry_names()), "hello"))
 
     assert len(selected) == 127 - 27
     assert set(HEAD) <= set(selected)
@@ -494,7 +484,7 @@ async def test_a_kept_tool_no_longer_registered_leaves_the_list(selection_settin
     selector = _selector(FakeManager(FakeIndexSession(["filler_150", "filler_005"])), settings)
     kept = ["filler_005", "slack__gone", "filler_001"]
 
-    selected = _names((await selector.select(_schemas(_registry_names()), "hello", kept=kept)).tools)
+    selected = _names(await selector.select(_schemas(_registry_names()), "hello", kept=kept))
 
     assert selected == ["filler_005", "filler_001", *HEAD, "filler_150"]
 
@@ -518,12 +508,12 @@ async def test_an_append_keeps_the_list_and_puts_the_new_tool_at_its_end(capped:
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
 
-    assert _names(selection.tools) == kept  # everything ranked is already in the list
+    assert _names(selection) == kept  # everything ranked is already in the list
     selector = _selector(FakeManager(FakeIndexSession(["t9", "t7"]), memory_tools=[]), capped)
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
 
-    assert _names(selection.tools) == [*kept, "t7"]
+    assert _names(selection) == [*kept, "t7"]
 
 
 async def test_a_list_that_would_pass_the_cap_is_selected_afresh(capped: Settings) -> None:
@@ -532,7 +522,7 @@ async def test_a_list_that_would_pass_the_cap_is_selected_afresh(capped: Setting
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
 
-    assert _names(selection.tools) == ["t0", "t9", "t10", "t11"]  # t1-t5 are dropped
+    assert _names(selection) == ["t0", "t9", "t10", "t11"]  # t1-t5 are dropped
 
 
 async def test_kept_tools_that_are_gone_are_not_kept(capped: Settings) -> None:
@@ -540,9 +530,9 @@ async def test_kept_tools_that_are_gone_are_not_kept(capped: Settings) -> None:
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=["t3", "slack__gone"])
 
-    assert _names(selection.tools) == ["t3", "t9"]
+    assert _names(selection) == ["t3", "t9"]
     fresh = await selector.select(_schemas(REGISTRY), "hello", kept=["slack__gone"])  # nothing left: fresh
-    assert "slack__gone" not in _names(fresh.tools)
+    assert "slack__gone" not in _names(fresh)
 
 
 # ── The head: default, memory and recent tools ───────────────────────────────
@@ -581,8 +571,8 @@ async def test_a_head_past_the_fresh_fill_is_sent_whole_with_one_warning(
         first = await selector.select(_schemas(REGISTRY_20), "hello")
         second = await selector.select(_schemas(REGISTRY_20), "hello again")
 
-    assert _names(first.tools) == [f"t{i}" for i in range(10, 18)]  # exactly the head: ranked t0/t1 do not fit
-    assert _names(second.tools) == _names(first.tools)
+    assert _names(first) == [f"t{i}" for i in range(10, 18)]  # exactly the head: ranked t0/t1 do not fit
+    assert _names(second) == _names(first)
     logs = _head_logs(caplog)
     assert [r.levelno for r in logs] == [logging.WARNING, logging.DEBUG]
     message = logs[0].getMessage()
@@ -619,7 +609,7 @@ async def test_a_head_past_the_cap_is_cut_from_the_tail_and_the_warning_names_wh
         selection = await selector.select(_schemas(REGISTRY_20), "hello", recent)
 
     assert len(head) == 12  # precondition: two more than the cap
-    assert _names(selection.tools) == sorted(head[:10], key=REGISTRY_20.index)  # the cap, registry order
+    assert _names(selection) == sorted(head[:10], key=REGISTRY_20.index)  # the cap, registry order
     [log] = _head_logs(caplog)
     assert log.levelno == logging.WARNING
     assert log.getMessage().endswith(
@@ -685,7 +675,7 @@ async def test_a_head_under_the_fresh_fill_is_topped_up_with_ranked_matches_and_
     with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
         selection = await selector.select(_schemas(REGISTRY_20), "hello")
 
-    assert _names(selection.tools) == _t(10, 11, 15, 16, 17, 18)  # the head, then ranked, to the fill of six
+    assert _names(selection) == _t(10, 11, 15, 16, 17, 18)  # the head, then ranked, to the fill of six
     assert _head_logs(caplog) == []
 
 
@@ -697,7 +687,7 @@ async def test_a_head_exactly_the_fresh_fill_leaves_the_headroom_free_and_says_n
     with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
         selection = await selector.select(_schemas(REGISTRY_20), "hello")
 
-    assert _names(selection.tools) == _t(10, 11, 12, 13, 14, 15)  # no ranked match fits
+    assert _names(selection) == _t(10, 11, 12, 13, 14, 15)  # no ranked match fits
     assert _head_logs(caplog) == []
 
 
@@ -709,7 +699,7 @@ async def test_a_head_exactly_the_cap_is_sent_whole_with_the_over_fill_warning(
     with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
         selection = await selector.select(_schemas(REGISTRY_20), "hello")
 
-    assert _names(selection.tools) == _t(10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
+    assert _names(selection) == _t(10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
     [log] = _head_logs(caplog)
     assert log.levelno == logging.WARNING
     assert "(10)" in log.getMessage()

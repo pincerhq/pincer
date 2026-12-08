@@ -70,7 +70,6 @@ from pincer.services.onboarding import FailedReadsRule
 from pincer.tools.approval import asks_for_consent, consent_flags_set
 from pincer.tools.builtin.language_pref import TOOL_NAME as LANGUAGE_TOOL_NAME
 from pincer.tools.path_sandbox import SandboxDenied
-from pincer.tools.selection import Selection
 from pincer.utils.shield import shielded
 from pincer.voice.localtime import get_voice_timezone
 from pincer.voice.outbound import APPOINTMENT_TOOL_NAME, placed_call_sid
@@ -1314,7 +1313,7 @@ class Agent:
             tool_schemas = call_gate.filter_schemas(self._tools.get_schemas()) or None
         else:
             registry = self._tools.get_schemas()
-            tool_schemas = (await self._turn_tools(session, registry, text)).tools
+            tool_schemas = await self._turn_tools(session, registry, text)
             tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages)
         logger.debug(
             "Tools available (%d): %s",
@@ -1468,11 +1467,9 @@ class Agent:
                     break
 
                 if skills_loaded and call_gate is None:
-                    reselected = (
-                        await self._reselect_after_skills(
-                            self._tools.get_schemas(), text, session.messages, skills_loaded, session
-                        )
-                    ).tools
+                    reselected = await self._reselect_after_skills(
+                        self._tools.get_schemas(), text, session.messages, skills_loaded, session
+                    )
                     tool_schemas, rebuild_prompt = _adopt_reselection(
                         reselected, tool_schemas, tool_plan, result_msg, session.messages
                     )
@@ -1573,7 +1570,7 @@ class Agent:
         candidates = self._tools.get_schemas() if self._tools.has_tools else None
         if candidates is not None and allowed_tools is not None:
             candidates = [s for s in candidates if s.get("name") in allowed_tools] or None
-        tool_schemas = (await self._select_tools(candidates, prompt)).tools if candidates is not None else None
+        tool_schemas = (await self._select_tools(candidates, prompt)) if candidates is not None else None
         # Declared deferred like a chat turn (the allowed subset is the registry), the record on the one user message
         tool_plan = (
             self._record_and_plan(candidates, tool_schemas, messages[0], messages)
@@ -1644,7 +1641,7 @@ class Agent:
 
                 if skills_loaded and candidates is not None:
                     # From the allowed_tools subset only, like the first selection.
-                    reselected = (await self._reselect_after_skills(candidates, prompt, messages, skills_loaded)).tools
+                    reselected = await self._reselect_after_skills(candidates, prompt, messages, skills_loaded)
                     tool_schemas, rebuild_prompt = _adopt_reselection(
                         reselected, tool_schemas, tool_plan, messages[-1], messages
                     )
@@ -1834,7 +1831,7 @@ class Agent:
         tool_plan: ToolPlan | None = None
         if self._tools.has_tools:
             registry = self._tools.get_schemas()
-            tool_schemas = (await self._turn_tools(session, registry, text)).tools
+            tool_schemas = await self._turn_tools(session, registry, text)
             tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages)
         logger.debug(
             "Tools available (%d): %s",
@@ -1967,11 +1964,9 @@ class Agent:
                     elif (skill := _loaded_skill(tool_call, result)) is not None:
                         skills_loaded.append(skill)
                 if skills_loaded:
-                    reselected = (
-                        await self._reselect_after_skills(
-                            self._tools.get_schemas(), text, session.messages, skills_loaded, session
-                        )
-                    ).tools
+                    reselected = await self._reselect_after_skills(
+                        self._tools.get_schemas(), text, session.messages, skills_loaded, session
+                    )
                     tool_schemas, rebuild_prompt = _adopt_reselection(
                         reselected, tool_schemas, tool_plan, result_msg, session.messages
                     )
@@ -2461,7 +2456,7 @@ class Agent:
         *,
         query: str | None = None,
         kept: list[str] | None = None,
-    ) -> Selection:
+    ) -> list[dict[str, Any]]:
         """Trim a chat turn's tools to tool_selection_max via the tool selector (see tools/selection.py).
 
         ``history`` (the session's messages, or run_headless' own) supplies the
@@ -2469,7 +2464,7 @@ class Agent:
         plus the assistant message it answers (see ``_selection_query``).
         """
         if self.tool_selector is None or not schemas:
-            return Selection(schemas)
+            return schemas
         recent = [tc.name for msg in (history or [])[-_RECENT_TOOL_MESSAGES:] for tc in msg.tool_calls]
         if query is None:
             query = _selection_query(text, history)
@@ -2479,14 +2474,14 @@ class Agent:
 
     async def _turn_tools(
         self, session: Session, schemas: list[dict[str, Any]], text: str, *, query: str | None = None
-    ) -> Selection:
+    ) -> list[dict[str, Any]]:
         """The tools a conversation's turn sends: with selection on, its kept list (session metadata)
         with this turn's new tools appended, so the tools sent before stay a cached prefix (#357, Q21)."""
         if self.tool_selector is None or not self.tool_selector.applies(schemas):
             return await self._select_tools(schemas, text, session.messages, query=query)
         kept = json.loads(session.metadata.get(TOOL_LIST_KEY, "[]"))
         selected = await self._select_tools(schemas, text, session.messages, query=query, kept=kept)
-        session.metadata[TOOL_LIST_KEY] = json.dumps(_schema_names(selected.tools))
+        session.metadata[TOOL_LIST_KEY] = json.dumps(_schema_names(selected))
         return selected
 
     def _record_and_plan(
@@ -2523,7 +2518,7 @@ class Agent:
         history: list[LLMMessage],
         skills: list[str],
         session: Session | None = None,
-    ) -> Selection:
+    ) -> list[dict[str, Any]]:
         """Select a turn's tools again from ``candidates`` once skills loaded mid-turn, ranking on their text first.
 
         A skill usually needs tools the user's message didn't rank (e.g. a
