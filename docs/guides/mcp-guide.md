@@ -453,8 +453,11 @@ compaction block may itself report the tools it summarized (`tool_changes`); Pin
 and whether the API accepts an addition that names those tools again is not yet measured live.
 
 An endpoint that rejects the beta falls back by itself. When it answers that
-`inline-tools-2026-09-15` is an unknown beta, or that `defer_loading` /
-`tool_addition` are extra inputs, Pincer switches deferred tools off for that
+`inline-tools-2026-09-15` is an unknown beta, that `defer_loading` /
+`tool_addition` are extra inputs, or that `tool_addition` blocks require the
+`anthropic-beta: inline-tools-2026-09-15` header (what a gateway that strips
+our header gets; this wording was measured live on Anthropic direct), Pincer
+switches deferred tools off for that
 endpoint only (one WARNING naming it; `/api/doctor` of the running agent lists
 it), retries the same call with the conversation's list and no additions, and
 sends the list from then on, until restart. Any other 400, including Pincer's

@@ -254,7 +254,9 @@ Always on, without setting anything:
   enabled.
 - An endpoint that rejects the beta never fails a message. Deferred tools are a capability like server compaction and
   thinking-binding: an answer that names `inline-tools-2026-09-15` as an unknown beta, or says
-  `defer_loading` / `tool_addition: Extra inputs are not permitted`, switches the feature off for that endpoint (not
+  `defer_loading` / `tool_addition: Extra inputs are not permitted`, or that `tool_addition` blocks require the
+  `anthropic-beta: inline-tools-2026-09-15` header (what a gateway that strips the header gets; the wording was
+  measured live on Anthropic direct), switches the feature off for that endpoint (not
   for the others, not per model), logs one WARNING naming it, and the same call is retried in list mode: the
   conversation's list, no additions, no beta. Later requests go straight to list mode and the next turn's prompt
   follows the tools sent again; `pincer doctor` (`/api/doctor` of the running agent) lists it. The switch lasts until
