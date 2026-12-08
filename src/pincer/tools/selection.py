@@ -41,6 +41,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from pincer.core.log_once import LogOncePerKey
 from pincer.mcp.results import raise_on_error, result_json
 
 if TYPE_CHECKING:
@@ -115,8 +116,9 @@ class ToolSelector:
         # Causes repeat on every turn until fixed; each is logged once, then at debug.
         self._last_sync_error: str | None = None
         self._last_fallback: str | None = None
-        # What the last head said about itself (see _fit_head): said again only when it changes.
-        self._last_head_episode: tuple[str, ...] | None = None
+        # What each head said about itself (see _fit_head): said once per distinct episode, whichever
+        # conversation it came from (one selector serves them all), then at debug.
+        self._head_log = LogOncePerKey(logger)
 
     # ── Public API ────────────────────────────────────────
 
@@ -208,7 +210,8 @@ class ToolSelector:
     def _fit_head(self, head: list[str]) -> list[str]:
         """The head as sent: whole, unless it passes `tool_selection_max`, which drops its tail (recent tools
         first, then memory tools from the end, then default tools). Never silent: a head past the fresh fill
-        is said once per episode, and a head past the max once per distinct set of dropped tools."""
+        is said once, and a head past the max once per distinct set of dropped tools (once per process: a set said
+        before, by another conversation or an earlier turn, goes to debug)."""
         limit = self._settings.tool_selection_max
         headroom = self._settings.tool_selection_headroom
         fill = limit - headroom
@@ -228,8 +231,7 @@ class ToolSelector:
                 "only when they fit; raise tool_selection_max or shorten tool_selection_default"
             )
         if episode is not None:
-            logger.log(logging.WARNING if episode != self._last_head_episode else logging.DEBUG, "%s", message)
-        self._last_head_episode = episode
+            self._head_log.log("\0".join(episode), "%s", message)
         return head[:limit]
 
     async def _ranked(self, schemas: list[dict[str, Any]], query: str, k: int) -> list[str]:

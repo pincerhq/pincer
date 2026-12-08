@@ -628,7 +628,7 @@ async def test_a_head_past_the_cap_is_cut_from_the_tail_and_the_warning_names_wh
     assert "(12)" in log.getMessage()
 
 
-async def test_the_cut_head_warns_again_only_when_what_is_dropped_changes_or_after_it_fit_again(
+async def test_the_cut_head_warns_again_only_when_what_is_dropped_changes_to_a_set_not_said_before(
     head_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
     settings = head_settings.model_copy(update={"tool_selection_default": _t(10, 11, 12, 13, 14, 15)})
@@ -642,7 +642,7 @@ async def test_the_cut_head_warns_again_only_when_what_is_dropped_changes_or_aft
         (_t(16, 17, 18), _t(1, 2, 4), logging.WARNING),  # drops t2, t4: a different set
         (_t(16, 17, 18), _t(1, 2, 4), logging.DEBUG),
         ([], [], None),  # six head tools: the fresh fill, nothing to say
-        (_t(16, 17, 18), _t(1, 2, 4), logging.WARNING),  # the same set as two turns ago, after the head fit again
+        (_t(16, 17, 18), _t(1, 2, 4), logging.DEBUG),  # a set said before stays quiet, even after the head fit again
     ]
 
     seen: list[int | None] = []
@@ -655,6 +655,26 @@ async def test_the_cut_head_warns_again_only_when_what_is_dropped_changes_or_aft
             seen.append(new[0].levelno if new else None)
 
     assert seen == [level for *_, level in turns]
+
+
+async def test_conversations_that_drop_different_head_tools_warn_once_each_not_on_every_turn(
+    head_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = head_settings.model_copy(update={"tool_selection_default": _t(10, 11, 12, 13, 14, 15)})
+    manager = FakeManager(FakeIndexSession(["t0"]), memory_tools=_t(16, 17, 18))
+    selector = _selector(manager, settings)  # one selector serves every conversation
+    schemas = _schemas(REGISTRY_20)
+    first, second = _t(1, 2, 3), _t(1, 2, 4)  # the recent tools of two conversations: they drop t2, t3 and t2, t4
+
+    seen: list[int | None] = []
+    with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
+        for recent in (first, second, first, second):
+            before = len(_head_logs(caplog))
+            await selector.select(schemas, "hello", recent)
+            new = _head_logs(caplog)[before:]
+            seen.append(new[0].levelno if new else None)
+
+    assert seen == [logging.WARNING, logging.WARNING, logging.DEBUG, logging.DEBUG]
 
 
 async def test_a_head_under_the_fresh_fill_is_topped_up_with_ranked_matches_and_says_nothing(
