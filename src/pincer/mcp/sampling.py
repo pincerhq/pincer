@@ -1,9 +1,11 @@
 """
 MCP Sampling — LLM backend abstraction for MCP sampling requests.
 
-MCP servers can request the connected client to perform LLM inference on their
-behalf (server-initiated sampling). Pincer extends this: in standalone mode,
-Pincer's own LLM can handle sampling requests that external servers initiate.
+MCP servers can ask the client connected to them to run LLM inference on their
+behalf (server-initiated sampling). Pincer answers these requests from the servers
+it connects to: `SamplingHandler.create_message` is each client session's
+`sampling_callback` (see `MCPClientManager`). With sampling disabled no callback is
+passed, so Pincer doesn't advertise the capability and the SDK refuses requests.
 
 Sampling is disabled by default. Enable in pincer.toml::
 
@@ -31,6 +33,9 @@ from pincer.exceptions import BudgetCheckFailedError, DailyBudgetReachedError
 from pincer.llm.base import ImageContent, LLMMessage, MessageRole
 
 if TYPE_CHECKING:
+    from mcp.client.session import ClientRequestContext
+    from mcp.types import CreateMessageRequestParams, CreateMessageResult, ErrorData
+
     from pincer.config.pricing import PriceTable
     from pincer.llm.base import BaseLLMProvider
     from pincer.llm.cost_tracker import CostTracker
@@ -57,6 +62,30 @@ class SamplingRefusedError(Exception):
         super().__init__(reply)
 
 
+class SamplingFailedError(SamplingRefusedError):
+    """A sampling request the backend failed on (not a refusal); `reply` is what the client gets."""
+
+
+# The LLM API's stop reasons as MCP names them; one MCP has no name for passes through as is
+_MCP_STOP_REASONS = {"end_turn": "endTurn", "max_tokens": "maxTokens", "stop_sequence": "stopSequence"}
+
+
+@dataclass(frozen=True, slots=True)
+class SamplingReply:
+    """What a backend answered a sampling request with.
+
+    Attributes:
+        text:        The assistant's reply.
+        model:       The model that answered; "" when the backend can't tell.
+        stop_reason: Why generation stopped, in MCP's terms (`endTurn`, `maxTokens`, ...);
+                     None when the backend can't tell.
+    """
+
+    text: str
+    model: str = ""
+    stop_reason: str | None = None
+
+
 # ── LLM backend abstraction ────────────────────────────────────────────────────
 
 
@@ -73,17 +102,22 @@ class LLMBackend(ABC):
         messages: list[dict[str, Any]],
         model: str | None = None,
         max_tokens: int = 1024,
-    ) -> str:
+        system: str | None = None,
+    ) -> SamplingReply:
         """
-        Run LLM completion on *messages* and return the assistant reply as text.
+        Run LLM completion on *messages* and return the assistant's reply.
 
         Args:
             messages:   List of {"role": ..., "content": ...} dicts.
             model:      Model identifier override (or None to use backend default).
             max_tokens: Maximum tokens to generate.
+            system:     The system prompt, or None.
 
         Returns:
-            The assistant's reply text.
+            The reply, with the model that answered and why it stopped when known.
+
+        Raises:
+            SamplingRefusedError: the request was refused before anything was sent.
         """
 
     async def close(self) -> None:
@@ -107,14 +141,17 @@ class AgentLLMBackend(LLMBackend):
         messages: list[dict[str, Any]],
         model: str | None = None,
         max_tokens: int = 1024,
-    ) -> str:
+        system: str | None = None,
+    ) -> SamplingReply:
+        if system:
+            messages = [{"role": MessageRole.SYSTEM.value, "content": system}, *messages]
         try:
             result: Any = await self._router.complete(messages, model=model, max_tokens=max_tokens)
-            return str(result)
+            return SamplingReply(text=str(result), model=model or "")
         except AttributeError:
             # Fallback: try chat() / generate() depending on router interface
             response = await self._router.chat(messages)
-            return response if isinstance(response, str) else str(response)
+            return SamplingReply(text=response if isinstance(response, str) else str(response), model=model or "")
 
 
 class StandaloneLLMBackend(LLMBackend):
@@ -159,7 +196,8 @@ class StandaloneLLMBackend(LLMBackend):
         messages: list[dict[str, Any]],
         model: str | None = None,
         max_tokens: int = 1024,
-    ) -> str:
+        system: str | None = None,
+    ) -> SamplingReply:
         sent = model or self._default_model
         if sent not in self._prices:
             logger.info(
@@ -170,11 +208,13 @@ class StandaloneLLMBackend(LLMBackend):
             _to_llm_messages(messages),
             model=sent,
             max_tokens=max_tokens,
+            system=system,
             reasoning_effort=STRUCTURED_CALL_EFFORT,
             thinking=STRUCTURED_CALL_THINKING,
             pinned=True,
         )
-        return response.content
+        stop = _MCP_STOP_REASONS.get(response.stop_reason, response.stop_reason) or None
+        return SamplingReply(text=response.content, model=sent, stop_reason=stop)
 
 
 class MeteringUnavailableBackend(LLMBackend):
@@ -190,7 +230,8 @@ class MeteringUnavailableBackend(LLMBackend):
         messages: list[dict[str, Any]],
         model: str | None = None,
         max_tokens: int = 1024,
-    ) -> str:
+        system: str | None = None,
+    ) -> SamplingReply:
         raise SamplingRefusedError(self._reply)
 
 
@@ -260,15 +301,15 @@ class _DailyBudgetTracker:
 
 class SamplingHandler:
     """
-    Handles MCP sampling requests via a pluggable LLMBackend.
+    Answers MCP sampling requests from connected servers via a pluggable LLMBackend.
 
-    Sampling is opt-in: if `enabled=False` (default), all sampling requests
-    return a clear error message rather than calling the LLM.
+    Sampling is opt-in: with `enabled=False` (default) every request is refused
+    before the LLM is called.
 
     Features:
     - Daily budget enforcement (cost estimated by token count × rate)
     - Per-request max_tokens cap
-    - Graceful degradation when LLM is unavailable
+    - Refusals reported to the server as MCP errors, never as model output
 
     Args:
         llm_backend:     LLM backend to route requests to.
@@ -276,7 +317,7 @@ class SamplingHandler:
         budget_per_day:  Maximum USD spend per day (default 5.00).
         max_tokens:      Cap per-request token count (default 1024).
         cost_per_token:  Estimated cost per output token in USD (default 0.000003).
-        default_model:   Model to use when caller doesn't specify one.
+        default_model:   The model every request is sent to (`[mcp.server.sampling] model`).
     """
 
     def __init__(
@@ -295,82 +336,118 @@ class SamplingHandler:
         self._cost_per_token = cost_per_token
         self._default_model = default_model
 
-    async def handle(
+    @property
+    def answers(self) -> bool:
+        """True when sampling is enabled and has a backend to answer with. Only then should a
+        client advertise the sampling capability: otherwise every request would be refused."""
+        return self.enabled and self._backend is not None
+
+    async def sample(
         self,
         messages: list[dict[str, Any]],
         model: str | None = None,
         max_tokens: int | None = None,
-    ) -> str:
+        system: str | None = None,
+    ) -> SamplingReply:
         """
-        Process a sampling request.
+        Run one sampling request through the backend, within the budget and the token cap.
 
-        Returns the LLM response text, or an error message string if
-        sampling is disabled, budget exhausted, or backend unavailable.
+        Args:
+            messages:   List of {"role": ..., "content": ...} dicts, in MCP's wire form.
+            model:      Model override; None sends the configured model.
+            max_tokens: Tokens the caller asks for; capped at the configured maximum.
+            system:     The system prompt, or None.
+
+        Returns:
+            The backend's reply.
+
+        Raises:
+            SamplingRefusedError: sampling is disabled, has no backend, or the budget is spent
+                or can't be checked; nothing was sent. `reply` says why.
+            SamplingFailedError: the backend failed on the request. `reply` says why.
         """
         if not self.enabled:
-            return "[Sampling disabled — set mcp.server.sampling.enabled = true to enable]"
+            raise SamplingRefusedError("[Sampling disabled — set mcp.server.sampling.enabled = true to enable]")
 
         if self._backend is None:
-            return "[Sampling: no LLM backend configured]"
+            raise SamplingRefusedError("[Sampling: no LLM backend configured]")
 
         if self._budget.exhausted:
-            return f"[Sampling budget exhausted — ${self._budget.budget:.2f}/day limit reached]"
+            raise SamplingRefusedError(f"[Sampling budget exhausted — ${self._budget.budget:.2f}/day limit reached]")
 
         tokens = min(max_tokens or self._max_tokens, self._max_tokens)
 
         try:
-            result = await self._backend.complete(
+            reply = await self._backend.complete(
                 messages=messages,
                 model=model or self._default_model,
                 max_tokens=tokens,
+                system=system,
             )
-            # Estimate cost by output length (chars / 4 ≈ tokens)
-            estimated_tokens = len(result) / 4
-            estimated_cost = estimated_tokens * self._cost_per_token
-            self._budget.record(estimated_cost)
-            logger.debug(
-                "Sampling: ~%.0f tokens, ~$%.5f (remaining budget: $%.4f)",
-                estimated_tokens,
-                estimated_cost,
-                self._budget.remaining(),
-            )
-            return result
         except SamplingRefusedError as e:
             logger.info("Sampling request refused: %s", e.reply)
-            return e.reply
-        except DailyBudgetReachedError:
+            raise
+        except DailyBudgetReachedError as e:
             logger.info("Sampling request refused: the daily budget is reached")
-            return "[Sampling: daily budget reached]"
-        except BudgetCheckFailedError:
+            raise SamplingRefusedError("[Sampling: daily budget reached]") from e
+        except BudgetCheckFailedError as e:
             logger.warning("Sampling request refused: the daily budget can't be checked", exc_info=True)
-            return SAMPLING_BUDGET_UNCHECKED
+            raise SamplingRefusedError(SAMPLING_BUDGET_UNCHECKED) from e
         except Exception as e:
             logger.exception("Sampling request failed: %s", e)
-            return f"[Sampling error: {type(e).__name__}: {e}]"
+            raise SamplingFailedError(f"[Sampling error: {type(e).__name__}: {e}]") from e
 
-    def register_on(self, server: Any) -> None:
+        # Estimate cost by output length (chars / 4 ≈ tokens)
+        estimated_tokens = len(reply.text) / 4
+        estimated_cost = estimated_tokens * self._cost_per_token
+        self._budget.record(estimated_cost)
+        logger.debug(
+            "Sampling: ~%.0f tokens, ~$%.5f (remaining budget: $%.4f)",
+            estimated_tokens,
+            estimated_cost,
+            self._budget.remaining(),
+        )
+        return reply
+
+    async def create_message(
+        self,
+        context: ClientRequestContext,
+        params: CreateMessageRequestParams,
+    ) -> CreateMessageResult | ErrorData:
         """
-        Wire this handler into an MCPServer's sampling callback.
+        Answer a connected server's `sampling/createMessage` request (the MCP client's
+        `sampling_callback`).
 
-        No-op if the MCP server doesn't expose a sampling hook (older SDK versions).
+        The configured model answers: the server's model preferences are advisory and never
+        override the operator's choice. A refusal goes back as an error, never as model text.
+
+        Args:
+            context: The SDK's request context (unused).
+            params:  The server's request.
+
+        Returns:
+            The reply, or `ErrorData`: `INVALID_REQUEST` for a refused request (sampling off,
+            budget, unsupported content or tools), `INTERNAL_ERROR` when the backend failed.
         """
-        # The SDK's sampling support varies by version; hook in if available.
-        set_sampling = getattr(server, "set_sampling_callback", None)
-        if set_sampling is None:
-            logger.debug("MCPServer sampling hook not available — sampling not wired")
-            return
+        from mcp.types import INTERNAL_ERROR, INVALID_REQUEST, CreateMessageResult, ErrorData, TextContent
 
-        handler = self
-
-        async def _sampling_callback(
-            messages: list[dict[str, Any]],
-            model: str | None = None,
-            max_tokens: int | None = None,
-        ) -> str:
-            return await handler.handle(messages, model=model, max_tokens=max_tokens)
-
-        set_sampling(_sampling_callback)
-        logger.info("MCP sampling handler registered (enabled=%s)", self.enabled)
+        # Pincer advertises sampling without tools, so a server sending them expects what it won't get
+        if params.tools:
+            return ErrorData(code=INVALID_REQUEST, message="[Sampling: tool use is not supported, request not sent]")
+        # The wire form (`mimeType`, not `mime_type`) is what `_to_llm_message` reads
+        messages = [m.model_dump(by_alias=True, exclude_none=True, mode="json") for m in params.messages]
+        try:
+            reply = await self.sample(messages, max_tokens=params.max_tokens, system=params.system_prompt)
+        except SamplingFailedError as e:
+            return ErrorData(code=INTERNAL_ERROR, message=e.reply)
+        except SamplingRefusedError as e:
+            return ErrorData(code=INVALID_REQUEST, message=e.reply)
+        return CreateMessageResult(
+            role="assistant",
+            content=TextContent(type="text", text=reply.text),
+            model=reply.model or self._default_model or "unknown",
+            stop_reason=reply.stop_reason,
+        )
 
     @property
     def budget_remaining(self) -> float:

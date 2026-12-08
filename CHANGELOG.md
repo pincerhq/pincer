@@ -1349,6 +1349,26 @@ mounting a directory. Install the new `remote-skills` extra
   to the same length limit as a normal result. The agent logs it as a warning,
   without a traceback, with API keys, tokens and passwords redacted from the
   logged copy.
+- **MCP servers Pincer connects to can sample through Pincer's LLM (#469).**
+  - `[mcp.server.sampling]` had no effect in any mode: the handler was wired on
+    Pincer's own MCP server, where sampling requests never arrive. It now answers
+    `sampling/createMessage` requests from the servers listed in
+    `[[mcp.servers]]` under `pincer mcp serve`, within `budget_per_day` and
+    `max_tokens`.
+  - Pincer advertises the sampling capability only when sampling is enabled and
+    has an LLM to answer with. `pincer run` and the embedded shell have none yet
+    (#350), so they don't advertise it, and log a warning if it is enabled.
+  - The configured `model` always answers; a server's model preferences don't
+    override it. The server's system prompt is sent as the system prompt, and
+    the reply names the model that answered and why it stopped.
+  - Refused requests (sampling off, budget, unsupported content, tools) come
+    back to the server as an MCP error, and backend failures as an internal
+    error, never as model text.
+  - Behaviour change for code using `pincer.mcp`: `SamplingHandler.handle()` and
+    `register_on()` and `PincerMCPServer(sampling_handler=...)` are removed;
+    use `SamplingHandler.sample()` / `create_message()`. `LLMBackend.complete()`
+    takes `system` and returns a `SamplingReply`.
+
 - **The embedded MCP server no longer serves without the auth it was configured
   with (#467).**
   - `[mcp.server.auth]` in `pincer.toml` was never read, so OAuth 2.1 was never

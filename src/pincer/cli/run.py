@@ -707,6 +707,8 @@ async def _build_core(settings: Settings) -> CoreComponents:
 
         mcp_cfg = _mcp_cfg  # already loaded above; avoids re-reading config files
         if mcp_cfg is not None and mcp_cfg.enabled and mcp_cfg.servers:
+            # No sampling_handler: `pincer run` has no sampling LLM backend yet (#350), so it doesn't
+            # advertise sampling and connected servers can't sample. `pincer mcp serve` does.
             mcp_manager = MCPClientManager(
                 config=mcp_cfg,
                 tool_registry=tools,

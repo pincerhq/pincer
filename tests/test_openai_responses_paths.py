@@ -348,7 +348,7 @@ async def test_an_mcp_sampling_request_goes_to_responses(openai_settings, cost_t
     reply = await backend.complete([{"role": "user", "content": "sample this"}])
 
     _assert_sent_once_to_responses(llm, "sample this")
-    assert reply == "sampled"
+    assert reply.text == "sampled"
 
 
 # ── A history that crosses between the two APIs ──────────────────────────────

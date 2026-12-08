@@ -381,9 +381,13 @@ unknown     = "deny"      # auto-deny unclassified tools
 default     = "deny"      # catch-all default
 ```
 
-### Sampling (standalone LLM access)
+### Sampling (LLM access for connected servers)
 
-Standalone mode can handle MCP sampling requests (LLM inference) directly:
+In MCP, sampling is a request from a server to its client: an MCP server asks the
+client's LLM to complete something. `pincer mcp serve` answers these requests from
+the servers it connects to (`[[mcp.servers]]`). The section lives under
+`[mcp.server]` for historical reasons, but it has nothing to do with the exported
+server: clients of Pincer's own server can't sample through it.
 
 ```toml
 [mcp.server.sampling]
@@ -393,8 +397,15 @@ budget_per_day = 5.00    # USD — resets at midnight UTC
 max_tokens     = 1024
 ```
 
-Requires `PINCER_LLM_API_KEY` or `ANTHROPIC_API_KEY` in the environment.
+Requires `PINCER_ANTHROPIC_API_KEY`, and a `[pricing]` entry for `model`.
 Disabled by default.
+
+- Pincer advertises sampling only when it is enabled and has an LLM to answer
+  with. `pincer run` and the embedded shell have no sampling LLM yet (#350), so
+  servers connected there can't sample; enabling it logs a warning.
+- `model` always answers: a server's model preferences don't override it.
+- A refused request (sampling off, daily budget, unsupported content such as audio
+  or tools) comes back to the server as an MCP error, never as model text.
 
 ---
 

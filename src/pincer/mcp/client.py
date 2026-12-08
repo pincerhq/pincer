@@ -25,6 +25,7 @@ from pincer.mcp.sandbox import MCPSandbox, sandbox_streams
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from mcp.client.session import SamplingFnT
     from mcp.types import LoggingMessageNotificationParams
 
 logger = logging.getLogger("pincer.mcp")
@@ -84,8 +85,10 @@ class _SetupError(Exception):
 class MCPClientSession:
     """Manages a single MCP server connection with lifecycle control."""
 
-    def __init__(self, config: MCPServerConfig) -> None:
+    def __init__(self, config: MCPServerConfig, sampling_callback: SamplingFnT | None = None) -> None:
         self.config = config
+        # Answers the server's sampling requests; None leaves the capability unadvertised
+        self._sampling_callback = sampling_callback
         self._session: Any = None  # mcp.ClientSession
         # The task that entered the transport and session contexts. anyio requires
         # them to be exited by that same task, so it stays alive for the whole
@@ -242,8 +245,11 @@ class MCPClientSession:
 
                     # Enter ClientSession outside fail_after — it spawns background tasks whose
                     # cancel scope must outlive our timeout scope.
+                    session_kwargs: dict[str, Any] = {"logging_callback": self._handle_notification}
+                    if self._sampling_callback is not None:
+                        session_kwargs["sampling_callback"] = self._sampling_callback
                     self._session = await stack.enter_async_context(
-                        client_session_cls(read_stream, write_stream, logging_callback=self._handle_notification)
+                        client_session_cls(read_stream, write_stream, **session_kwargs)
                     )
                     # Bound the handshake by startup_timeout, not the per-tool-call timeout —
                     # servers that run one-time interactive auth (e.g. device code flow) on

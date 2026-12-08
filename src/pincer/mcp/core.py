@@ -203,11 +203,14 @@ class MCPServiceCore:
         security_gate = MCPSecurityGate()
         MCPAuditLogger(self._audit_log, security_gate)
 
+        if self.sampling_handler.enabled and not self.sampling_handler.answers:
+            logger.warning("MCP sampling is enabled but has no LLM backend here; connected servers can't sample")
         self._client_manager = MCPClientManager(
             config=self.config,
             tool_registry=self._client_tool_registry,
             audit_logger=self._audit_log,
             security_gate=security_gate,
+            sampling_handler=self.sampling_handler if self.sampling_handler.answers else None,
         )
         return await self._client_manager.start()
 
@@ -269,7 +272,6 @@ class MCPServiceCore:
             audit_logger=self._audit_log,
             resource_registry=self.resource_registry,
             prompt_registry=self.prompt_registry,
-            sampling_handler=self.sampling_handler,
         )
         await self._server.start()
 

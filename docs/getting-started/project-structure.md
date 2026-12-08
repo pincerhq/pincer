@@ -150,7 +150,7 @@ today) and Postgres (a future target) — see `pincer/db/engine.py` and
 | `approval.py` | `ApprovalBackend` + 4 implementations |
 | `resources.py` | `ResourceRegistry` — MCP resources/\* protocol |
 | `prompts.py` | `PromptRegistry` — MCP prompts/\* protocol |
-| `sampling.py` | `SamplingHandler` + `LLMBackend` — MCP sampling/\* protocol |
+| `sampling.py` | `SamplingHandler` + `LLMBackend` — answers sampling requests from connected servers (client side) |
 | `embedded.py` | `EmbeddedMCPShell` — wires core to running agent |
 | `standalone.py` | `StandaloneMCPShell` — headless MCP server |
 
