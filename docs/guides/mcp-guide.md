@@ -400,14 +400,14 @@ ranked matches. The tools already sent stay the same prompt prefix, so the
 provider's cache keeps hitting (on Anthropic, a turn that appends tools still
 re-writes the cache once, because the tools come first in the prompt). The list is kept with the
 session, so it survives a restart, and a conversation stored before selection
-reached Anthropic selects its list on its next turn. Only when appending would
-pass `PINCER_TOOL_SELECTION_MAX` is the list selected afresh, which costs one
-cache miss. Scheduled and other headless runs select fresh on every run. Voice
+reached Anthropic selects its list on its next turn. Appending stops at
+`PINCER_TOOL_SELECTION_MAX`; only a list that cannot take the head tools it lacks,
+or any of the ranked tools wanted, is selected afresh, which costs one cache miss. Scheduled and other headless runs select fresh on every run. Voice
 calls keep their own tool filter and do not use the selector.
 
 When tools 1-3 are more than a fresh list fills (`MAX - HEADROOM`), they are all
-sent, so fewer than `HEADROOM` slots stay free and ranked matches enter only
-when they fit; a warning says so once and names the fix: raise
+sent, so fewer than `HEADROOM` slots stay free and the best ranked matches
+take those; a warning says so once and names the fix: raise
 `PINCER_TOOL_SELECTION_MAX` or shorten `PINCER_TOOL_SELECTION_DEFAULT`. When
 they exceed `MAX`, the tail is cut (recently called tools first, then memory
 tools from the end, then default tools) and a warning names what was dropped,

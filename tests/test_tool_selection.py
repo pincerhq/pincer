@@ -574,13 +574,22 @@ async def test_an_append_keeps_the_list_and_puts_the_new_tool_at_its_end(capped:
     assert _names(selection) == [*kept, "t7"]
 
 
-async def test_a_list_that_would_pass_the_cap_is_selected_afresh(capped: Settings) -> None:
+async def test_a_full_list_that_cannot_take_a_ranked_tool_is_selected_afresh(capped: Settings) -> None:
     selector = _selector(FakeManager(FakeIndexSession(["t9", "t10", "t11"]), memory_tools=[]), capped)
-    kept = ["t0", "t1", "t2", "t3", "t4", "t5"]  # six kept, three more would make nine, past seven
+    kept = ["t0", "t1", "t2", "t3", "t4", "t5", "t6"]  # seven kept: not one of the three ranked tools fits
 
     selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
 
-    assert _names(selection) == ["t0", "t9", "t10", "t11"]  # t1-t5 are dropped
+    assert _names(selection) == ["t0", "t9", "t10", "t11"]  # t1-t6 are dropped
+
+
+async def test_an_append_takes_as_many_ranked_tools_as_fit(capped: Settings) -> None:
+    selector = _selector(FakeManager(FakeIndexSession(["t9", "t10", "t11"]), memory_tools=[]), capped)
+    kept = ["t0", "t1", "t2", "t3", "t4"]  # five kept of seven: two of the three ranked tools fit
+
+    selection = await selector.select(_schemas(REGISTRY), "hello", kept=kept)
+
+    assert _names(selection) == [*kept, "t9", "t10"]
 
 
 async def test_kept_tools_that_are_gone_are_not_kept(capped: Settings) -> None:
@@ -621,15 +630,15 @@ def _head_selector(
 async def test_a_head_past_the_fresh_fill_is_sent_whole_with_one_warning(
     head_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Eight head tools against a fill of six: all eight go out (never above the cap of ten), only two slots
-    stay free for ranked matches, and the operator is told once what to change."""
+    """Eight head tools against a fill of six: all eight go out (never above the cap of ten), the two slots left
+    go to the best ranked matches, and the operator is told once what to change."""
     selector = _head_selector(head_settings, [f"t{i}" for i in range(10, 18)])
 
     with caplog.at_level(logging.DEBUG, logger="pincer.tools.selection"):
         first = await selector.select(_schemas(REGISTRY_20), "hello")
         second = await selector.select(_schemas(REGISTRY_20), "hello again")
 
-    assert _names(first) == [f"t{i}" for i in range(10, 18)]  # exactly the head: ranked t0/t1 do not fit
+    assert _names(first) == ["t0", "t1", *(f"t{i}" for i in range(10, 18))]  # the head and the two ranked matches
     assert _names(second) == _names(first)
     logs = _head_logs(caplog)
     assert [r.levelno for r in logs] == [logging.WARNING, logging.DEBUG]
@@ -637,6 +646,17 @@ async def test_a_head_past_the_fresh_fill_is_sent_whole_with_one_warning(
     for fact in ("(8)", "tool_selection_max 10", "tool_selection_headroom 4", "2 free", "raise tool_selection_max"):
         assert fact in message
     assert "dropping" not in message
+
+
+async def test_a_head_past_the_fresh_fill_leaves_its_free_slots_to_the_top_ranked_matches(
+    head_settings: Settings,
+) -> None:
+    """Eight head tools against a fill of six and a cap of ten: the two free slots take the two best matches."""
+    selector = _head_selector(head_settings, _t(10, 11, 12, 13, 14, 15, 16, 17), ranking=_t(2, 1, 0))
+
+    selection = await selector.select(_schemas(REGISTRY_20), "hello")
+
+    assert _names(selection) == [*_t(1, 2), *_t(10, 11, 12, 13, 14, 15, 16, 17)]  # t0, the third, does not fit
 
 
 def _t(*numbers: int) -> list[str]:

@@ -245,15 +245,15 @@ async def test_each_turn_appends_its_new_tools_after_the_earlier_ones(capped_set
     assert second == [*first, "t8", "t2"]
 
 
-async def test_a_list_that_would_pass_the_cap_is_selected_afresh(capped_settings, session_manager, cost_tracker):
+async def test_a_list_takes_as_many_new_tools_as_fit_under_the_cap(capped_settings, session_manager, cost_tracker):
     await _onboarded(session_manager)
     agent, llm = _capped_agent(capped_settings, session_manager, cost_tracker, ["Reply 1", "Reply 2", "Reply 3"])
     for words in ("alpha", "beta", "gamma"):
         await agent.handle_message("user1", "test", words, memory=False)
 
     second, third = (_sent_tools(r) for r in llm.requests[1:])
-    assert len(second) == 6  # gamma's two new tools would make 8, past 7
-    assert third == ["t0", "t1", "t3", "t9"]  # fresh, back to 7 - 3
+    assert len(second) == 6  # gamma's two new tools would make 8, past 7: one of them fits
+    assert third == [*second, "t9"]  # the better ranked of the two
 
 
 async def test_the_kept_tool_list_survives_a_reload(capped_settings, session_manager, cost_tracker):

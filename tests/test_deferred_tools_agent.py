@@ -198,16 +198,18 @@ async def test_a_turn_that_picks_nothing_new_adds_no_message(deferred_settings, 
 async def test_a_tool_a_reselection_dropped_and_ranked_again_is_surfaced_once(
     deferred_settings, session_manager, cost_tracker
 ):
-    """The fourth turn ranks what the first surfaced; the list was selected afresh in between (past the cap)."""
+    """The fourth turn ranks what the first surfaced; the list was selected afresh in between (the second turn
+    filled it: seven of seven, with a headroom of two)."""
+    settings = deferred_settings.model_copy(update={"tool_selection_headroom": 2})
     await _onboarded(session_manager)
-    llm = ScriptedAnthropic(deferred_settings, _replies(4))
+    llm = ScriptedAnthropic(settings, _replies(4))
     async with llm:
-        await _turns(_agent(deferred_settings, llm, session_manager, cost_tracker), "alpha", "beta", "gamma", "alpha")
+        await _turns(_agent(settings, llm, session_manager, cost_tracker), "alpha", "beta", "gamma", "alpha")
 
     requests = llm.requests
-    assert [_additions(r) for r in requests][2] == [(1, ["t5", "t6"]), (4, ["t8", "t2"]), (7, ["t3", "t9"])]
+    assert [_additions(r) for r in requests][2] == [(1, ["t1", "t5", "t6"]), (4, ["t8", "t2"]), (7, ["t3", "t9"])]
     session = await session_manager.get_or_create("user1", "test")
-    assert json.loads(session.metadata["tool_list"]) == [DEFAULT_TOOL, "t3", "t9", MEMORY_TOOL, "t5", "t6"]
+    assert json.loads(session.metadata["tool_list"]) == [DEFAULT_TOOL, "t1", "t3", "t9", MEMORY_TOOL, "t5", "t6"]
     # precondition: the list the fourth turn selected holds t5 and t6 again, and they are not in the third's
     assert [m.tool_additions for m in session.messages if m.role == MessageRole.USER][3] == []
     assert _additions(requests[3]) == _additions(requests[2])  # no new addition after the fourth user message
@@ -488,7 +490,9 @@ async def test_a_skill_whose_tools_the_conversation_already_holds_adds_nothing(
 ):
     """Turn four loads a skill that ranks the beta tools: the list grows by them (turn three's fresh list had dropped
     them), but turn two surfaced them already, and they stay surfaced."""
-    settings = _skill_settings(deferred_settings)
+    settings = _skill_settings(deferred_settings).model_copy(
+        update={"tool_selection_headroom": 2}
+    )  # the list is full when turn three ranks
     await _onboarded(session_manager)
     llm = ScriptedAnthropic(settings, [*_replies(3), _load(), *_replies(1)])
     async with llm:

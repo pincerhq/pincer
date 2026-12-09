@@ -14,16 +14,16 @@ list is a large part of each request. When the registry holds more than
 4. the tools that best match the request, ranked by the tool index on the
    memory server (``tool_index_sync``/``tool_index_search``).
 
-1-3 are the head. A fresh selection is ``min(max, max(max - headroom, len(head)))``
-tools in registry order, so the same set is always the same prefix: the head, then
-the ranked matches, then the registry in order, up to ``max - headroom``. A head
-past that is sent whole (fewer than ``headroom`` slots stay free, so ranked matches
-enter only when they fit) and said once; a head past ``max`` loses its tail (recent
+1-3 are the head. A fresh selection is the head, then the ranked matches, then the registry in
+order, up to ``max - headroom`` tools in registry order, so the same set is always the same prefix.
+A head past that is sent whole and said once; the slots it leaves free (fewer than ``headroom``) go
+to the best ranked matches, nothing else. A head past ``max`` loses its tail (recent
 tools first, then memory tools from the end, then default tools) and says which
 once per distinct set. A conversation keeps its list: later turns append the tools
-they need at the end (the head tools above that are missing, then the top
-``headroom`` ranked matches), so the tools already sent stay a cached prefix. Only
-a list that would pass the max is selected afresh (issue #357, Q21).
+they need at the end (the head tools above that are missing, then as many of the top
+``headroom`` ranked matches as fit), so the tools already sent stay a cached prefix. Only
+a list that cannot take the head tools it lacks, or any of the matches wanted, is selected
+afresh (issue #357, Q21).
 
 ``select`` returns the turn's whole list, in sent order.
 
@@ -89,14 +89,21 @@ def _index_version(schemas: list[dict[str, Any]]) -> str:
 def _grown(
     kept: Sequence[str], head: list[str], ranked: list[str], registered: set[str], limit: int, headroom: int
 ) -> list[str] | None:
-    """`kept` (minus tools no longer registered) with the turn's new tools appended, or None when
-    there is no list yet or it would pass `limit` (the caller then selects fresh)."""
+    """`kept` (minus tools no longer registered) with the turn's new tools appended: the head tools it lacks,
+    then as many of the top `headroom` ranked ones as fit under `limit`. None, and the caller selects fresh, when
+    there is no list yet, when the head tools it lacks do not fit, or when ranked tools are wanted and none fits."""
     live = [n for n in kept if n in registered]
     if not live:
         return None
     present = set(live)
-    new = [n for n in dict.fromkeys([*head, *ranked[:headroom]]) if n not in present]
-    return live + new if len(live) + len(new) <= limit else None
+    missing = [n for n in dict.fromkeys(head) if n not in present]
+    if len(live) + len(missing) > limit:
+        return None
+    wanted = [n for n in dict.fromkeys(ranked[:headroom]) if n not in present and n not in missing]
+    room = limit - len(live) - len(missing)
+    if wanted and not room:
+        return None
+    return [*live, *missing, *wanted[:room]]
 
 
 class ToolSelector:
@@ -192,8 +199,14 @@ class ToolSelector:
         else:
             # Whatever the ranking leaves free (all of it, without ranking) is filled in registry order,
             # up to the headroom later turns of the conversation append into.
-            names = list(dict.fromkeys(head + ranked + [s["name"] for s in schemas]))
-            fill = set(names[: max(limit - self._settings.tool_selection_headroom, len(head))])
+            fill_size = limit - self._settings.tool_selection_headroom
+            if len(head) > fill_size:
+                # No fresh fill to speak of: the slots the head leaves free (fewer than the headroom) go to the
+                # best matches, and nothing else is added in registry order
+                names = list(dict.fromkeys(head + ranked))[:limit]
+            else:
+                names = list(dict.fromkeys(head + ranked + [s["name"] for s in schemas]))[:fill_size]
+            fill = set(names)
             selected = [s for s in schemas if s["name"] in fill]
         chosen = {s["name"] for s in selected}
 
@@ -245,8 +258,8 @@ class ToolSelector:
             message = (
                 f"Default, memory and recent tools ({len(head)}) are more than a fresh tool list fills "
                 f"(tool_selection_max {limit} - tool_selection_headroom {headroom} = {fill}): all are sent, "
-                f"leaving {limit - len(head)} free slots (fewer than the headroom), so ranked matches enter "
-                "only when they fit; raise tool_selection_max or shorten tool_selection_default"
+                f"leaving {limit - len(head)} free slots (fewer than the headroom) for the best ranked matches; "
+                "raise tool_selection_max or shorten tool_selection_default"
             )
         if episode is not None:
             self._head_log.log("\0".join(episode), "%s", message)
