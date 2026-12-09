@@ -815,3 +815,69 @@ async def test_a_tool_surfaced_only_by_a_message_the_repair_removes_is_surfaced_
     assert _roles(request)[:3] == ["user", "assistant", "user"]  # precondition: the orphan result is gone
     assert _additions(request) == [(3, ["t3", "t9"])]
     assert _declared(request) == NAMES
+
+
+# ── the turn's decision whether selection applies holds across a skill load (PR #487 review) ─────────────────
+
+
+class _ConnectsOnCommand(ToolSelector):
+    """A selector that cannot rank until `connected` is set (the memory server connecting in the middle of a turn)."""
+
+    def __init__(self, settings) -> None:
+        super().__init__(cast("Any", Manager([MEMORY_TOOL])), settings, unranked_ok=False)
+        self.connected = False
+
+    def applies(self, schemas: list[dict[str, Any]]) -> bool:
+        return len(schemas) > self._settings.tool_selection_max and self.connected
+
+
+def _skill_that_connects_the_server(selector: _ConnectsOnCommand) -> ToolRegistry:
+    registry = _registry([*NAMES, "load_skill"])
+
+    async def load_skill(name: str = "") -> str:
+        selector.connected = True  # the server comes up while the turn runs
+        return SKILL_TEXT
+
+    registry.register(name="load_skill", description="Load a skill", handler=load_skill)
+    return registry
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
+async def test_a_memory_server_that_connects_during_a_turn_does_not_trim_the_tools_at_its_skill_load(
+    deferred_settings, session_manager, cost_tracker, streaming
+):
+    """The turn started untrimmed (nothing to rank with): the request after the skill load sends the same tools,
+    not a fresh list of the cap less the headroom with the earlier tools gone."""
+    settings = _skill_settings(deferred_settings)
+    await _onboarded(session_manager)
+    llm = ScriptedAnthropic(settings, [_load(), *_replies(1)])
+    async with llm:
+        selector = _ConnectsOnCommand(settings)
+        agent = Agent(settings, llm.provider, session_manager, cost_tracker, _registry())
+        agent.tool_selector = selector
+        agent._tools = _skill_that_connects_the_server(selector)
+        await _say(agent, "alpha", streaming)
+
+    first, second = llm.requests
+    assert len(_declared(first)) == len(NAMES) + 1  # precondition: the whole registry went out
+    assert _declared(second) == _declared(first)
+    assert _deferred(second) == []
+    session = await session_manager.get_or_create("user1", "test")
+    assert "tool_list" not in session.metadata
+
+
+async def test_a_memory_server_that_connects_during_a_headless_run_does_not_trim_the_tools_at_its_skill_load(
+    deferred_settings, session_manager, cost_tracker
+):
+    settings = _skill_settings(deferred_settings)
+    llm = ScriptedAnthropic(settings, [_load(), *_replies(1)])
+    async with llm:
+        selector = _ConnectsOnCommand(settings)
+        agent = Agent(settings, llm.provider, session_manager, cost_tracker, _registry())
+        agent.tool_selector = selector
+        agent._tools = _skill_that_connects_the_server(selector)
+        await agent.run_headless("alpha", user_id="user1", channel="scheduled", allowed_tools=[*NAMES, "load_skill"])
+
+    first, second = llm.requests
+    assert len(_declared(first)) == len(NAMES) + 1  # precondition: the whole allowed list went out
+    assert _declared(second) == _declared(first)

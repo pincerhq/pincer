@@ -1307,6 +1307,7 @@ class Agent:
 
         call_gate = current_gate()
         tool_plan: ToolPlan | None = None
+        selects = False  # the turn's one answer to `_selection_applies`, given where the tools are selected
         if not self._tools.has_tools:
             tool_schemas = None
         elif call_gate is not None:
@@ -1473,7 +1474,7 @@ class Agent:
 
                 if skills_loaded and call_gate is None:
                     reselected = await self._reselect_after_skills(
-                        self._tools.get_schemas(), text, session.messages, skills_loaded, session
+                        self._tools.get_schemas(), text, session.messages, skills_loaded, session, selects=selects
                     )
                     tool_schemas, rebuild_prompt = _adopt_reselection(
                         reselected, tool_schemas, tool_plan, result_msg, session.messages
@@ -1647,7 +1648,9 @@ class Agent:
 
                 if skills_loaded and candidates is not None:
                     # From the allowed_tools subset only, like the first selection.
-                    reselected = await self._reselect_after_skills(candidates, prompt, messages, skills_loaded)
+                    reselected = await self._reselect_after_skills(
+                        candidates, prompt, messages, skills_loaded, selects=selects
+                    )
                     tool_schemas, rebuild_prompt = _adopt_reselection(
                         reselected, tool_schemas, tool_plan, messages[-1], messages
                     )
@@ -1835,6 +1838,7 @@ class Agent:
         extra_system = ONBOARDING_FOLLOWUP_INSTRUCTION if onboarding.followup else None
         tool_schemas: list[dict[str, Any]] | None = None
         tool_plan: ToolPlan | None = None
+        selects = False  # the turn's one answer to `_selection_applies`, given where the tools are selected
         if self._tools.has_tools:
             registry = self._tools.get_schemas()
             selects = self._selection_applies(registry)
@@ -1976,7 +1980,7 @@ class Agent:
                         skills_loaded.append(skill)
                 if skills_loaded:
                     reselected = await self._reselect_after_skills(
-                        self._tools.get_schemas(), text, session.messages, skills_loaded, session
+                        self._tools.get_schemas(), text, session.messages, skills_loaded, session, selects=selects
                     )
                     tool_schemas, rebuild_prompt = _adopt_reselection(
                         reselected, tool_schemas, tool_plan, result_msg, session.messages
@@ -2544,17 +2548,23 @@ class Agent:
         history: list[LLMMessage],
         skills: list[str],
         session: Session | None = None,
+        *,
+        selects: bool,
     ) -> list[dict[str, Any]]:
         """Select a turn's tools again from ``candidates`` once skills loaded mid-turn, ranking on their text first.
+        `selects` is the turn's own answer to `_selection_applies`, not asked again: a turn that started without
+        selection (the memory server could not rank) keeps its tools whole when the server connects in the middle.
 
         A skill usually needs tools the user's message didn't rank (e.g. a
         google__ tool). Tools already called this turn stay, as recent tools.
         Callers rebuild the system prompt when the set changes, so its tool
         hints keep following the tools sent.
         """
+        if not selects:
+            return candidates
         query = "\n".join([*(s[:_SELECTION_EXTRA_CHARS] for s in skills), text])
         if session is not None:  # a conversation's: appended to its tool list
-            return await self._turn_tools(session, candidates, text, query=query)
+            return await self._turn_tools(session, candidates, text, query=query, selects=True)
         return await self._select_tools(candidates, text, history, query=query)
 
     async def _user_timezone(self, user_id: str) -> str:
