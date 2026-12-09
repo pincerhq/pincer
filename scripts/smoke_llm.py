@@ -2002,10 +2002,22 @@ def render_baseline(baseline: Baseline, settings: Settings, meta: dict[str, Any]
     return lines
 
 
+def _redact_document(value: Any, settings: Settings) -> Any:
+    """`value` with `redact` applied to every string in it, keys included, before it is dumped: `json.dumps` escapes
+    a quote, a backslash or a non-ASCII character, so a key holding one would no longer match in the dumped text."""
+    if isinstance(value, str):
+        return redact(value, settings)
+    if isinstance(value, dict):
+        return {_redact_document(k, settings): _redact_document(v, settings) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_redact_document(v, settings) for v in value]
+    return value
+
+
 def write_json(path: Path, document: dict[str, Any], settings: Settings) -> None:
-    """The one place a saved run is written: the whole text goes through `redact`, so that no configured key or base URL
-    an API refusal echoed is in a file a developer may share as evidence."""
-    path.write_text(redact(json.dumps(document, indent=2), settings))
+    """The one place a saved run is written: every string in it goes through `redact`, so that no configured key or
+    base URL an API refusal echoed is in a file a developer may share as evidence."""
+    path.write_text(json.dumps(_redact_document(document, settings), indent=2))
 
 
 def save_baseline(

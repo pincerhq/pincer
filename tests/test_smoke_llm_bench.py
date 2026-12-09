@@ -728,6 +728,27 @@ def test_a_saved_run_never_carries_a_configured_key_an_error_text_echoed(smoke, 
     assert KEY not in saved
 
 
+AWKWARD_KEYS = ['sk-ant-"quoted"-KEYKEYKEY', "sk-ant-back\\slash-KEYKEYKEY", "sk-ant-caf\u00e9-\u2603-KEYKEYKEY"]
+
+
+@pytest.mark.parametrize("key", AWKWARD_KEYS, ids=["quote", "backslash", "unicode"])
+def test_a_key_that_json_escapes_is_still_redacted_in_a_saved_run(smoke, deferred_settings, tmp_path, key):
+    """The text is redacted before it is dumped: a key with a quote, a backslash or a non-ASCII character is written
+    escaped by `json.dumps`, where a replace on the dumped text would no longer find it."""
+    settings = deferred_settings.model_copy(update={"anthropic_api_key": SecretStr(key)})
+    path = tmp_path / "run.json"
+
+    smoke.write_json(
+        path, {"refused": f"HTTP 400: invalid x-api-key {key}", "nested": [{"detail": f"({key})"}]}, settings
+    )
+
+    saved = path.read_text()
+    loaded = json.loads(saved)
+    assert loaded["refused"] == "HTTP 400: invalid x-api-key <redacted>"  # the wording is kept, the key is not
+    assert loaded["nested"] == [{"detail": "(<redacted>)"}]
+    assert "KEYKEYKEY" not in saved and json.dumps(key)[1:-1] not in saved
+
+
 def test_a_cache_probe_whose_refusal_echoes_the_key_prints_and_saves_it_redacted(
     smoke, capsys, monkeypatch, tmp_path, keyed_settings, prices
 ):
