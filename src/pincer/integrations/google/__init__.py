@@ -179,6 +179,26 @@ def get_google_factory() -> GoogleServiceFactory | None:
     return GoogleServiceFactory(auth)
 
 
+# The tools a service's other tools need to work on something that already exists: with tool selection on,
+# a turn that gets any tool of the service gets these too (issue #490: create_doc without get_doc_content).
+# Docs finds its document on Drive, so it brings Drive search as well (a companion not registered is skipped).
+COMPANION_TOOLS: dict[str, tuple[str, ...]] = {
+    "docs": (
+        "google__get_doc_content",
+        "google__get_doc_structure",
+        "google__insert_text",
+        "google__replace_text",
+        "google__search_drive_files",
+        "google__list_recent_files",
+    ),
+    "drive": (
+        "google__search_drive_files",
+        "google__list_recent_files",
+        "google__get_file_metadata",
+    ),
+}
+
+
 def register_all_tools(
     registry: ToolRegistry,
     factory: GoogleServiceFactory,
@@ -216,8 +236,12 @@ def register_all_tools(
     count = 0
     for name, register in registrars.items():
         if name in services:
+            before = set(registry.list_tools())
             count += register(registry, factory)
+            if name in COMPANION_TOOLS:
+                added = [n for n in registry.list_tools() if n not in before]
+                registry.add_companions(added, COMPANION_TOOLS[name])
     return count
 
 
-__all__ = ["get_google_factory", "google_status", "register_all_tools"]
+__all__ = ["COMPANION_TOOLS", "get_google_factory", "google_status", "register_all_tools"]

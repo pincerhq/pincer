@@ -873,7 +873,8 @@ def test_the_core_is_whole_where_the_head_is_cut_at_the_cap(head_settings: Setti
     selector = _head_selector(head_settings, default, memory=["t3", "t4"])
 
     assert selector.core(_schemas(REGISTRY_20)) == [*default, "t3", "t4"]
-    assert len(selector._fit_head(selector._head(_schemas(REGISTRY_20), []))) == 10
+    # the cut keeps the ten defaults and drops the memory tools, its tail
+    assert selector._fit_head(selector._head_units(_schemas(REGISTRY_20), [])) == default
 
 
 def test_the_core_keeps_the_memory_tools_while_the_server_is_down(head_settings: Settings) -> None:
@@ -901,3 +902,226 @@ def test_the_core_does_not_depend_on_the_turn_without_a_memory_server(head_setti
     selector = _selector(None, head_settings.model_copy(update={"tool_selection_default": ["t10"]}))
 
     assert selector.core(_schemas(REGISTRY_20)) == ["t10"]
+
+
+# ── Companions and find_tools (issue #490) ────────────────────────────────────
+
+DOC_COMPANIONS = {"google__create_doc": ("google__get_doc_content", "google__search_drive_files")}
+
+
+def _doc_registry() -> list[str]:
+    """The registry with create_doc early and its companions registered last, far past any fill."""
+    names = _registry_names()
+    return names[:50] + ["google__create_doc"] + names[50:] + ["google__get_doc_content", "google__search_drive_files"]
+
+
+def _companion_selector(manager: FakeManager | None, settings: Settings) -> ToolSelector:
+    return ToolSelector(cast("MCPClientManager | None", manager), settings, companions=lambda: DOC_COMPANIONS)
+
+
+async def test_a_ranked_tool_brings_its_companions(selection_settings: Settings) -> None:
+    """Ranking picks create_doc alone; the tools that read and find an existing doc come with it."""
+    selector = _companion_selector(FakeManager(FakeIndexSession(["google__create_doc"])), selection_settings)
+    names = _names(await selector.select(_schemas(_doc_registry()), "continue that document"))
+    assert {"google__create_doc", "google__get_doc_content", "google__search_drive_files"} <= set(names)
+
+
+async def test_a_recent_tool_brings_its_companions(selection_settings: Settings) -> None:
+    """A conversation that created a doc gets the tools to read it on its next turn, whatever ranks."""
+    selector = _companion_selector(FakeManager(FakeIndexSession(["filler_000"])), selection_settings)
+    names = _names(
+        await selector.select(_schemas(_doc_registry()), "and now?", recent_tool_names=["google__create_doc"])
+    )
+    assert {"google__get_doc_content", "google__search_drive_files"} <= set(names)
+
+
+async def test_a_kept_list_appends_the_companions_of_a_ranked_tool(settings: Settings) -> None:
+    """A conversation's list grows by the ranked tool and its companions, after the tools already sent."""
+    selector = _companion_selector(FakeManager(FakeIndexSession(["google__create_doc"])), settings)
+    schemas = _schemas(_doc_registry())
+    kept = ["filler_000", "filler_001"]
+    names = _names(await selector.select(schemas, "continue that document", kept=kept))
+    assert names[:2] == kept
+    assert {"google__create_doc", "google__get_doc_content", "google__search_drive_files"} <= set(names[2:])
+
+
+async def test_without_ranking_a_tool_in_the_fill_brings_its_companions_past_the_cut(
+    selection_settings: Settings,
+) -> None:
+    selector = _companion_selector(None, selection_settings)  # no memory server: registry order
+    schemas = _schemas(_doc_registry())
+    names = _names(await selector.select(schemas, "continue that document"))
+    assert len(names) == selection_settings.tool_selection_max
+    assert {"google__create_doc", "google__get_doc_content", "google__search_drive_files"} <= set(names)
+
+
+async def test_companions_that_are_not_registered_are_skipped(selection_settings: Settings) -> None:
+    selector = _companion_selector(FakeManager(FakeIndexSession(["google__create_doc"])), selection_settings)
+    names = _names(await selector.select(_schemas([*_registry_names(), "google__create_doc"]), "a doc"))
+    assert "google__create_doc" in names
+    assert "google__get_doc_content" not in names
+
+
+async def test_search_returns_the_best_matches_with_their_companions(selection_settings: Settings) -> None:
+    session = FakeIndexSession(["google__create_doc", "filler_003"])
+    selector = _companion_selector(FakeManager(session), selection_settings)
+    assert await selector.search(_schemas(_doc_registry()), "a doc") == [
+        "google__create_doc",
+        "google__get_doc_content",
+        "google__search_drive_files",
+        "filler_003",
+    ]
+    assert [args["k"] for name, args in session.calls if name == "tool_index_search"] == [10]
+
+
+async def test_search_says_why_it_cannot_rank(selection_settings: Settings) -> None:
+    with pytest.raises(RuntimeError, match="no memory MCP server"):
+        await _companion_selector(None, selection_settings).search(_schemas(_doc_registry()), "a doc")
+    manager = FakeManager(FakeIndexSession())
+    manager.connected = False
+    with pytest.raises(RuntimeError, match="not connected"):
+        await _companion_selector(manager, selection_settings).search(_schemas(_doc_registry()), "a doc")
+
+
+def _find_tools_registry(names: list[str], selector: ToolSelector) -> Any:
+    from pincer.tools.builtin.find_tools import register_find_tools
+    from pincer.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+
+    async def noop() -> str:
+        return "ok"
+
+    for name in names:
+        registry.register(name=name, description=name, handler=noop, parameters={"type": "object", "properties": {}})
+    register_find_tools(registry, selector)
+    return registry
+
+
+async def test_find_tools_reports_the_matches_in_the_format_the_agent_reads(selection_settings: Settings) -> None:
+    from pincer.tools.builtin.find_tools import found_tools
+
+    session = FakeIndexSession(["find_tools", "google__create_doc"])
+    selector = _companion_selector(FakeManager(session), selection_settings)
+    registry = _find_tools_registry(_doc_registry(), selector)
+
+    result = await registry.get("find_tools").handler(query="read an existing Google Doc")
+
+    assert found_tools(result) == ["google__create_doc", "google__get_doc_content", "google__search_drive_files"]
+    assert "find_tools" not in found_tools(result)  # never reports itself
+
+
+async def test_find_tools_without_ranking_raises_a_tool_error(selection_settings: Settings) -> None:
+    """A failed search is a tool error (is_error), so repeated failures count toward the agent's error stop."""
+    from pincer.exceptions import ToolReportedError
+
+    registry = _find_tools_registry(_doc_registry(), _companion_selector(None, selection_settings))
+    with pytest.raises(ToolReportedError, match="tool search is unavailable right now \\(no memory MCP server"):
+        await registry.get("find_tools").handler(query="read a doc")
+
+
+async def test_find_tools_when_every_tool_is_sent_says_so(selection_settings: Settings) -> None:
+    from pincer.tools.builtin.find_tools import found_tools
+
+    session = FakeIndexSession(["filler_000"])
+    registry = _find_tools_registry(["filler_000", "filler_001"], _selector(FakeManager(session), selection_settings))
+    result = await registry.get("find_tools").handler(query="anything")
+    assert result.startswith("Every tool is already available")
+    assert found_tools(result) == []
+    assert session.calls == []
+
+
+def test_found_tools_reads_only_its_own_format() -> None:
+    from pincer.tools.builtin.find_tools import found_tools
+
+    assert found_tools("- google__create_doc") == []
+    assert found_tools("No tool matches that request.") == []
+
+
+def test_find_tools_is_core_whatever_the_default_list(selection_settings: Settings) -> None:
+    """A deployment that sets its own PINCER_TOOL_SELECTION_DEFAULT still sends find_tools, declared normally
+    in deferred mode (it is core)."""
+    custom = selection_settings.model_copy(update={"tool_selection_default": ["send_file"]})
+    selector = _selector(FakeManager(FakeIndexSession()), custom)
+    schemas = _schemas([*_registry_names(), "find_tools"])
+    assert "find_tools" in selector.core(schemas)
+    assert "find_tools" not in selector.core(_schemas(_registry_names()))  # only once registered
+
+
+async def test_a_ranked_tool_at_the_end_of_the_slots_keeps_its_companions(settings: Settings) -> None:
+    """A conversation's list appends the top `headroom` ranked tools; one at the edge of that slice is sent
+    whole with its companions, or not at all, never alone (issue #490 review)."""
+    headroom = settings.model_copy(update={"tool_selection_max": 127, "tool_selection_headroom": 3})
+    ranking = ["filler_010", "filler_011", "google__create_doc"]  # create_doc is the third, the last slot
+    selector = _companion_selector(FakeManager(FakeIndexSession(ranking)), headroom)
+    names = _names(await selector.select(_schemas(_doc_registry()), "a doc", kept=["filler_000"]))
+    assert {"google__create_doc", "google__get_doc_content", "google__search_drive_files"} <= set(names)
+
+
+async def test_a_kept_list_without_room_for_a_whole_unit_does_not_send_the_tool_alone(settings: Settings) -> None:
+    """One slot left: create_doc and its two companions do not fit, so it is not appended alone; the list is
+    selected afresh instead, with the unit whole."""
+    tight = settings.model_copy(update={"tool_selection_max": 127, "tool_selection_headroom": 27})
+    selector = _companion_selector(FakeManager(FakeIndexSession(["google__create_doc"])), tight)
+    schemas = _schemas(_doc_registry())
+    kept = [n for n in _names(schemas) if not n.startswith("google__")][:126]
+    names = _names(await selector.select(schemas, "a doc", kept=kept))
+    assert "google__create_doc" in names
+    assert {"google__get_doc_content", "google__search_drive_files"} <= set(names)
+
+
+async def test_without_ranking_the_cut_never_splits_a_tool_from_its_companions(selection_settings: Settings) -> None:
+    """In registry order the fill can end right after a Docs tool: the tool is then left out, not sent alone."""
+    fill = selection_settings.tool_selection_max - selection_settings.tool_selection_headroom
+    filler = [f"filler_{i:03d}" for i in range(fill - 1)]  # create_doc takes the fill's last slot
+    names = [*filler, "google__create_doc", "google__get_doc_content", "google__search_drive_files", "x", "y"]
+    selector = _companion_selector(None, selection_settings)
+    chosen = set(_names(await selector.select(_schemas(names), "a doc")))
+    assert "google__create_doc" not in chosen  # its unit does not fit whole in the last slot
+    assert "google__get_doc_content" in chosen  # the slot goes to the next unit that fits (it has no companions)
+    assert len(chosen) == fill
+
+
+def test_companions_given_twice_are_merged() -> None:
+    from pincer.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    registry.add_companions(["a"], ["b", "c"])
+    registry.add_companions(["a", "d"], ["c", "e"])
+    assert registry.companions() == {"a": ("b", "c", "e"), "d": ("c", "e")}
+
+
+def _capped(settings: Settings, default: list[str]) -> Settings:
+    return settings.model_copy(
+        update={"tool_selection_max": 10, "tool_selection_headroom": 0, "tool_selection_default": default}
+    )
+
+
+async def test_a_head_cut_at_the_cap_never_keeps_a_tool_without_its_companions(settings: Settings) -> None:
+    """PR #491 review: eight defaults and a recent create_doc (with two companions) pass a cap of ten; the unit
+    is dropped whole rather than sent with part of its companions."""
+    capped = _capped(settings, [f"filler_{i:03d}" for i in range(8)])
+    selector = _companion_selector(None, capped)
+    names = set(_names(await selector.select(_schemas(_doc_registry()), "", recent_tool_names=["google__create_doc"])))
+    assert ("google__create_doc" in names) == ({"google__get_doc_content", "google__search_drive_files"} <= names)
+    assert "google__create_doc" not in names
+    assert len(names) <= 10
+
+
+async def test_find_tools_survives_a_default_list_that_fills_the_cap(settings: Settings) -> None:
+    """PR #491 review: a default pattern matching more than the cap still leaves find_tools in the turn's tools."""
+    capped = _capped(settings, ["filler_*"])
+    selector = _companion_selector(None, capped)
+    names = _names(await selector.select(_schemas([*_registry_names(), "find_tools"]), "hello"))
+    assert "find_tools" in names
+    assert len(names) == 10
+
+
+async def test_a_saved_list_without_companions_is_repaired(settings: Settings) -> None:
+    """PR #491 review: a list saved before create_doc had companions gets them appended, after its prefix, even
+    when create_doc is neither recent nor ranked this turn."""
+    selector = _companion_selector(FakeManager(FakeIndexSession(["filler_001"])), settings)
+    kept = ["filler_000", "google__create_doc"]
+    names = _names(await selector.select(_schemas(_doc_registry()), "something else", kept=kept))
+    assert names[:2] == kept
+    assert {"google__get_doc_content", "google__search_drive_files"} <= set(names[2:])

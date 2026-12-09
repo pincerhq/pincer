@@ -63,5 +63,7 @@ async def build_agent_from_settings() -> Agent:
         # No MCP here: no ranking and no memory tools, so selection only keeps the default and recent
         # tools first when the registry outgrows the cap, instead of the first 128 in registry order.
         # Without an OpenAI-wire provider nothing forces a trim, and the agent sends every tool.
-        agent.tool_selector = ToolSelector(None, settings, unranked_ok=True)  # built only where a wire caps the tools
+        # Companions keep a Google Docs tool with the ones that find and read a document (issue #490); find_tools
+        # is not registered, since with no index it could find nothing. Built only where a wire caps the tools.
+        agent.tool_selector = ToolSelector(None, settings, unranked_ok=True, companions=tools.companions)
     return agent

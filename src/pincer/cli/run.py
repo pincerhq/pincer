@@ -775,6 +775,7 @@ async def _build_core(settings: Settings) -> CoreComponents:
         if isinstance(memory_store, MCPMemoryBackend):
             memory_store.set_mcp_manager(mcp_manager)
     if settings.tool_selection_enabled:
+        from pincer.tools.builtin.find_tools import register_find_tools
         from pincer.tools.selection import ToolSelector
 
         # Without the memory MCP server connected there is no ranking, and a selector would only cut the registry
@@ -782,7 +783,11 @@ async def _build_core(settings: Settings) -> CoreComponents:
         # deployment, which keeps sending every tool. The selector asks per turn, so a server that is down at
         # boot and comes up later is picked up. The index warm-up (start_sync) runs once the caller has
         # registered every tool.
-        agent.tool_selector = ToolSelector(mcp_manager, settings, unranked_ok=openai_wire_reachable(settings))
+        agent.tool_selector = ToolSelector(
+            mcp_manager, settings, unranked_ok=openai_wire_reachable(settings), companions=tools.companions
+        )
+        # The way back when the selection missed a tool the task needs (issue #490)
+        register_find_tools(tools, agent.tool_selector)
 
     return CoreComponents(
         session_mgr=session_mgr,

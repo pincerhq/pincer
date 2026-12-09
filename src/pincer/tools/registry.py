@@ -16,7 +16,7 @@ from pincer.exceptions import ToolNotFoundError
 from pincer.tools.approval import ApprovalPolicy
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,7 @@ class ToolRegistry:
     def __init__(self, approval_policy: ApprovalPolicy | None = None) -> None:
         self._tools: dict[str, ToolDef] = {}
         self._approval_policy = approval_policy or ApprovalPolicy()
+        self._companions: dict[str, tuple[str, ...]] = {}
 
     @property
     def has_tools(self) -> bool:
@@ -100,6 +101,17 @@ class ToolRegistry:
             file_path_params=file_path_params,
         )
         logger.info("Registered tool: %s", name)
+
+    def add_companions(self, tools: Iterable[str], companions: Sequence[str]) -> None:
+        """Say that each of *tools* is used together with *companions*: a turn whose tool selection
+        (`tools.selection`) picks one of them gets the companions too, e.g. a Docs tool brings the tools that
+        find and read a document. A tool given companions again gets the union."""
+        for name in tools:
+            self._companions[name] = tuple(dict.fromkeys([*self._companions.get(name, ()), *companions]))
+
+    def companions(self) -> dict[str, tuple[str, ...]]:
+        """Each tool's companions (see `add_companions`), unfiltered: a caller keeps the registered ones."""
+        return dict(self._companions)
 
     def deregister(self, name: str) -> None:
         """Remove a tool from the registry by name. No-op if not found."""

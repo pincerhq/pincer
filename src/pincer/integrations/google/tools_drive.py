@@ -697,7 +697,7 @@ def register_drive_tools(registry: ToolRegistry, factory: GoogleServiceFactory) 
             "  starred: True to show only starred files\n\n"
             "Results include file type labels and next-step tool hints:\n"
             "  Google Sheet → use google__get_sheet_values(spreadsheet_id='...')\n"
-            "  Google Doc → use google__get_doc_content(file_id='...')\n"
+            "  Google Doc → use google__get_doc_content(document_id='...')\n"
             "  .xlsx / PDF / other → use google__download_file(file_id='...')\n\n"
             "For advanced Drive API queries, use 'drive_query' with raw syntax "
             "(e.g., drive_query=\"modifiedTime > '2026-01-01'\").\n"
@@ -841,7 +841,10 @@ def register_drive_tools(registry: ToolRegistry, factory: GoogleServiceFactory) 
     )
     registry.register(
         name="google__list_recent_files",
-        description="List recently modified files in Google Drive.",
+        description=(
+            "List recently modified files in Google Drive, newest first. Use it to find a document, sheet or "
+            "file created or edited earlier (e.g. in a previous conversation) when its name is unknown."
+        ),
         handler=_h(google__list_recent_files),
         parameters={
             "type": "object",

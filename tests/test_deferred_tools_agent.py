@@ -946,3 +946,28 @@ async def test_a_tool_registered_during_a_turn_is_surfaced_by_the_next_turn_not_
     assert "w_new" in _declared(next_turn)
     assert _additions(next_turn)[-1][1] == ["w_new"]
     assert _roles(next_turn)[-1] == "system"
+
+
+async def test_find_tools_surfaces_what_it_reported_after_the_tool_result_in_deferred_mode(
+    deferred_settings, session_manager, cost_tracker
+):
+    """Issue #490: find_tools is core (declared normally, outside the default list), and the tools it reports
+    are surfaced right after its result; tools and system stay the same bytes."""
+    from pincer.tools.builtin.find_tools import register_find_tools
+
+    await _onboarded(session_manager)
+    registry = _registry()
+    replies = [([tool_use("toolu_1", "find_tools", {"query": "gamma"})], "tool_use"), *_replies(1)]
+    llm = ScriptedAnthropic(deferred_settings, replies)
+    async with llm:
+        agent = _agent(deferred_settings, llm, session_manager, cost_tracker, registry=registry)
+        register_find_tools(registry, agent.tool_selector)
+        await _turns(agent, "alpha")
+
+    before, after = llm.requests
+    assert "find_tools" in _declared(before) and "find_tools" not in _deferred(before)
+    assert _raw_tools(llm, 0) == _raw_tools(llm, 1)
+    assert json.dumps(before["system"]) == json.dumps(after["system"])
+    position, surfaced = _additions(after)[-1]
+    assert position == 4  # right after the find_tools result
+    assert {"t9", "t3"} <= set(surfaced)  # what the index ranks for "gamma"

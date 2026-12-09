@@ -43,9 +43,10 @@ from typing import TYPE_CHECKING, Any
 
 from pincer.core.log_once import LogOnce, LogOncePerKey
 from pincer.mcp.results import raise_on_error, result_json
+from pincer.tools.builtin.find_tools import TOOL_NAME as FIND_TOOLS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from pincer.config import Settings
     from pincer.mcp.manager import MCPClientManager
@@ -58,6 +59,8 @@ _INDEX_DESCRIPTION_CHARS = 1000
 _WAITING_FOR_RANKING = (
     "memory MCP server not connected: sending every tool as a list (no deferred mode) until it connects"
 )
+# How many best matches `search` reports (each with its companions)
+_SEARCH_RESULTS = 10
 # One search, plus one retry after re-syncing an index the server lost (it is in memory).
 _SEARCH_ATTEMPTS = 2
 
@@ -86,36 +89,76 @@ def _index_version(schemas: list[dict[str, Any]]) -> str:
     return digest.hexdigest()
 
 
+def _units(names: Iterable[str], companions: Mapping[str, Sequence[str]], registered: set[str]) -> list[list[str]]:
+    """Each registered name in `names` as a unit: the name, then its registered companions. A unit is sent
+    whole or not at all, so a tool never arrives without the tools it is used with (issue #490: a Docs tool
+    brings the ones that find and read a document)."""
+    return [[n, *(c for c in companions.get(n, ()) if c in registered and c != n)] for n in names if n in registered]
+
+
+def _flat(units: Iterable[list[str]]) -> list[str]:
+    return list(dict.fromkeys(n for unit in units for n in unit))
+
+
+def _pack(base: list[str], units: Iterable[list[str]], limit: int) -> list[str]:
+    """`base`, then each unit whose missing tools still fit under `limit`, whole, in order (one that does not fit
+    is skipped, and a smaller one after it may still fit)."""
+    out = list(dict.fromkeys(base))
+    present = set(out)
+    for unit in units:
+        missing = [n for n in dict.fromkeys(unit) if n not in present]
+        if missing and len(out) + len(missing) <= limit:
+            out.extend(missing)
+            present.update(missing)
+    return out
+
+
 def _grown(
-    kept: Sequence[str], head: list[str], ranked: list[str], registered: set[str], limit: int, headroom: int
+    kept: Sequence[str],
+    head: list[str],
+    wanted: list[list[str]],
+    registered: set[str],
+    limit: int,
+    companions: Mapping[str, Sequence[str]],
 ) -> list[str] | None:
-    """`kept` (minus tools no longer registered) with the turn's new tools appended: the head tools it lacks,
-    then as many of the ranked ones that can have a slot as fit under `limit`: the top `headroom`, or fewer
-    where the head leaves fewer than that (the slice a fresh selection would give ranked tools). None, and the
-    caller selects fresh, when there is no list yet, when the head tools it lacks do not fit, or when such a
-    ranked tool is missing and none fits."""
+    """`kept` (minus tools no longer registered) with the turn's new tools appended: the head tools it lacks and
+    the companions its own tools lack (a list saved before they had companions is repaired), then each `wanted`
+    unit (the ranked tools that can have a slot, with their companions) that fits whole under `limit`. None, and
+    the caller selects fresh, when there is no list yet, when the tools it lacks do not fit, or when a wanted unit
+    adds something and none fits."""
     live = [n for n in kept if n in registered]
     if not live:
         return None
     present = set(live)
-    missing = [n for n in dict.fromkeys(head) if n not in present]
+    repair = _flat(_units(live, companions, registered))
+    missing = [n for n in dict.fromkeys([*head, *repair]) if n not in present]
     if len(live) + len(missing) > limit:
         return None
-    ranked_slots = max(0, min(headroom, limit - len(set(head))))
-    wanted = [n for n in dict.fromkeys(ranked[:ranked_slots]) if n not in present and n not in missing]
-    room = limit - len(live) - len(missing)
-    if wanted and not room:
+    base = [*live, *missing]
+    lacking = [u for u in wanted if not set(u) <= set(base)]
+    grown = _pack(base, lacking, limit)
+    if lacking and len(grown) == len(base):
         return None
-    return [*live, *missing, *wanted[:room]]
+    return grown
 
 
 class ToolSelector:
     """Picks at most ``tool_selection_max`` tool schemas for a chat turn."""
 
-    def __init__(self, mcp_manager: MCPClientManager | None, settings: Settings, *, unranked_ok: bool = True) -> None:
+    def __init__(
+        self,
+        mcp_manager: MCPClientManager | None,
+        settings: Settings,
+        *,
+        unranked_ok: bool = True,
+        companions: Callable[[], Mapping[str, Sequence[str]]] | None = None,
+    ) -> None:
         """`unranked_ok` False: select only while the memory MCP server can rank (a deployment whose providers
-        take any number of tools keeps sending every tool until then, instead of cutting the registry in order)."""
+        take any number of tools keeps sending every tool until then, instead of cutting the registry in order).
+        `companions` gives each tool's companions (`ToolRegistry.companions`), read on every turn: a recent or
+        ranked tool brings its companions with it."""
         self._mcp_manager = mcp_manager
+        self._companions = companions or dict
         self._settings = settings
         self._server = settings.memory_mcp_server
         self._unranked_ok = unranked_ok
@@ -178,7 +221,7 @@ class ToolSelector:
             return schemas
 
         registered = {s["name"] for s in schemas}
-        head = self._fit_head(self._head(schemas, recent_tool_names))
+        head = self._fit_head(self._head_units(schemas, recent_tool_names))
 
         fallback: _Unranked | None = None
         ranked: list[str] = []
@@ -197,8 +240,11 @@ class ToolSelector:
             except Exception as e:
                 fallback = _Unranked(f"{type(e).__name__}: {e}", logging.WARNING)
 
-        ranked = [n for n in ranked if n in registered]
-        grown = _grown(kept, head, ranked, registered, limit, self._settings.tool_selection_headroom)
+        companions = self._companions()
+        ranked_units = _units(ranked, companions, registered)
+        # The ranked tools that can have a slot: the top `headroom`, or fewer where the head leaves fewer
+        ranked_slots = max(0, min(self._settings.tool_selection_headroom, limit - len(set(head))))
+        grown = _grown(kept, head, ranked_units[:ranked_slots], registered, limit, companions)
         if grown is not None:
             by_name = {s["name"]: s for s in schemas}
             selected = [by_name[n] for n in grown]
@@ -209,15 +255,19 @@ class ToolSelector:
             if len(head) > fill_size:
                 # No fresh fill to speak of: the slots the head leaves free (fewer than the headroom) go to the
                 # best matches, and nothing else is added in registry order
-                names = list(dict.fromkeys(head + ranked))[:limit]
+                names = _pack(head, ranked_units, limit)
             else:
-                names = list(dict.fromkeys(head + ranked + [s["name"] for s in schemas]))[:fill_size]
+                registry_units = _units((s["name"] for s in schemas), companions, registered)
+                names = _pack(head, [*ranked_units, *registry_units], fill_size)
             fill = set(names)
             selected = [s for s in schemas if s["name"] in fill]
         chosen = {s["name"] for s in selected}
 
         if fallback is None:
             self._last_fallback = None
+            dropped = [n for n in registered if n.startswith("google__") and n not in chosen]
+            if dropped and logger.isEnabledFor(logging.DEBUG):
+                logger.debug("Tool selection left out %d Google tools: %s", len(dropped), ", ".join(sorted(dropped)))
         else:
             self._log_fallback(fallback, [s["name"] for s in schemas if s["name"] not in chosen], len(schemas))
         return selected
@@ -225,14 +275,16 @@ class ToolSelector:
     # ── Selection ─────────────────────────────────────────
 
     def core(self, schemas: list[dict[str, Any]]) -> list[str]:
-        """The tools every conversation has whatever it asks: the ``tool_selection_default`` tools, then the
-        memory MCP server's. Deferred mode declares them normally and every other tool deferred, so a
-        conversation's picks never name them. It follows only the settings and the server's registered tool names
-        (still there while the server reconnects), not the turn, and it is whole where the head (``_head``) is cut
-        at the cap: every one of them is declared."""
+        """The tools every conversation has whatever it asks: ``find_tools`` (once registered), the
+        ``tool_selection_default`` tools, then the memory MCP server's. Deferred mode declares them normally and
+        every other tool deferred, so a conversation's picks never name them. It follows only the settings and
+        the server's registered tool names (still there while the server reconnects), not the turn, and it is
+        whole where the head (``_head``) is cut at the cap: every one of them is declared."""
         registered = [s["name"] for s in schemas]
         registered_set = set(registered)
-        core: list[str] = []
+        # First, so a head cut at the cap never drops it: the way back to a tool the selection left out,
+        # whatever the default list
+        core: list[str] = [FIND_TOOLS] if FIND_TOOLS in registered_set else []
         for pattern in self._settings.tool_selection_default:
             core.extend(n for n in registered if fnmatch.fnmatchcase(n, pattern))
         if self._mcp_manager is not None:
@@ -240,25 +292,51 @@ class ToolSelector:
         return list(dict.fromkeys(core))
 
     def _head(self, schemas: list[dict[str, Any]], recent_tool_names: Iterable[str]) -> list[str]:
+        """The head's tools, in order: core, then recent tools, each followed by its companions."""
+        return _flat(self._head_units(schemas, recent_tool_names))
+
+    def _head_units(self, schemas: list[dict[str, Any]], recent_tool_names: Iterable[str]) -> list[list[str]]:
+        """The head as units, each tool with its companions, which `_fit_head` keeps whole."""
         registered_set = {s["name"] for s in schemas}
         head = self.core(schemas)
         head.extend(n for n in recent_tool_names if n in registered_set)
-        return list(dict.fromkeys(head))
+        return _units(dict.fromkeys(head), self._companions(), registered_set)
 
-    def _fit_head(self, head: list[str]) -> list[str]:
+    async def search(self, schemas: list[dict[str, Any]], query: str) -> list[str]:
+        """The few tools that best match `query`, each followed by its companions: what `find_tools` reports.
+        Raises `RuntimeError` saying why when nothing can rank (no memory server, no index, a timeout)."""
+        if self._mcp_manager is None:
+            raise RuntimeError("no memory MCP server to search the tools with")
+        registered = {s["name"] for s in schemas}
+        timeout = self._settings.tool_selection_timeout
+        try:
+            ranked = await asyncio.wait_for(self._ranked(schemas, query, _SEARCH_RESULTS), timeout)
+        except _Unranked as e:
+            raise RuntimeError(str(e)) from None
+        except TimeoutError:
+            raise RuntimeError(f"tool index timed out after {timeout:g}s") from None
+        return _flat(_units(ranked, self._companions(), registered))
+
+    def _fit_head(self, units: list[list[str]]) -> list[str]:
         """The head as sent: whole, unless it passes `tool_selection_max`, which drops its tail (recent tools
-        first, then memory tools from the end, then default tools). Never silent: a head past the fresh fill
-        is said once, and a head past the max once per distinct set of dropped tools (once per process: a set said
-        before, by another conversation or an earlier turn, goes to debug)."""
+        first, then memory tools from the end, then default tools), a unit at a time: a tool is never kept
+        without its companions (a unit that does not fit is dropped whole, a later smaller one may fit). Never
+        silent: a head past the fresh fill is said once, and a head past the max once per distinct set of dropped
+        tools (once per process: a set said before, by another conversation or an earlier turn, goes to debug)."""
         limit = self._settings.tool_selection_max
         headroom = self._settings.tool_selection_headroom
         fill = limit - headroom
+        head = _flat(units)
+        fitted = head
         episode: tuple[str, ...] | None = None  # None: the head fits the fresh fill
         if len(head) > limit:
-            episode = ("dropped", *head[limit:])
+            fitted = _pack([], units, limit)
+            sent = set(fitted)
+            dropped = [n for n in head if n not in sent]
+            episode = ("dropped", *dropped)
             message = (
                 f"Default, memory and recent tools ({len(head)}) exceed tool_selection_max={limit} — "
-                f"dropping: {', '.join(head[limit:])}; raise tool_selection_max or shorten tool_selection_default"
+                f"dropping: {', '.join(dropped)}; raise tool_selection_max or shorten tool_selection_default"
             )
         elif len(head) > fill:
             episode = ("over_fill",)
@@ -270,7 +348,7 @@ class ToolSelector:
             )
         if episode is not None:
             self._head_log.log("\0".join(episode), "%s", message)
-        return head[:limit]
+        return fitted
 
     async def _ranked(self, schemas: list[dict[str, Any]], query: str, k: int) -> list[str]:
         await self._index_session()  # not connected / no index: no sync task, no index call
