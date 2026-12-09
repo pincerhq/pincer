@@ -817,6 +817,31 @@ async def test_a_tool_surfaced_only_by_a_message_the_repair_removes_is_surfaced_
     assert _declared(request) == NAMES
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
+async def test_a_skill_load_whose_result_the_loop_s_repair_removes_is_surfaced_again_in_the_turn(
+    deferred_settings, session_manager, cost_tracker, streaming
+):
+    """A compatible endpoint answers with one id twice. The skill load's record goes on the step's last result;
+    the repair at the top of the next iteration keeps only the first result for the repeated id, and the record
+    goes with the stripped one: the request that follows must still surface the skill's tools."""
+    settings = _skill_settings(deferred_settings)
+    await _onboarded(session_manager)
+    duplicated = ([tool_use("dup", "t1", {}), tool_use("dup", "load_skill", {"name": "planning"})], "tool_use")
+    llm = ScriptedAnthropic(settings, [duplicated, *_replies(1)])
+    async with llm:
+        agent = _agent(settings, llm, session_manager, cost_tracker, registry=_skill_registry())
+        await _say(agent, "alpha", streaming)
+
+    first, after = llm.requests
+    assert _roles(first) == ["user", "system"]  # precondition: the turn surfaced its own picks
+    assert [b["type"] for b in after["messages"][-1]["content"]] == ["tool_result"]  # precondition: one result kept
+    # the skill's tools (and t1, which the step called) on the user message that survives, after the turn's own
+    assert _additions(after) == [(1, ["t5", "t1", "t9", "t3"])]
+    session = await session_manager.get_or_create("user1", "test")
+    skill_results = [m for m in session.messages if m.role == MessageRole.TOOL_RESULT]
+    assert [m.tool_additions for m in skill_results] == [[]]  # precondition: the carrying result was stripped
+
+
 # ── the turn's decision whether selection applies holds across a skill load (PR #487 review) ─────────────────
 
 

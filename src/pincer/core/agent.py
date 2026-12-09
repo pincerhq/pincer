@@ -1370,7 +1370,9 @@ class Agent:
                 break
 
             # Proactive sanitization: fix orphaned pairs before they reach the API
-            await self._repair_tool_pairs(session)
+            if await self._repair_tool_pairs(session):
+                # A message it removed (a step's last result, say) took its record with it
+                _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
 
             try:
                 response: LLMResponse = await self._llm.complete(
@@ -1896,7 +1898,9 @@ class Agent:
                     break
 
                 # Proactive sanitization: fix orphaned pairs before they reach the API
-                await self._repair_tool_pairs(session)
+                if await self._repair_tool_pairs(session):
+                    # A message it removed (a step's last result, say) took its record with it
+                    _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
 
                 step_text = ""
                 separator = _step_separator(full_text)
