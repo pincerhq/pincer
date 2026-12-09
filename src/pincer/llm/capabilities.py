@@ -56,6 +56,9 @@ class Feature(StrEnum):
     TOOL_CHANGES = "tool-changes"  # Anthropic's inline-tools beta (deferred tools) -> the conversation's tool list
 
 
+# How many times one call is sent while rejections teach it something: the first try and one more per feature
+# (a switch is never undone, so no endpoint can make a call fail that often for a reason it is walked past)
+MAX_TRIES = len(Feature) + 1
 # The feature each request field stands for, when an endpoint answers "<field>: Extra inputs are not permitted"
 # (the wording for `defer_loading` and `tool_addition` is the same documented family, not yet measured live)
 _FIELD_FEATURES = {

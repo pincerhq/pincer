@@ -33,6 +33,7 @@ from pincer.llm.base import (
 from pincer.llm.capabilities import (
     BINDING_BETA,
     COMPACTION_BETA,
+    MAX_TRIES,
     TOOL_CHANGES_BETA,
     anthropic_error_field,
     endpoint_capabilities,
@@ -232,7 +233,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         pinned: bool = False,
         tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
-        while True:
+        for attempt in range(MAX_TRIES):
             caps = endpoint_capabilities(self._settings, self._provider_name)
             kwargs = self._build_kwargs(
                 messages, tools, model, max_tokens, system, reasoning_effort, thinking, pinned, tool_plan, temperature
@@ -240,7 +241,8 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             try:
                 response: Message = await self._call_with_retry(kwargs)
             except anthropic.APIStatusError as e:
-                if learn_from_error(self._settings, self._provider_name, e, caps):
+                learned = learn_from_error(self._settings, self._provider_name, e, caps)
+                if learned and attempt < MAX_TRIES - 1:
                     continue  # the endpoint rejected a beta: the same request goes without it (see learn_from_error)
                 message = f"Anthropic API error: {e.status_code} {e.message}"
                 wire = wire_tag(self._provider_name, kwargs["model"])
@@ -275,6 +277,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         text has been yielded nothing is retried, since the caller already has it."""
         attempts = rate_limit_attempts()
         attempt = 0
+        learned = 0  # the retries a rejected beta has cost (at most `MAX_TRIES - 1`)
         while attempt < attempts:
             caps = endpoint_capabilities(self._settings, self._provider_name)
             kwargs = self._build_kwargs(
@@ -305,7 +308,12 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 await asyncio.sleep(wait)
                 attempt += 1
             except anthropic.APIStatusError as e:
-                if not started and learn_from_error(self._settings, self._provider_name, e, caps):
+                if (
+                    not started
+                    and learn_from_error(self._settings, self._provider_name, e, caps)
+                    and learned < MAX_TRIES - 1
+                ):
+                    learned += 1
                     continue  # the endpoint rejected a beta: the same turn streams without it (see learn_from_error)
                 message = f"Anthropic stream error: {e.status_code} {e.message}"
                 wire = wire_tag(self._provider_name, kwargs["model"])
@@ -338,7 +346,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         runs with the provider's default `max_tokens` (it caps the summary and any thinking
         before it). A summary comes back as `stop_reason == "compaction"` with the block in `raw`.
         """
-        while True:
+        for attempt in range(MAX_TRIES):
             kwargs = self._build_kwargs(
                 messages, tools, model, None, system, reasoning_effort, thinking, tool_plan=tool_plan
             )
@@ -351,7 +359,8 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 # A rejected beta is learned from. Another feature going (the binding, the tool changes) means the
                 # request is asked again without it; the compaction going leaves nothing to ask, and the call fails
                 # (the Compactor then uses the summary model)
-                if learn_from_error(self._settings, self._provider_name, e, caps) and self._takes_compaction():
+                learned = learn_from_error(self._settings, self._provider_name, e, caps)
+                if learned and self._takes_compaction() and attempt < MAX_TRIES - 1:
                     continue
                 message = f"Anthropic API error: {e.status_code} {e.message}"
                 raise LLMError(message, retryable=_transient(e)) from e

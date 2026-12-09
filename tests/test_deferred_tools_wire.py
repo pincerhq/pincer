@@ -890,6 +890,24 @@ async def test_a_compaction_the_endpoint_cannot_do_is_not_asked_again(settings):
     assert not endpoint_capabilities(settings, "anthropic").server_compaction
 
 
+@pytest.mark.parametrize("method", ["complete", "stream_turn", "compact"])
+async def test_a_call_is_asked_again_at_most_once_per_feature_whatever_learning_claims(settings, monkeypatch, method):
+    """The retry loops end by their own count, not by trusting `learn_from_error`: a stub that always claims a change
+    gets the first try and one retry per feature, then the rejection is raised like any other."""
+    monkeypatch.setattr("pincer.llm.anthropic_common.learn_from_error", lambda *_a: True)
+    tries = len(Feature) + 1
+    script = [Reject(400, "scripted rejection")] * (tries + 3)  # more than the bound: an unbounded loop is not cut
+    async with ScriptedAnthropic(settings, script) as llm:
+        call = {"tools": KEPT, "model": SONNET, "system": "sys", "tool_plan": PLAN}
+        with pytest.raises(LLMError, match="400"):
+            if method == "stream_turn":
+                _ = [e async for e in llm.provider.stream_turn([user("alpha", "t5")], **call)]
+            else:
+                await getattr(llm.provider, method)([user("alpha", "t5")], **call)
+
+    assert len(llm.requests) == tries
+
+
 async def test_an_endpoint_that_keeps_rejecting_the_same_thing_fails_the_call_after_one_retry(settings):
     """The loop ends where nothing new was learned: a rejection that switches nothing off is not retried."""
     script = [Reject(400, BINDING_REJECTED), Reject(400, BINDING_REJECTED), ([text("never")], "end_turn")]
