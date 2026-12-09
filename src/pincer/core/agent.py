@@ -625,6 +625,14 @@ def _resurface_after_recovery(
         _record_surfaced(plan.core, _schema_names(tools), carrier, view)
 
 
+def _reselect_pool(plan: ToolPlan | None, registry: ToolRegistry) -> list[dict[str, Any]]:
+    """The tools a skill load selects among: the registry the turn declared (`plan`) when its tools are deferred,
+    else the registry as it is now. A tool that registered since the turn began (a server that finished
+    connecting) is not declared in this turn's requests, so a record that surfaced it would name a tool the
+    model was never given; the next turn declares it and surfaces it when it is ranked."""
+    return plan.registry if plan is not None else registry.get_schemas()
+
+
 def _prompt_tools(plan: ToolPlan | None, tools: list[dict[str, Any]] | None) -> list[str]:
     """The tools the system prompt advertises: every registered tool when the turn declares its tools deferred
     (the model is given them all, and the prompt must not change as a conversation picks more), else the
@@ -1474,7 +1482,12 @@ class Agent:
 
                 if skills_loaded and call_gate is None:
                     reselected = await self._reselect_after_skills(
-                        self._tools.get_schemas(), text, session.messages, skills_loaded, session, selects=selects
+                        _reselect_pool(tool_plan, self._tools),
+                        text,
+                        session.messages,
+                        skills_loaded,
+                        session,
+                        selects=selects,
                     )
                     tool_schemas, rebuild_prompt = _adopt_reselection(
                         reselected, tool_schemas, tool_plan, result_msg, session.messages
@@ -1980,7 +1993,12 @@ class Agent:
                         skills_loaded.append(skill)
                 if skills_loaded:
                     reselected = await self._reselect_after_skills(
-                        self._tools.get_schemas(), text, session.messages, skills_loaded, session, selects=selects
+                        _reselect_pool(tool_plan, self._tools),
+                        text,
+                        session.messages,
+                        skills_loaded,
+                        session,
+                        selects=selects,
                     )
                     tool_schemas, rebuild_prompt = _adopt_reselection(
                         reselected, tool_schemas, tool_plan, result_msg, session.messages

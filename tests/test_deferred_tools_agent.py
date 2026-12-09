@@ -881,3 +881,43 @@ async def test_a_memory_server_that_connects_during_a_headless_run_does_not_trim
     first, second = llm.requests
     assert len(_declared(first)) == len(NAMES) + 1  # precondition: the whole allowed list went out
     assert _declared(second) == _declared(first)
+
+
+# ── a tool registered in the middle of a turn (PR #487 review) ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
+async def test_a_tool_registered_during_a_turn_is_surfaced_by_the_next_turn_not_lost_at_the_skill_load(
+    deferred_settings, session_manager, cost_tracker, monkeypatch, streaming
+):
+    """The turn declared the registry it started with; a skill load must not record, as surfaced, a tool that
+    registered since and was never declared: the request would drop it from the addition, and every later turn
+    would count it as given."""
+    from tool_index_fakes import RANKING
+
+    monkeypatch.setitem(RANKING, "gamma", ["w_new", "t9"])
+    settings = _skill_settings(deferred_settings)
+    await _onboarded(session_manager)
+    registry = _registry([*NAMES, "load_skill"])
+
+    async def w_new() -> str:
+        return "ok"
+
+    async def load_skill(name: str = "") -> str:
+        registry.register(name="w_new", description="w_new tool", handler=w_new)  # an MCP server finished connecting
+        return SKILL_TEXT
+
+    registry.register(name="load_skill", description="Load a skill", handler=load_skill)
+    llm = ScriptedAnthropic(settings, [_load(), *_replies(2)])
+    async with llm:
+        agent = _agent(settings, llm, session_manager, cost_tracker, registry=registry)
+        await _say(agent, "alpha", streaming)
+        await _say(agent, "gamma", streaming)
+
+    during, after_load, next_turn = llm.requests
+    assert "w_new" not in _declared(during) and "w_new" not in _declared(after_load)  # the turn's snapshot
+    assert [r.tool_additions for r in await _stored_results(session_manager)] == [["t9"]]  # only what was sent
+    # the next turn declares it and surfaces it, once, after its own user message
+    assert "w_new" in _declared(next_turn)
+    assert _additions(next_turn)[-1][1] == ["w_new"]
+    assert _roles(next_turn)[-1] == "system"
