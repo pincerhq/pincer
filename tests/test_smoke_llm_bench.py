@@ -962,3 +962,89 @@ def test_a_request_that_follows_one_the_api_refused_is_known_to_read_nothing(smo
 
     assert smoke._certain_read(None, "5m") == 0
     assert smoke._certain_read(refused, "5m") == 0
+
+
+# ── 13. The real router: a measurement's core has no failover whatever the environment or a .env says ─────────
+
+
+@pytest.fixture
+def dotenv_with_failover(monkeypatch, tmp_path):
+    """A working directory whose .env configures a failover to OpenAI, and no such variable in the environment: what a
+    developer's checkout looks like."""
+    from pincer.config import Settings, get_settings
+
+    (tmp_path / ".env").write_text(
+        "PINCER_ANTHROPIC_API_KEY=sk-ant-test0000\nPINCER_OPENAI_API_KEY=sk-test0000\nPINCER_FALLBACK_PROVIDERS=openai\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(Settings.model_config, "env_file", (".env",))  # the conftest disarms it: arm it again
+    for name in ("PINCER_FALLBACK_PROVIDERS", "PINCER_ANTHROPIC_API_KEY", "PINCER_OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    assert get_settings().fallback_providers == ["openai"]  # precondition: the .env is read, the failover is on
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+async def _real_router_failovers(smoke, monkeypatch, tmp_path, settings):
+    """Build the core through `build_real_core` with `_build_core` replaced by a function that makes the real router
+    the way `pincer.cli.run._build_core` does (`LLMRouter()`), and return what that router has configured."""
+    from types import SimpleNamespace
+
+    from pincer.config import get_settings
+    from pincer.llm.router import LLMRouter
+
+    get_settings()  # something earlier in the process has read the settings: they are cached, with the failover
+    seen: dict[str, Any] = {}
+
+    async def noop() -> None:
+        return None
+
+    async def fake_build_core(settings_):
+        router = LLMRouter()
+        seen["failovers"] = list(router._settings.fallback_providers)
+        return SimpleNamespace(
+            agent=SimpleNamespace(tool_selector=None, _compactor="compactor"),
+            tools=None,
+            mcp_manager=None,
+            memory_store=None,
+            cost_tracker=SimpleNamespace(close=noop),
+            session_mgr=SimpleNamespace(close=noop),
+            llm=SimpleNamespace(close=noop),
+        )
+
+    monkeypatch.setattr("pincer.cli.run._build_core", fake_build_core)
+    monkeypatch.setattr("pincer.cli.run._register_channel_bound_tools", lambda *args: None)
+    await smoke.build_real_core(settings, tmp_path)
+    return seen["failovers"]
+
+
+async def test_the_real_core_is_built_with_a_router_that_has_no_failover_even_when_a_dotenv_sets_one(
+    smoke, monkeypatch, tmp_path, deferred_settings, dotenv_with_failover
+):
+    assert await _real_router_failovers(smoke, monkeypatch, tmp_path, deferred_settings) == []
+
+
+async def test_the_failover_override_does_not_outlive_the_build(
+    smoke, monkeypatch, tmp_path, deferred_settings, dotenv_with_failover
+):
+    from pincer.config import get_settings
+
+    await _real_router_failovers(smoke, monkeypatch, tmp_path, deferred_settings)
+
+    assert "PINCER_FALLBACK_PROVIDERS" not in os.environ  # the variable is back as it was: unset
+    assert get_settings().fallback_providers == ["openai"]  # and settings are read afresh: the .env is in force again
+
+
+async def test_a_failover_set_in_the_environment_is_dropped_and_restored_too(
+    smoke, monkeypatch, tmp_path, deferred_settings, dotenv_with_failover
+):
+    from pincer.config import get_settings
+
+    monkeypatch.setenv("PINCER_FALLBACK_PROVIDERS", "openai")
+    monkeypatch.setenv("PINCER_ANTHROPIC_API_KEY", "sk-ant-test0000")
+    get_settings.cache_clear()
+
+    assert await _real_router_failovers(smoke, monkeypatch, tmp_path, deferred_settings) == []
+    assert os.environ["PINCER_FALLBACK_PROVIDERS"] == "openai"  # restored to what it was

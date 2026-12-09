@@ -93,7 +93,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anthropic
 
-from pincer.config import Settings
+from pincer.config import Settings, get_settings
 from pincer.config.pricing import PriceTable, PricingError, TokenUsage, UnpricedModelError, load_price_table
 from pincer.exceptions import LLMError
 from pincer.llm.anthropic_common import (
@@ -198,6 +198,11 @@ BASELINE_FLOOR_TOOL = {
     "input_schema": {"type": "object", "properties": {}},
 }
 BASELINE_DEFAULT_RESULT = json.dumps({"note": "stubbed by the cost baseline; no tool was executed"})
+
+# The value of PINCER_FALLBACK_PROVIDERS that parses to an empty list: an empty string is ignored by the settings
+# (`env_ignore_empty`), so a failover set in a .env would still win over it, a comma parses to [] and the environment
+# wins over the .env
+NO_FAILOVER = ","
 
 # How long a cache entry lives after its last read, by the lifetime setting
 CACHE_TTL_SECONDS = {"5m": 300.0, "1h": 3600.0}
@@ -2106,6 +2111,26 @@ def scratch_database_problem(settings: Settings, out_dir: Path) -> str | None:
     return None
 
 
+@contextmanager
+def without_failover() -> Iterator[None]:
+    """While the block runs `get_settings()` has no failover provider, whatever the environment or a .env configures.
+    The router reads `get_settings()` itself (not the settings the harness holds), so the override is made where it
+    reads: the environment, with the settings cache cleared on both sides so that the router's settings are built with
+    it and everything read afterwards is built without it. The variable is put back as it was."""
+    name = "PINCER_FALLBACK_PROVIDERS"
+    before = os.environ.get(name)
+    os.environ[name] = NO_FAILOVER
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
+        get_settings.cache_clear()
+
+
 async def build_real_core(settings: Settings, out_dir: Path, *, keep_compactor: bool = False) -> BaselineCore:
     """The app's own core, as `pincer run` builds it: the real registry (built-ins, every enabled MCP server,
     skills, the language tool, and send_file / send_image with no channel behind them), the real system-prompt
@@ -2116,7 +2141,8 @@ async def build_real_core(settings: Settings, out_dir: Path, *, keep_compactor: 
     from pincer.cli.run import _build_core, _register_channel_bound_tools
     from pincer.db.engine import dispose_engines
 
-    core = await _build_core(settings)
+    with without_failover():  # the router is built inside: a failover would send requests nobody counts or prices
+        core = await _build_core(settings)
     _register_channel_bound_tools(core.tools, {})
     if not keep_compactor:
         core.agent._compactor = None
@@ -4668,7 +4694,9 @@ def main(
     settings = settings or Settings()  # type: ignore[call-arg]
     if args.cost_baseline or args.compaction_pair or args.deferred_probe:
         # These runs price Anthropic's requests only: a failover to another provider would send a paid request the run
-        # neither counts nor prices, and later Anthropic requests could still make the run look valid. Built without it.
+        # neither counts nor prices, and later Anthropic requests could still make the run look valid. The settings held
+        # here drop it, and `build_real_core` drops it where the router reads it (`without_failover`: the router calls
+        # `get_settings()` itself, so these settings alone would not reach it).
         args.failover_disabled = tuple(settings.fallback_providers)
         settings = settings.model_copy(update={"fallback_providers": []})
     if args.deferred_probe:
