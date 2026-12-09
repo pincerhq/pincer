@@ -249,7 +249,8 @@ class ToolSettings(BaseModel):
         if self.tool_selection_headroom >= self.tool_selection_max:
             raise ValueError(
                 f"tool_selection_headroom ({self.tool_selection_headroom}) must be below "
-                f"tool_selection_max ({self.tool_selection_max})"
+                f"tool_selection_max ({self.tool_selection_max}): raise PINCER_TOOL_SELECTION_MAX (at most 127) "
+                "or lower PINCER_TOOL_SELECTION_HEADROOM"
             )
         return self
 

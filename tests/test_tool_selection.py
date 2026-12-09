@@ -522,6 +522,22 @@ def test_headroom_must_leave_room_below_the_tool_cap() -> None:
         ToolSettings(tool_selection_headroom=-1)
 
 
+def test_the_headroom_error_names_the_fix() -> None:
+    """A deployment that set only the headroom for the old cap of 127 meets this on upgrade: the message says
+    which two settings to change, with the environment names."""
+    from pydantic import ValidationError
+
+    from pincer.config.tools import ToolSettings
+
+    with pytest.raises(ValidationError) as raised:
+        ToolSettings(tool_selection_headroom=60)
+
+    assert (
+        "tool_selection_headroom (60) must be below tool_selection_max (50): "
+        "raise PINCER_TOOL_SELECTION_MAX (at most 127) or lower PINCER_TOOL_SELECTION_HEADROOM"
+    ) in str(raised.value)
+
+
 def test_the_cap_cannot_be_set_above_127() -> None:
     """OpenAI rejects more than 128 tools, and the cap is one number for every wire."""
     from pydantic import ValidationError

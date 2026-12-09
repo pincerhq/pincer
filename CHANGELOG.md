@@ -299,8 +299,8 @@ Always on, without setting anything:
   `PINCER_TOOL_SELECTION_ENABLED=false` turns selection off on every provider (every tool is sent, in list mode);
   `PINCER_TOOL_CHANGES_PROVIDERS=none` keeps selection but sends no tool deferred.
 - A deployment that sets only `PINCER_TOOL_SELECTION_HEADROOM` to 50 or more (it was valid below 127) now fails at
-  startup with `tool_selection_headroom (N) must be below tool_selection_max (50)`: set `PINCER_TOOL_SELECTION_MAX`
-  above it. A deployment that sets only `MAX` gets a headroom of 15, not 27.
+  startup with `tool_selection_headroom (N) must be below tool_selection_max (50)` and the fix (raise
+  `PINCER_TOOL_SELECTION_MAX` above it, or lower the headroom). A deployment that sets only `MAX` gets a headroom of 15, not 27.
 - Where selection applies, headless and scheduled runs get the trimmed list too (selected fresh on every run); an
   `allowed_tools` subset at or under the cap still sends all of it. Voice calls keep their own tool filter and do
   not use the selector.
