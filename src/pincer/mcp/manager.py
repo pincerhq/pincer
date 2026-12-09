@@ -278,14 +278,12 @@ class MCPClientManager:
                 new_session = self._new_session(srv_config)
                 await new_session.connect()
 
-                # Deregister old tools, register new ones
+                # Swap the registered tools with no await between removing the old and adding the new, so a turn
+                # that starts meanwhile never sees the server's tools missing (the core set, and with it the
+                # declared tools, would change and change back)
                 if name in self._bridges:
                     self._bridges[name].deregister_tools()
-
                 self._sessions[name] = new_session
-                # Close the replaced connection; it may still hold a transport open.
-                with contextlib.suppress(Exception):
-                    await session.disconnect()
                 bridge = MCPToolBridge(
                     session=new_session,
                     tool_registry=self.tool_registry,
@@ -297,6 +295,9 @@ class MCPClientManager:
                 )
                 bridge.register_tools()
                 self._bridges[name] = bridge
+                # Close the replaced connection; it may still hold a transport open.
+                with contextlib.suppress(Exception):
+                    await session.disconnect()
 
                 await self._audit.log_reconnect(name, attempt=attempt, success=True)
                 logger.info("MCP '%s' reconnected (attempt %d)", name, attempt)
