@@ -219,12 +219,10 @@ class MCPClientManager:
         return statuses
 
     def tool_names(self, server_name: str) -> list[str]:
-        """Registry names of the LLM-visible tools a connected server registered ([] otherwise)."""
+        """Registry names of the LLM-visible tools a server registered ([] when it registered none). They stay
+        registered while the server is down, until a reconnect replaces them, so they stay named too."""
         bridge = self._bridges.get(server_name)
-        session = self._sessions.get(server_name)
-        if bridge is None or session is None or not session.connected:
-            return []
-        return bridge.registered_names
+        return [] if bridge is None else bridge.registered_names
 
     def has_tool(self, server_name: str, tool_name: str) -> bool:
         """Whether a connected server offers a tool by its own name, LLM-visible or not (False otherwise)."""

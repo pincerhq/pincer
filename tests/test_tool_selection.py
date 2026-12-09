@@ -74,7 +74,7 @@ class FakeManager:
         return self.session
 
     def tool_names(self, name: str) -> list[str]:
-        return self.memory_tools if name == "sqlite_vec_memory" and self.connected else []
+        return self.memory_tools if name == "sqlite_vec_memory" else []  # registered whether or not it is up
 
     def has_tool(self, server: str, tool: str) -> bool:
         return server == "sqlite_vec_memory" and self.connected and any(t.name == tool for t in self.session.tools)
@@ -821,6 +821,19 @@ def test_the_core_is_whole_where_the_head_is_cut_at_the_cap(head_settings: Setti
 
     assert selector.core(_schemas(REGISTRY_20)) == [*default, "t3", "t4"]
     assert len(selector._fit_head(selector._head(_schemas(REGISTRY_20), []))) == 10
+
+
+def test_the_core_keeps_the_memory_tools_while_the_server_is_down(head_settings: Settings) -> None:
+    """They stay registered until a reconnect replaces them: dropping them from the core would change the declared
+    tools twice per outage and write the prompt cache each time."""
+    manager = FakeManager(FakeIndexSession(), memory_tools=["t3", "t7"])
+    selector = _selector(manager, head_settings.model_copy(update={"tool_selection_default": ["t12"]}))
+    schemas = _schemas(REGISTRY_20)
+    up = selector.core(schemas)
+
+    manager.connected = False
+
+    assert selector.core(schemas) == up == ["t12", "t3", "t7"]
 
 
 def test_a_tool_called_in_the_conversation_is_not_core(head_settings: Settings) -> None:

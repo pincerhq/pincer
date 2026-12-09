@@ -222,8 +222,9 @@ class ToolSelector:
     def core(self, schemas: list[dict[str, Any]]) -> list[str]:
         """The tools every conversation has whatever it asks: the ``tool_selection_default`` tools, then the
         memory MCP server's. Deferred mode declares them normally and every other tool deferred, so a
-        conversation's picks never name them. It follows only the settings and the server's tool names, not the
-        turn, and it is whole where the head (``_head``) is cut at the cap: every one of them is declared."""
+        conversation's picks never name them. It follows only the settings and the server's registered tool names
+        (still there while the server reconnects), not the turn, and it is whole where the head (``_head``) is cut
+        at the cap: every one of them is declared."""
         registered = [s["name"] for s in schemas]
         registered_set = set(registered)
         core: list[str] = []

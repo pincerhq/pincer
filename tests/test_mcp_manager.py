@@ -614,9 +614,11 @@ async def test_reconnect_applies_notification_handler_to_new_session() -> None:
     new_session.set_notification_handler.assert_called_once_with(handler)
 
 
-def test_tool_names_returns_connected_servers_bridge_names() -> None:
+def test_tool_names_returns_the_registered_names_of_a_server_while_it_reconnects() -> None:
+    """The tools stay in the registry until a reconnect replaces them, so they stay named: the selector's core set
+    (declared tools, byte-identical across requests) must not lose them for the length of an outage."""
     manager = _make_manager(_make_config("srv"))
-    assert manager.tool_names("srv") == []
+    assert manager.tool_names("srv") == []  # never connected: nothing registered
 
     session = MagicMock(connected=True)
     bridge = MagicMock(registered_names=["srv__memory_store", "srv__memory_search"])
@@ -624,7 +626,10 @@ def test_tool_names_returns_connected_servers_bridge_names() -> None:
     manager._bridges["srv"] = bridge
     assert manager.tool_names("srv") == ["srv__memory_store", "srv__memory_search"]
 
-    session.connected = False
+    session.connected = False  # dropped: the registry still holds them
+    assert manager.tool_names("srv") == ["srv__memory_store", "srv__memory_search"]
+
+    bridge.registered_names = []  # deregistered (a reconnect replacing them, or a disabled server)
     assert manager.tool_names("srv") == []
 
 
