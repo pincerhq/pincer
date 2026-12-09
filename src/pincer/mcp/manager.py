@@ -226,6 +226,11 @@ class MCPClientManager:
             return []
         return bridge.registered_names
 
+    def has_tool(self, server_name: str, tool_name: str) -> bool:
+        """Whether a connected server offers a tool by its own name, LLM-visible or not (False otherwise)."""
+        session = self._sessions.get(server_name)
+        return session is not None and session.connected and any(t.name == tool_name for t in session.tools)
+
     def total_tool_count(self) -> int:
         """Total MCP tools currently registered."""
         return sum(len(llm_tools(s.tools)) for s in self._sessions.values() if s.connected)

@@ -530,6 +530,7 @@ async def test_build_core_selects_tools_only_where_it_can_rank_or_a_wire_caps_th
     manager.start = AsyncMock(return_value={"memory": bool(memory_tools)})
     manager.total_tool_count.return_value = 3
     manager.tool_names.return_value = memory_tools or []
+    manager.has_tool.return_value = bool(memory_tools)  # the tool index comes with the memory server's tools
     monkeypatch.setattr("pincer.core.session.SessionManager", MagicMock(return_value=AsyncMock()))
     monkeypatch.setattr("pincer.llm.cost_tracker.CostTracker", MagicMock(return_value=AsyncMock()))
     monkeypatch.setattr("pincer.security.rate_limiter.get_rate_limiter", MagicMock(return_value=MagicMock()))
@@ -552,6 +553,7 @@ async def test_build_core_selects_tools_only_where_it_can_rank_or_a_wire_caps_th
     assert selector.applies(schemas) is selects
     if memory_tools == []:  # the server comes up later
         manager.tool_names.return_value = ["memory_store"]
+        manager.has_tool.return_value = True
         assert selector.applies(schemas) is True
 
 

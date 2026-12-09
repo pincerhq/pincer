@@ -39,3 +39,6 @@ class Manager:
 
     def tool_names(self, name: str) -> list[str]:
         return self.memory_tools
+
+    def has_tool(self, server: str, tool: str) -> bool:
+        return any(t.name == tool for t in self.index.tools)

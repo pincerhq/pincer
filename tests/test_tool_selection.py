@@ -76,6 +76,9 @@ class FakeManager:
     def tool_names(self, name: str) -> list[str]:
         return self.memory_tools if name == "sqlite_vec_memory" and self.connected else []
 
+    def has_tool(self, server: str, tool: str) -> bool:
+        return server == "sqlite_vec_memory" and self.connected and any(t.name == tool for t in self.session.tools)
+
 
 def _selector(manager: FakeManager | None, settings: Settings) -> ToolSelector:
     return ToolSelector(cast("MCPClientManager | None", manager), settings)
@@ -129,6 +132,20 @@ async def test_without_a_wire_that_caps_the_tools_selection_waits_for_the_memory
 
     manager.connected = False  # a drop later in the run does not change a conversation's list under it
     assert selector.applies(schemas) is True
+
+
+async def test_a_memory_server_without_the_tool_index_does_not_let_the_selector_apply(
+    selection_settings: Settings,
+) -> None:
+    """It is connected and has ordinary tools, but nothing to rank with (an older image): a deployment that
+    selects only where it can rank keeps sending every tool, instead of cutting the registry in order."""
+    manager = FakeManager(FakeIndexSession(has_index=False))
+    selector = ToolSelector(cast("MCPClientManager", manager), selection_settings, unranked_ok=False)
+    schemas = _schemas(_registry_names())
+    assert len(schemas) > selection_settings.tool_selection_max  # precondition: over the cap
+
+    assert selector.applies(schemas) is False
+    assert await selector.select(schemas, "hello") is schemas
 
 
 def test_a_selector_waiting_for_the_memory_server_says_so_once_until_it_connects(

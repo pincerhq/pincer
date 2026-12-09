@@ -628,6 +628,23 @@ def test_tool_names_returns_connected_servers_bridge_names() -> None:
     assert manager.tool_names("srv") == []
 
 
+def test_has_tool_is_true_only_for_a_connected_server_that_offers_it() -> None:
+    from types import SimpleNamespace
+
+    manager = _make_manager(_make_config("srv"))
+    assert manager.has_tool("srv", "tool_index_search") is False  # no session yet
+
+    session = MagicMock(connected=True, tools=[SimpleNamespace(name="memory_store")])
+    manager._sessions["srv"] = session
+    assert manager.has_tool("srv", "tool_index_search") is False  # connected, but an older image without the index
+
+    session.tools = [SimpleNamespace(name="memory_store"), SimpleNamespace(name="tool_index_search")]
+    assert manager.has_tool("srv", "tool_index_search") is True
+
+    session.connected = False
+    assert manager.has_tool("srv", "tool_index_search") is False
+
+
 async def test_tool_counts_skip_internal_tools() -> None:
     """tool_index_* are hidden from the LLM, so the prompt's per-server count must not include them."""
     from types import SimpleNamespace

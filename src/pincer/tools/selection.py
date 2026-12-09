@@ -148,7 +148,8 @@ class ToolSelector:
 
     def _can_rank(self) -> bool:
         if not self._can_rank_seen and self._mcp_manager is not None:
-            self._can_rank_seen = bool(self._mcp_manager.tool_names(self._server))
+            # The tool index, not just any tool: a server without it (an older image) ranks nothing
+            self._can_rank_seen = self._mcp_manager.has_tool(self._server, _SEARCH_TOOL)
         return self._can_rank_seen
 
     def start_sync(self, schemas: list[dict[str, Any]]) -> None:
