@@ -311,6 +311,16 @@ Always on, without setting anything:
   `PINCER_TOOL_SELECTION_DEFAULT`. When they exceed `MAX`, the cut is made from the tail (recent tools first, then
   memory tools, then default tools) and a warning names what was dropped, once per distinct dropped set for the
   life of the process (a set seen before warns again only after a restart); before, it warned on every turn.
+- On a turn where selection applies, orphaned tool calls and results are repaired in the history before the turn's
+  tools are chosen and the tools it surfaces are recorded, on every wire (the OpenAI wire too; the tool loop already
+  repaired before each request). A repair rewrites and saves the session and logs "Repaired orphaned tool pairs" at INFO,
+  so a message the repair removes never leaves a record of tools it surfaced.
+- Known limit: when the always-sent tools (default, memory, recently called) take the free slots of a fresh list
+  (above about 35 of them), a turn that ranks a new tool selects the list afresh: registry order, the matches
+  appended earlier dropped. A conversation in list mode (the OpenAI wire, a model other than Sonnet 5.5, or after a
+  fallback to list) then re-writes its tool block cache on that turn; deferred mode is not affected.
+- Known gap: once the memory MCP server has offered its ranking tool, selection counts it as able to rank for the
+  life of the process. If its index never syncs, an Anthropic-only deployment still trims in registry order.
 
 #### BREAKING: `openai` 3.x SDK: OS trust store, shorter error messages, `OPENAI_CUSTOM_HEADERS`
 
@@ -352,7 +362,11 @@ Always on, without setting anything:
   One exception, as before the upgrade: an Anthropic-compatible endpoint that serves a
   model whose name is not a Claude name (DeepSeek, Kimi, a LiteLLM route) is still sent
   the temperature, in the request body (the 2.x SDK has no keyword for it). A name that
-  contains `claude` on such an endpoint, a gateway's `claude-3-*` route included, is sent none.
+  contains `claude` on such an endpoint, a gateway's `claude-3-*` route included, is sent none. Known gap, the same
+  classification as before the upgrade: a Claude model served under a deployment name with no `claude` in it
+  (an Azure Foundry deployment called `prod-llm`) counts as non-Claude, gets the temperature in the request body and
+  is answered 400 by Opus 4.7+ and Sonnet 5+. `PINCER_TEMPERATURE` cannot be switched off (it takes 0 to 2): give the
+  deployment a name that contains `claude` (`PINCER_ANTHROPIC_COMPATIBLE_MODEL=claude-sonnet-5-5-prod`).
 - API keys go out as `Authorization: Bearer <key>`, not `X-Api-Key`. This covers
   `PINCER_ANTHROPIC_API_KEY` and `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` (an endpoint with no
   key set gets the placeholder `none` as its bearer token). A compatible endpoint or gateway that reads

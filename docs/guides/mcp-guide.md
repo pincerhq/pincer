@@ -413,6 +413,17 @@ they exceed `MAX`, the tail is cut (recently called tools first, then memory
 tools from the end, then default tools) and a warning names what was dropped,
 once per distinct set.
 
+On a turn where selection applies, orphaned tool calls and results in the history
+are repaired before the turn's tools are chosen, on every wire, and the repaired
+session is saved ("Repaired orphaned tool pairs" at INFO). Known limit: when the
+always-sent tools take the free slots of a fresh list (above about 35 of them), a
+turn that ranks a new tool selects the list afresh, in registry order, and the
+matches appended earlier are dropped; a conversation in list mode (OpenAI wire,
+a model other than Sonnet 5.5, a fallback to list) re-writes its tool block cache
+on that turn, deferred mode is not affected. Known gap: once the memory server has
+offered its ranking tool, selection counts it as able to rank until restart; if its
+index never syncs, an Anthropic-only deployment still trims in registry order.
+
 An explicit `PINCER_TOOL_SELECTION_HEADROOM` must stay below `MAX`: with the
 default `MAX` of 50, a headroom of 50 or more fails at startup unless you also
 raise `MAX`.
