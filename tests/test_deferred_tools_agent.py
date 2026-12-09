@@ -781,3 +781,33 @@ async def test_a_headless_run_whose_allowed_tools_hold_no_core_tool_sends_its_li
         await agent.run_headless("alpha", user_id="user1", channel="scheduled", allowed_tools=NO_CORE)
 
     _assert_list_mode(llm)
+
+
+# ── a record on a message the proactive repair removes (PR #487 review) ──────────────────────────────────────
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
+async def test_a_tool_surfaced_only_by_a_message_the_repair_removes_is_surfaced_again_in_the_turn(
+    deferred_settings, session_manager, cost_tracker, streaming
+):
+    """An identity merge can leave a tool result whose call is in another session: the repair that runs before
+    the turn's first request strips it, and the record it carried (a skill load's tools) goes with it."""
+    await _onboarded(session_manager)
+    session = await session_manager.get_or_create("user1", "test")
+    await session_manager.add_messages(
+        session,
+        [
+            LLMMessage(role=MessageRole.USER, content="earlier"),
+            LLMMessage(role=MessageRole.ASSISTANT, content="Reply 0"),
+            LLMMessage(role=MessageRole.TOOL_RESULT, content="ok", tool_call_id="gone", tool_additions=["t3", "t9"]),
+        ],
+    )
+    llm = ScriptedAnthropic(deferred_settings, _replies(1))
+    async with llm:
+        agent = _agent(deferred_settings, llm, session_manager, cost_tracker)
+        await _say(agent, "gamma", streaming)  # ranks t9, t3
+
+    [request] = llm.requests
+    assert _roles(request)[:3] == ["user", "assistant", "user"]  # precondition: the orphan result is gone
+    assert _additions(request) == [(3, ["t3", "t9"])]
+    assert _declared(request) == NAMES

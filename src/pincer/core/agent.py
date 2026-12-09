@@ -1314,6 +1314,10 @@ class Agent:
         else:
             registry = self._tools.get_schemas()
             selects = self._selection_applies(registry)
+            if selects:
+                # Before the record is written: a message the loop's repair removes takes its record with it,
+                # and the tools it surfaced would count as given (the loop repairs again, with nothing left to do)
+                await self._repair_tool_pairs(session)
             tool_schemas = await self._turn_tools(session, registry, text, selects=selects)
             tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages, selects)
         logger.debug(
@@ -1834,6 +1838,10 @@ class Agent:
         if self._tools.has_tools:
             registry = self._tools.get_schemas()
             selects = self._selection_applies(registry)
+            if selects:
+                # Before the record is written: a message the loop's repair removes takes its record with it,
+                # and the tools it surfaced would count as given (the loop repairs again, with nothing left to do)
+                await self._repair_tool_pairs(session)
             tool_schemas = await self._turn_tools(session, registry, text, selects=selects)
             tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages, selects)
         logger.debug(
