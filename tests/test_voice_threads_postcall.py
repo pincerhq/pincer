@@ -17,7 +17,7 @@ import pytest
 from pincer.voice import status_notify
 from pincer.voice import threads as th
 from pincer.voice.engine import CallDirection, CallState
-from pincer.voice.note_user import NoteUser
+from pincer.voice.note_user import UNVERIFIED_LABEL, UNVERIFIED_TAG, NoteUser
 from pincer.voice.postcall import PostCallProcessor
 from pincer.voice.threads import KIND_FOLLOWUP, KIND_ORIGIN, ThreadManager
 from pincer.voice.transcript import Speaker, TranscriptLogger
@@ -467,9 +467,9 @@ def _inbound_state(pincer_user_id: str = "") -> CallState:
     return state
 
 
-async def _run(ctx, memory, state: CallState) -> None:
+async def _run(ctx, memory, state: CallState, outcome_json: str = OUTCOME_JSON) -> None:
     processor = PostCallProcessor(
-        ctx.settings, llm=SequencedLLM(OUTCOME_JSON, MERGE_JSON), memory=memory, db_path=ctx.settings.db_path
+        ctx.settings, llm=SequencedLLM(outcome_json, MERGE_JSON), memory=memory, db_path=ctx.settings.db_path
     )
     await processor.process(CALL_SID, state, _transcript(), completed=True)
 
@@ -479,11 +479,34 @@ async def _thread_note_users(memory, thread_id: str) -> set[str]:
     return {n.user_id for n in notes if "thread" in n.tags}
 
 
+EMAIL = "mueller@praxis.de"
+
+
+async def _users_by_note(memory) -> dict[str, set[str]]:
+    """The users of the call's notes, by kind: the thread note, the outcome
+    notes (key facts, commitments), proposed and deferred follow-ups, and
+    the confirmed `EMAIL`."""
+    kinds: dict[str, set[str]] = {}
+    for note in await memory.list_memories(user_id=None, limit=100):
+        if "thread" in note.tags:
+            kind = "thread"
+        elif "deferred_in_call" in note.tags:
+            kind = "deferred"
+        elif "followup" in note.tags:
+            kind = "followup"
+        elif EMAIL in note.content:
+            kind = "email"
+        else:
+            kind = "outcome"
+        kinds.setdefault(kind, set()).add(note.user_id)
+    return kinds
+
+
 async def _call_note_users(memory) -> set[str]:
     """The users of every note the call left: the thread note, the outcome notes."""
-    notes = await memory.list_memories(user_id=None, limit=100)
-    assert any("thread" in n.tags for n in notes) and any("thread" not in n.tags for n in notes)
-    return {n.user_id for n in notes}
+    kinds = await _users_by_note(memory)
+    assert "thread" in kinds and len(kinds) > 1
+    return set().union(*kinds.values())
 
 
 async def test_create_keeps_only_a_real_identity_as_owner(unowned):
@@ -525,24 +548,60 @@ async def test_each_owner_gets_their_own_threads_note(unowned, memory):
     assert await _thread_note_users(memory, other.thread_id) == {"bob"}
 
 
-async def test_thread_owner_wins_over_the_calls_identity(unowned, memory):
-    """bob places a call on alice's thread: the matter is alice's, so every
-    note of the call is, and the thread keeps its owner."""
+OUTCOME_WITH_FOLLOWUP_JSON = json.dumps(
+    {
+        **json.loads(OUTCOME_JSON),
+        "follow_up_suggestions": [
+            {"tool": "google__create_event", "reason": "Rückruf eintragen", "draft_args": {"title": "Rückruf"}}
+        ],
+    },
+    ensure_ascii=False,
+)
+
+
+@pytest.mark.parametrize("direction", ["outbound", "inbound", "reminder"])
+async def test_registered_caller_on_an_owned_thread_keeps_their_call_notes(unowned, memory, direction):
+    """Issue #451: bob calls on alice's thread. The thread note stays alice's
+    and the thread keeps its owner; every other note of bob's call is bob's.
+    A reminder is an outbound call to bob's own phone with no initiator on record."""
+    from pincer.voice import call_emails
+    from pincer.voice.tool_policy import META_REMOTE_USER
+
     await unowned.manager.claim_owner(unowned.thread.thread_id, "alice")
-    status_notify.register_outbound_call(CALL_SID, user_id="777", channel="telegram", pincer_user_id="bob")
+    if direction == "outbound":
+        status_notify.register_outbound_call(CALL_SID, user_id="777", channel="telegram", pincer_user_id="bob")
+        state = _state()
+    elif direction == "reminder":
+        state = _state()
+        state.metadata[META_REMOTE_USER] = "bob"
+    else:
+        state = _inbound_state(pincer_user_id="bob")
+    state.metadata["deferred_actions"] = [{"tool": "x", "summary": "Termin eintragen", "reason": "tool_timeout"}]
+    call_emails.record_confirmed(state, EMAIL)
 
-    await _run(unowned, memory, _state())
+    await _run(unowned, memory, state, OUTCOME_WITH_FOLLOWUP_JSON)
 
-    assert await _call_note_users(memory) == {"alice"}
+    assert await _users_by_note(memory) == {
+        "thread": {"alice"},
+        "outcome": {"bob"},
+        "followup": {"bob"},
+        "deferred": {"bob"},
+        "email": {"bob"},
+    }
     assert (await unowned.manager.get(unowned.thread.thread_id)).owner_user_id == "alice"
+    bobs = await memory.list_memories(user_id="bob", limit=100)
+    assert all(UNVERIFIED_TAG not in n.tags and UNVERIFIED_LABEL not in n.content for n in bobs)
 
 
-async def test_registered_caller_on_an_owned_thread_writes_to_the_owner(unowned, memory):
+async def test_registered_receptionist_caller_on_an_owned_thread(unowned, memory):
+    """A receptionist call stores only the thread note: the owner's (#451)."""
     await unowned.manager.claim_owner(unowned.thread.thread_id, "alice")
+    state = _inbound_state(pincer_user_id="bob")
+    state.metadata["receptionist"] = True
 
-    await _run(unowned, memory, _inbound_state(pincer_user_id="bob"))
+    await _run(unowned, memory, state)
 
-    assert await _call_note_users(memory) == {"alice"}
+    assert await _users_by_note(memory) == {"thread": {"alice"}}
 
 
 async def test_registered_inbound_caller_claims_the_thread(unowned, memory):
@@ -672,10 +731,11 @@ async def test_unknown_caller_leaves_an_unowned_threads_note_with_its_person(uno
     assert {n.user_id for n in notes if "thread" not in n.tags} == {"+4930111222"}
 
 
-@pytest.mark.parametrize("caller", ["", "bob"])
-async def test_notes_of_an_unverified_caller_are_marked_for_the_owner(unowned, memory, caller):
+async def test_notes_of_an_unverified_caller_are_marked_for_the_owner(unowned, memory):
+    """A registered caller's notes are their own and unmarked: see
+    `test_registered_caller_on_an_owned_thread_keeps_their_call_notes`."""
     await unowned.manager.claim_owner(unowned.thread.thread_id, "alice")
-    state = _inbound_state(pincer_user_id=caller)
+    state = _inbound_state()
     state.metadata["deferred_actions"] = [{"tool": "x", "summary": "Termin eintragen", "reason": "tool_timeout"}]
 
     await _run(unowned, memory, state)
@@ -683,8 +743,8 @@ async def test_notes_of_an_unverified_caller_are_marked_for_the_owner(unowned, m
     notes = [n for n in await memory.list_memories(user_id="alice", limit=100) if "thread" not in n.tags]
     assert any("deferred_in_call" in n.tags for n in notes) and any("deferred_in_call" not in n.tags for n in notes)
     for note in notes:
-        assert (", unverified caller]" in note.content) is (caller == "")
-        assert ("unverified_caller" in note.tags) is (caller == "")
+        assert f"{UNVERIFIED_LABEL}]" in note.content
+        assert UNVERIFIED_TAG in note.tags
 
 
 async def test_a_lost_claim_puts_the_thread_note_under_the_winner(unowned, memory, monkeypatch):

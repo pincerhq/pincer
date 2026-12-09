@@ -1,13 +1,15 @@
-"""Whose memory a call's notes go to (issue #253).
+"""Whose memory a call's notes go to (issues #253, #451).
 
-One answer for every note of a call: the in-call ``memory_note``, the
-post-call outcome and follow-up notes, and the thread's own note. The order:
+One answer for the call's own notes: the in-call ``memory_note``, and the
+post-call outcome and follow-up notes. The order:
 
-1. The owner of the call's thread: a matter is one user's, whoever is on the
-   line (an unknown number calling back on it included).
-2. The call's own Pincer identity: the user who placed it, else a registered
+1. The call's own Pincer identity: the user who placed it, else a registered
    caller (inbound) or a registered callee (outbound, nobody recorded as
-   placing it: a reminder call to the user's own phone).
+   placing it: a reminder call to the user's own phone). A registered user
+   calling on another user's thread keeps the call in their own memory (#451).
+2. The owner of the call's thread, for a call with no identity: an unknown
+   number calling back on the owner's matter, or a synthetic initiator (the
+   website demo) placing a call on an owned thread.
 3. Outbound only: the initiator as tracked without an identity (a synthetic
    initiator such as the website demo keeps its notes to itself, the pre-#252
    key), then ``PINCER_DEFAULT_USER_ID``.
@@ -15,12 +17,16 @@ post-call outcome and follow-up notes, and the thread's own note. The order:
    stores memory under (`PhoneCallChannel`'s ``canonical_id``), so a repeat
    caller's next call recalls these notes.
 
+The thread's own note (``thread:{id}``) is not decided here: it always goes to
+the thread's owner (`ThreadManager._thread_note_user`), and only on an unowned
+thread does it follow this order.
+
 An unknown inbound caller never falls to the default user: a stranger's call
 does not write into the owner's memory unless it is on the owner's thread.
 Steps 3 (the default user) and 4 are logged where a note is stored
 (`log_fallback`), not here: most calls nobody answers store none.
 
-Step 1 rests on the caller ID for an inbound call, and a caller ID can be
+Step 2 rests on the caller ID for an inbound call, and a caller ID can be
 spoofed. Notes of an inbound call with no identity are marked
 (`NoteUser.unverified_caller`), in the text too: recall shows only the text.
 """
@@ -95,8 +101,8 @@ def is_person(user_id: object) -> bool:
 
 def pick_note_user(
     *,
-    thread_owner: str = "",
     identity: str = "",
+    thread_owner: str = "",
     initiator: str = "",
     default_user: str = "",
     outbound: bool = True,
@@ -105,10 +111,10 @@ def pick_note_user(
     """The order in the module docstring, without any lookups."""
     identity = real_identity(identity)
     unverified = not outbound and not identity
-    if owner := real_identity(thread_owner):
-        return NoteUser(owner, identity, SOURCE_THREAD_OWNER, unverified)
     if identity:
         return NoteUser(identity, identity, SOURCE_IDENTITY)
+    if owner := real_identity(thread_owner):
+        return NoteUser(owner, "", SOURCE_THREAD_OWNER, unverified)
     if outbound:
         if initiator := str(initiator or "").strip():
             return NoteUser(initiator, "", SOURCE_INITIATOR)
@@ -182,8 +188,8 @@ async def note_user_for_call(call_sid: str, settings: Any, state: CallState | No
         remote = info.target_number if info is not None else ""
 
     return pick_note_user(
-        thread_owner=await _thread_owner(call_sid, settings),
         identity=identity,
+        thread_owner=await _thread_owner(call_sid, settings),
         initiator=info.user_id if info is not None else "",
         default_user=str(getattr(settings, "default_user_id", "") or ""),
         outbound=outbound,

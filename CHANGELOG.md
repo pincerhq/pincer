@@ -211,6 +211,17 @@ Always on, without setting anything:
 
 ### Changed
 
+#### A registered caller on another user's call thread keeps the call's notes (#451)
+
+- When a registered user places a call on another user's thread
+  (`thread_id`), or calls in on it, the call's outcome, follow-up, email and
+  in-call `memory_note` notes now go to that caller's memory, so their own
+  recall finds the call. Before, they all went to the thread's owner.
+- The thread note (`thread:{id}`, the matter's rolling summary) still goes to
+  the thread's owner only. The caller does not recall it.
+- Unregistered callers are unchanged: on an owned thread their notes go to the
+  owner, marked `unverified caller`; otherwise to their own number.
+
 #### `pincer run` starts without a messaging channel
 
 - With no Telegram, WhatsApp, Discord, Signal, Slack, Teams or voice channel
@@ -1646,17 +1657,18 @@ mounting a directory. Install the new `remote-skills` extra
   rename or merge moves it): the user who placed the call that opened it, the
   signed-in user of `POST /api/voice/threads`, or the first call with a known
   identity on an unowned thread (threads from before this release included).
-  Every note of a call goes to one user, in this order: the thread's owner (an
-  unknown number calling back on a thread included), the call's identity (the
-  user who placed it, else a registered caller, else a registered callee when
-  nobody is recorded as placing the call), for an outbound call the
-  initiator as tracked or `PINCER_DEFAULT_USER_ID`, and last the other party's
-  raw number, the key a live call recalls memory under. An unknown caller's
-  notes never fall to the default user. On a thread without an owner, a call
-  with no identity leaves the thread note with the person who has it. Notes of
-  an inbound call from an unregistered number are marked `unverified caller`, in
-  the text and as a tag, because a caller ID can be spoofed. The default-user
-  and guest fallbacks are logged when a note is stored.
+  The thread note goes to the thread's owner. The call's other notes go to one
+  user, in this order: the call's identity (the user who placed it, else a
+  registered caller, else a registered callee when nobody is recorded as
+  placing the call; see #451), the thread's owner (an unknown number calling
+  back on a thread included), for an outbound call the initiator as tracked or
+  `PINCER_DEFAULT_USER_ID`, and last the other party's raw number, the key a
+  live call recalls memory under. An unknown caller's notes never fall to the
+  default user. On a thread without an owner, the thread note follows the same
+  order, but a call with no identity leaves it with the person who has it.
+  Notes of an inbound call from an unregistered number are marked `unverified
+  caller`, in the text and as a tag, because a caller ID can be spoofed. The
+  default-user and guest fallbacks are logged when a note is stored.
 - **The thread link in a call report opens the thread (#438).** It pointed to
   `/voice/threads/{id}`, a page the web app does not have, so every link ended
   on "404 Page Not Found". It now points to `/telephony/threads/{id}`.

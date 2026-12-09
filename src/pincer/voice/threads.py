@@ -879,9 +879,9 @@ class ThreadManager:
         """Fold a finished call into its thread: rolling summary, commitments,
         the derived lifecycle step, and the §8 memory note.
 
-        ``note_user`` is whose memory the call's notes go to
-        (`note_user.note_user_for_call`): the thread note follows it, and the
-        call's own identity claims an unowned thread (#253).
+        ``note_user`` is the call's (`note_user.note_user_for_call`): its
+        identity claims an unowned thread, and `_thread_note_user` picks the
+        thread note's user from it (#253, #451).
 
         Runs from the post-call pipeline AFTER Sprint 3 outcome extraction.
         Returns None when the call is threadless. Never raises: a thread
@@ -969,7 +969,8 @@ class ThreadManager:
     @staticmethod
     def _thread_note_user(thread: Thread, note_user: NoteUser, previous: Sequence[Any]) -> str:
         """Whose memory the thread note goes to (#253): the thread's owner,
-        else the call's note user, as for the call's other notes.
+        even when the call's other notes go to a registered caller (#451),
+        else the call's note user.
 
         One exception: on an unowned thread (one from before owners existed, or
         opened with auth disabled) a call with no identity leaves the note with
