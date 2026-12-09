@@ -443,9 +443,10 @@ tools the selector picks reach the model in a system-role `tool_addition`
 message placed after the user message of the turn that picked them (beta
 `inline-tools-2026-09-15`), and the declared tools never change, nor does the
 system prompt, which is built from the whole registry in this mode (its tool
-hints and its MCP server block cover every tool). Each user message stores the names of the tools it
-surfaced (`tool_additions`, migration 0039), so the additions are sent again in
-place on every request and after a restart. A turn names the tools of its list
+hints and its MCP server block cover every tool). User and tool-result messages
+store the names of the tools they surfaced (`tool_additions`, migration 0039; a
+skill load's ride on the last tool result of its step), so the additions are
+sent again in place on every request and after a restart. A turn names the tools of its list
 that the conversation has not been given yet: after a compaction or a cut the
 next turn surfaces what went with the removed messages, and a conversation whose
 list was built before this (or on OpenAI) is surfaced whole by its first turn,

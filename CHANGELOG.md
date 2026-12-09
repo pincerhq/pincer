@@ -235,7 +235,8 @@ Always on, without setting anything:
 - The system prompt is built from the whole registry in this mode, so its tool hints cover every tool and a skill
   loaded mid-turn does not rebuild it; the skill's tools are surfaced in the same turn. Scheduled and other headless
   runs use the same mode. Voice calls are unchanged.
-- Each user message stores the names of the tools surfaced with it: new nullable JSON column `tool_additions` on
+- User and tool-result messages store the names of the tools surfaced with them (a turn's picks ride on its user
+  message, a skill load's on the last tool result of its step): new nullable JSON column `tool_additions` on
   `pincer_session_messages` (migration 0039; the downgrade is runnable, it drops the column and the records, no
   row). The additions are sent again in place on every later request and after a restart. A message cut from the
   history takes its record with it and the next turn surfaces what is missing; a list built before this change is
