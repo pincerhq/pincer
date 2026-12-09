@@ -779,6 +779,29 @@ async def _sent_request(settings, method: str = "complete", **call_kwargs) -> di
     return llm.requests[0]
 
 
+def _compatible(settings, model: str):
+    return settings.model_copy(
+        update={
+            "default_provider": "my-claude",
+            "anthropic_compatible_provider": "my-claude",
+            "anthropic_compatible_base_url": "https://proxy.example/v1",
+            "anthropic_compatible_model": model,
+            "temperature": 0.7,
+        }
+    )
+
+
+async def _compatible_request(settings, model: str, method: str, **call_kwargs) -> dict:
+    """The request body sent to a compatible endpoint that serves `model` (the setting `temperature` is 0.7)."""
+    async with sse.ScriptedAnthropic(_compatible(settings, model), [_OK_REPLY], provider="my-claude") as llm:
+        if method == "complete":
+            await llm.provider.complete(_HI, **call_kwargs)
+        else:
+            _ = [e async for e in llm.provider.stream_turn(_HI, **call_kwargs)]
+    assert len(llm.requests) == 1
+    return llm.requests[0]
+
+
 # ── No temperature on the Anthropic wire (the 2026-10-21 API rejects it on every model) ──
 
 # Models that used to be sent a temperature, models that never were, and names Pincer does not recognise
@@ -840,6 +863,48 @@ class TestNoTemperatureOnTheAnthropicWire:
 
         assert [r["model"] for r in llm.requests] == ["claude-haiku-4-5-20251001"]
         assert "temperature" not in llm.requests[0]
+
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    @pytest.mark.parametrize(
+        ("passed", "sent"), [(0.3, 0.3), (0, 0), (None, 0.7)], ids=["the caller's", "a zero", "the setting"]
+    )
+    @pytest.mark.parametrize("model", ["deepseek-chat", "kimi-k2"])
+    async def test_a_compatible_endpoint_serving_a_name_outside_claudes_scheme_keeps_its_temperature(
+        self, anthropic_settings, method, passed, sent, model
+    ):
+        """The SDK has no `temperature` keyword any more; the value goes in the request body as an extra, as the
+        removed rule did for such names (DeepSeek, Kimi, a LiteLLM route)."""
+        body = await _compatible_request(anthropic_settings, model, method, temperature=passed)
+
+        assert body["model"] == model  # the request is real
+        assert body["temperature"] == sent
+
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    @pytest.mark.parametrize(
+        "model",
+        ["claude-sonnet-5-5", "claude-3-5-sonnet-20241022", "anthropic/claude-3-opus", "claude-x", "Claude-Next"],
+    )
+    async def test_a_compatible_endpoint_serving_any_claude_name_is_sent_none(self, anthropic_settings, method, model):
+        body = await _compatible_request(anthropic_settings, model, method, temperature=0.3)
+
+        assert body["model"] == model
+        assert "temperature" not in body
+
+    @pytest.mark.parametrize("model", ["deepseek-chat", "local-model"])
+    async def test_the_built_in_provider_is_sent_none_whatever_the_name(self, anthropic_settings, model):
+        settings = anthropic_settings.model_copy(update={"default_model": model, "temperature": 0.7})
+        body = await _sent_request(settings, temperature=0.3)
+
+        assert body["model"] == model
+        assert "temperature" not in body
+
+    async def test_a_compaction_request_keeps_both_extras(self, anthropic_settings):
+        settings = _compatible(anthropic_settings, "deepseek-chat")
+        async with sse.ScriptedAnthropic(settings, [_OK_REPLY], provider="my-claude") as llm:
+            await llm.provider.compact(_HI)
+
+        body = llm.requests[0]
+        assert body["temperature"] == 0.7 and body["compaction"] == {"type": "summarize"}  # both extras went out
 
 
 # Models of the table above that take adaptive thinking (what the precondition in the test above expects)

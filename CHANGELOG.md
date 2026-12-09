@@ -349,6 +349,10 @@ Always on, without setting anything:
   (the history summary, voice) are unchanged; the Anthropic provider drops it. The
   setting still applies to OpenAI-wire models, under the same per-model rules.
   Summaries by `claude-haiku-4-5` were written at 0.3 and now use the model's default.
+  One exception, as before the upgrade: an Anthropic-compatible endpoint that serves a
+  model whose name is not a Claude name (DeepSeek, Kimi, a LiteLLM route) is still sent
+  the temperature, in the request body (the 2.x SDK has no keyword for it). A name that
+  contains `claude` on such an endpoint, a gateway's `claude-3-*` route included, is sent none.
 - API keys go out as `Authorization: Bearer <key>`, not `X-Api-Key`. This covers
   `PINCER_ANTHROPIC_API_KEY` and `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` (an endpoint with no
   key set gets the placeholder `none` as its bearer token). A compatible endpoint or gateway that reads

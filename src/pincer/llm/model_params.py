@@ -441,6 +441,13 @@ def thinking_is_bound(model: str, params: ReasoningParams) -> bool:
     return model_thinks(ReasoningWire.ANTHROPIC, model, params) is True
 
 
+def endpoint_takes_temperature(model: str) -> bool:
+    """Whether a compatible Anthropic-wire endpoint serving `model` may be sent a `temperature`: a name outside
+    Claude's scheme (DeepSeek, Kimi, a LiteLLM route). Anything named Claude is not: the API version of the 2.x
+    SDK rejects it on every Claude model, and a gateway in front of one passes that 400 on."""
+    return _claude_version(model) is None and "claude" not in model.lower()
+
+
 def takes_tool_changes(model: str) -> bool:
     """Whether a Claude model takes mid-conversation tool changes: the tools declared once, the ones a
     conversation picks surfaced by messages after it. Sonnet 5.5 in any spelling of its id; no other model."""

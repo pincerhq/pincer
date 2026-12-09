@@ -38,7 +38,13 @@ from pincer.llm.capabilities import (
     endpoint_capabilities,
     learn_from_error,
 )
-from pincer.llm.model_params import ReasoningWire, resolve_and_warn, takes_tool_changes, thinking_is_bound
+from pincer.llm.model_params import (
+    ReasoningWire,
+    endpoint_takes_temperature,
+    resolve_and_warn,
+    takes_tool_changes,
+    thinking_is_bound,
+)
 from pincer.llm.replay import replayable_raw, wire_tag
 
 if TYPE_CHECKING:
@@ -112,6 +118,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         )
         self._default_model = model
         self._default_max_tokens = settings.max_tokens
+        self._default_temperature = settings.temperature
         # Read once: every request of a turn sends the same effort/thinking
         # (changing them mid-conversation invalidates the prompt cache).
         self._reasoning_effort = settings.reasoning_effort
@@ -158,9 +165,12 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
         tool_plan: ToolPlan | None = None,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
-        """Request kwargs shared by complete / stream / stream_turn. No sampling parameter is sent: the API
-        version of the 2.x SDK (2026-10-21) rejects `temperature` on every model, so a caller's value stops here.
+        """Request kwargs shared by complete / stream / stream_turn. No Claude model is sent a sampling parameter:
+        the API version of the 2.x SDK (2026-10-21) rejects `temperature` on every one, so a caller's value stops
+        here. The SDK has no `temperature` keyword any more, so a compatible endpoint serving a model outside
+        Claude's naming scheme (DeepSeek, Kimi, a LiteLLM route) is sent it in `extra_body`, as before the upgrade.
 
         With a `tool_plan`, on an endpoint and model that take mid-conversation tool changes (deferred mode),
         every registered tool is declared (`tools` is not read) and the tools each message surfaced follow it
@@ -199,6 +209,8 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             kwargs["betas"] = [*kwargs.get("betas", []), BINDING_BETA]
         if deferrable is not None:
             kwargs["betas"] = [*kwargs.get("betas", []), TOOL_CHANGES_BETA]
+        if self._provider_name != "anthropic" and endpoint_takes_temperature(model):
+            kwargs["extra_body"] = {"temperature": self._default_temperature if temperature is None else temperature}
         return kwargs
 
     def defers_tools(self, model: str | None = None) -> bool:
@@ -213,7 +225,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         tools: list[dict[str, Any]] | None = None,
         model: str | None = None,
         max_tokens: int | None = None,
-        temperature: float | None = None,  # accepted for the provider interface; never sent on this wire
+        temperature: float | None = None,  # sent only to a compatible endpoint serving a non-Claude name
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
@@ -223,7 +235,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         while True:
             caps = endpoint_capabilities(self._settings, self._provider_name)
             kwargs = self._build_kwargs(
-                messages, tools, model, max_tokens, system, reasoning_effort, thinking, pinned, tool_plan
+                messages, tools, model, max_tokens, system, reasoning_effort, thinking, pinned, tool_plan, temperature
             )
             try:
                 response: Message = await self._call_with_retry(kwargs)
@@ -249,7 +261,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         tools: list[dict[str, Any]] | None = None,
         model: str | None = None,
         max_tokens: int | None = None,
-        temperature: float | None = None,  # accepted for the provider interface; never sent on this wire
+        temperature: float | None = None,  # sent only to a compatible endpoint serving a non-Claude name
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
@@ -266,7 +278,15 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         while attempt < attempts:
             caps = endpoint_capabilities(self._settings, self._provider_name)
             kwargs = self._build_kwargs(
-                messages, tools, model, max_tokens, system, reasoning_effort, thinking, tool_plan=tool_plan
+                messages,
+                tools,
+                model,
+                max_tokens,
+                system,
+                reasoning_effort,
+                thinking,
+                tool_plan=tool_plan,
+                temperature=temperature,
             )
             started = False
             try:
@@ -323,7 +343,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 messages, tools, model, None, system, reasoning_effort, thinking, tool_plan=tool_plan
             )
             kwargs["betas"] = [COMPACTION_BETA, *(b for b in kwargs.get("betas", []) if b != COMPACTION_BETA)]
-            kwargs["extra_body"] = dict(_COMPACTION_PARAMETER)
+            kwargs["extra_body"] = {**kwargs.get("extra_body", {}), **_COMPACTION_PARAMETER}
             caps = endpoint_capabilities(self._settings, self._provider_name)
             try:
                 response: Message = await self._call_with_retry(kwargs)
