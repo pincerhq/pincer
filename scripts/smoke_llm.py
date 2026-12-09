@@ -80,6 +80,7 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -197,6 +198,9 @@ BASELINE_FLOOR_TOOL = {
     "input_schema": {"type": "object", "properties": {}},
 }
 BASELINE_DEFAULT_RESULT = json.dumps({"note": "stubbed by the cost baseline; no tool was executed"})
+
+# How long a cache entry lives after its last read, by the lifetime setting
+CACHE_TTL_SECONDS = {"5m": 300.0, "1h": 3600.0}
 
 # ── One-topic weather benchmark: five turns about the weather in one city (`--script weather`) ──
 # (text, tool-name prefix the turn may call). Every turn but the last may call a weather tool; the benchmark judges no
@@ -1342,6 +1346,7 @@ class CapturedCall:
     client: Any
     message: Any = None
     error: str = ""  # the API's refusal, verbatim, when it rejected the request
+    finished: float = 0.0  # `_clock()` when the reply arrived
 
 
 @dataclass
@@ -1486,25 +1491,25 @@ def capture_requests(
     provider: str,
     prices: PriceTable,
     *,
-    before_send: Callable[[AnthropicCompatibleProvider, dict[str, Any], int], Awaitable[None]] | None = None,
+    before_send: Callable[[AnthropicCompatibleProvider, dict[str, Any], CapturedCall | None], Awaitable[None]]
+    | None = None,
 ) -> Iterator[list[CapturedCall]]:
     """Record every request an Anthropic provider sends while the block runs: its kwargs, its client and the
     SDK's final message, each admitted by `gate` first and priced when it returns. `_call_with_retry` is the
-    one place the agent's requests pass through. `before_send(provider, kwargs, previous_prompt)` runs first (it
-    raises `LiveLimitReached` to refuse a request); `previous_prompt` is the prompt tokens of the request sent
-    before, 0 when there is none."""
+    one place the agent's requests pass through. `before_send(provider, kwargs, previous)` runs first (it raises
+    `LiveLimitReached` to refuse a request); `previous` is the request sent before, None when there is none."""
     calls: list[CapturedCall] = []
     original = AnthropicCompatibleProvider._call_with_retry
 
     async def capturing(self: AnthropicCompatibleProvider, kwargs: dict[str, Any]) -> Any:
         if before_send is not None:
-            previous = _usage(calls[-1]).prompt_tokens if calls and calls[-1].message is not None else 0
-            await before_send(self, kwargs, previous)
+            await before_send(self, kwargs, calls[-1] if calls else None)
         gate.admit()
         call = CapturedCall(deepcopy(kwargs), self._client)
         calls.append(call)
         try:
             call.message = await original(self, kwargs)
+            call.finished = _clock()
         except anthropic.APIStatusError as e:
             call.error = _api_error(e)
             raise
@@ -1551,6 +1556,9 @@ def meter_requests(gate: RequestGate, prices: PriceTable) -> Iterator[None]:
     finally:
         AnthropicCompatibleProvider._build_kwargs = build  # type: ignore[method-assign]
         AnthropicCompatibleProvider._parse_response = parse  # type: ignore[method-assign]
+
+
+_clock: Callable[[], float] = time.monotonic  # a test replaces it: the age of a cache entry is judged on this clock
 
 
 def _sha256(value: Any) -> str:
@@ -1812,14 +1820,29 @@ def baseline_session_key(nonce: str) -> str:
     return f"{BASELINE_CHANNEL}:{BASELINE_USER}:{nonce}"
 
 
+def _certain_read(previous: CapturedCall | None, ttl: str) -> int:
+    """The prompt tokens a request is known to read from the cache: what the request before it read. That prefix was
+    found in the cache seconds ago and a read renews it, so it is still there while less than the lifetime `ttl` has
+    passed since that reply. What the previous request wrote is not counted (an addition at the end of a prompt was
+    written again by the next request in the measured adaptive-thinking case), nor anything when the entry may have
+    expired, nor anything of the first request, which reads nothing."""
+    if previous is None or previous.message is None:
+        return 0
+    if _clock() - previous.finished >= CACHE_TTL_SECONDS[ttl]:
+        return 0
+    return int(_usage(previous).cache_read_tokens)
+
+
 def _worst_case_check(
     gate: RequestGate, prices: PriceTable, ttl: str
-) -> Callable[[AnthropicCompatibleProvider, dict[str, Any], int], Awaitable[None]]:
+) -> Callable[[AnthropicCompatibleProvider, dict[str, Any], CapturedCall | None], Awaitable[None]]:
     """The `before_send` of a run with a worst-case gate: count the request's prompt (free), then admit it only if the
-    spend so far plus its worst case fits under the cap. The first request is priced as a cold write; one that follows
-    another prices that request's prompt, still cached, at the read rate."""
+    spend so far plus its worst case fits under the cap. Every prompt token is priced as a write at the dearest rate of
+    the lifetime in use, except those the request is known to read (`_certain_read`), which are priced as reads."""
 
-    async def check(provider: AnthropicCompatibleProvider, kwargs: dict[str, Any], previous_prompt: int) -> None:
+    async def check(
+        provider: AnthropicCompatibleProvider, kwargs: dict[str, Any], previous: CapturedCall | None
+    ) -> None:
         gate.admit()  # the count is a request of the plan
         tokens = await _count_prompt(provider, kwargs)
         gate.check(
@@ -1827,7 +1850,7 @@ def _worst_case_check(
                 prices,
                 kwargs["model"],
                 prompt_tokens=tokens,
-                cached_tokens=min(previous_prompt, tokens),
+                cached_tokens=min(_certain_read(previous, ttl), tokens),
                 max_tokens=kwargs["max_tokens"],
                 ttl=ttl,
             )
@@ -2259,6 +2282,7 @@ async def _baseline_live(
         "thinking": settings.thinking or "-",
         "nonce": nonce,
         "session_key": baseline_session_key(nonce),
+        "failover_disabled": list(getattr(args, "failover_disabled", ())),
         "script": script.name,
         "max_tokens": script.max_tokens,
         "source": source_state(Path(__file__).resolve().parents[1]),
@@ -2831,10 +2855,12 @@ def _pair_main(args: argparse.Namespace, settings: Settings, build_core: Any, ou
     if (problem := scratch_database_problem(settings, out_dir)) is not None:
         print(f"  FAIL  database: {problem}")
         return 1
-    return asyncio.run(_pair_live(settings, build_core, out_dir, len(planned)))
+    return asyncio.run(_pair_live(settings, build_core, out_dir, len(planned), args.failover_disabled))
 
 
-async def _pair_live(settings: Settings, build_core: Any, out_dir: Path, planned: int) -> int:
+async def _pair_live(
+    settings: Settings, build_core: Any, out_dir: Path, planned: int, failover_disabled: Sequence[str] = ()
+) -> int:
     core = await build_core(settings, out_dir, keep_compactor=True)
     nonce = secrets.token_hex(8)
     try:
@@ -2858,6 +2884,7 @@ async def _pair_live(settings: Settings, build_core: Any, out_dir: Path, planned
         "model": BASELINE_MODEL,
         "nonce": nonce,
         "session_key": baseline_session_key(nonce),
+        "failover_disabled": list(failover_disabled),
         "max_tokens": PAIR_MAX_TOKENS,
         "source": source_state(Path(__file__).resolve().parents[1]),
         "max_cost_usd": PAIR_MAX_COST_USD,
@@ -3259,30 +3286,37 @@ class ProbeChain:
 
 
 def cache_probe_chains(names: Sequence[str] = CACHEPROBE_DEFAULT_CHAINS) -> list[ProbeChain]:
-    """The chains called `names`, in that order; an unknown name is an error."""
+    """The chains called `names`, in that order; an unknown or a repeated name is an error (a chain run twice would send
+    its requests twice, and the plan and the ceiling count each chain once)."""
     known = {spec[0]: ProbeChain(*spec) for spec in CACHEPROBE_CHAIN_SPECS}
     if unknown := [n for n in names if n not in known]:
         raise ValueError(f"unknown chain(s) {', '.join(unknown)}; known: {', '.join(known)}")
+    if repeated := sorted({n for n in names if names.count(n) > 1}):
+        raise ValueError(f"repeated chain(s) {', '.join(repeated)}")
     return [known[n] for n in names]
 
 
 def cache_probe_plan(settings: Settings, chains: Sequence[ProbeChain]) -> list[PlannedRequest]:
+    """Every request a live probe sends, in order: for each chain's A and B the free token count of its prompt (the
+    gate counts it as a request) and then the paid request."""
     target = f"{settings.default_provider}:{BASELINE_MODEL}"
-    return [
-        PlannedRequest(
-            target,
-            f"cache-probe/{chain.name}-{part}",
-            BASELINE_MODEL,
-            chain.max_tokens,
-            {"plain": "-", "off-low": "low", "between": "-", "effort-low": "low"}.get(chain.variant, "medium"),
-            {"plain": "-", "off-low": "disabled", "between": "disabled", "effort-low": "-"}.get(
-                chain.variant, "adaptive"
-            ),
-            False,
+    planned: list[PlannedRequest] = []
+    for chain in chains:
+        effort = {"plain": "-", "off-low": "low", "between": "-", "effort-low": "low"}.get(chain.variant, "medium")
+        thinking = {"plain": "-", "off-low": "disabled", "between": "disabled", "effort-low": "-"}.get(
+            chain.variant, "adaptive"
         )
-        for chain in chains
-        for part in ("A", "B")
-    ]
+        for part in ("A", "B"):
+            name = f"{chain.name}-{part}"
+            planned.append(
+                PlannedRequest(
+                    target, f"cache-probe/precount-{name}", BASELINE_MODEL, 0, effort, thinking, False, "count_tokens"
+                )
+            )
+            planned.append(
+                PlannedRequest(target, f"cache-probe/{name}", BASELINE_MODEL, chain.max_tokens, effort, thinking, False)
+            )
+    return planned
 
 
 async def run_cache_probe(
@@ -3328,6 +3362,7 @@ async def run_cache_probe(
                     )
                 request = first if part == "A" else second
                 try:
+                    gate.admit()  # the free count of the prompt is a request of the plan
                     tokens = await _count_prompt(provider, request)
                     gate.check(
                         worst_case_usd(
@@ -3469,10 +3504,21 @@ def _cache_probe_main(args: argparse.Namespace, settings: Settings, build: Build
     prefix = args.cache_prefix or "full"
     planned = cache_probe_plan(settings, chains)
     cap = _cache_probe_cap(args)
+    too_many = len(planned) > MAX_LIVE_REQUESTS
     if args.dry_run:
-        return asyncio.run(_cache_probe_dry_run(settings, build, chains, prefix, planned, cap, args.count_prompts))
+        code = asyncio.run(_cache_probe_dry_run(settings, build, chains, prefix, planned, cap, args.count_prompts))
+        return 2 if too_many else code
+    if too_many:  # before any provider is built
+        print(f"Refusing to run: {_cache_probe_size(planned)}. Narrow it with --cache-chains.", file=sys.stderr)
+        return 2
     assert out_dir is not None  # `_baseline_out_dir` requires it for a live run
     return asyncio.run(_cache_probe_live(settings, build, out_dir, len(planned), chains, cap, prefix))
+
+
+def _cache_probe_size(planned: list[PlannedRequest]) -> str:
+    """What a probe sends, by kind, against the ceiling."""
+    counts = sum(r.kind == "count_tokens" for r in planned)
+    return f"{len(planned)} requests ({counts} free token counts; bound: {MAX_LIVE_REQUESTS} requests)"
 
 
 async def _cache_probe_dry_run(
@@ -3512,7 +3558,7 @@ async def _cache_probe_dry_run(
     )
     sent = "only free token counts were sent, no billed request" if count_prompts else "nothing was sent"
     print(
-        f"\n{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); cache ttl {settings.prompt_cache_ttl}, "
+        f"\n{_cache_probe_size(planned)}; cache ttl {settings.prompt_cache_ttl}, "
         f"{prefix} prefix; {worst}; the gate refuses a request whose own worst case plus the spend so far passes "
         f"${cap:.2f}; live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests; {sent}"
     )
@@ -4386,6 +4432,7 @@ async def _probe_live(
         "thinking": settings.thinking or "-",
         "nonce": nonce,
         "control_nonce": control_nonce,
+        "failover_disabled": list(getattr(args, "failover_disabled", ())),
         "max_tokens": PROBE_MAX_TOKENS,
         "count_only": args.count_only,
         "added_tool": added,
@@ -4497,8 +4544,10 @@ def main(
     ap.add_argument(
         "--cache-chains",
         metavar="NAMES",
-        help=f"with --cache-probe: the chains to run, comma-separated (default: {','.join(CACHEPROBE_DEFAULT_CHAINS)}; "
-        f"known: {','.join(spec[0] for spec in CACHEPROBE_CHAIN_SPECS)})",
+        help="with --cache-probe: the chains to run, each at most once, comma-separated (default: "
+        f"{','.join(CACHEPROBE_DEFAULT_CHAINS)}; known: {','.join(spec[0] for spec in CACHEPROBE_CHAIN_SPECS)}). "
+        f"A chain is 2 paid requests and 2 free token counts, and all of them count against the "
+        f"{MAX_LIVE_REQUESTS}-request ceiling",
     )
     ap.add_argument(
         "--cache-prefix",
@@ -4617,6 +4666,11 @@ def main(
         elif args.script:
             os.environ["PINCER_MAX_TOKENS"] = str(SCRIPTS[args.script].max_tokens)
     settings = settings or Settings()  # type: ignore[call-arg]
+    if args.cost_baseline or args.compaction_pair or args.deferred_probe:
+        # These runs price Anthropic's requests only: a failover to another provider would send a paid request the run
+        # neither counts nor prices, and later Anthropic requests could still make the run look valid. Built without it.
+        args.failover_disabled = tuple(settings.fallback_providers)
+        settings = settings.model_copy(update={"fallback_providers": []})
     if args.deferred_probe:
         return _probe_main(args, settings, build, build_core or build_real_core, out_dir)
     if args.cache_probe:

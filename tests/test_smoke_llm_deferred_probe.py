@@ -1146,6 +1146,22 @@ def test_a_live_probe_prints_the_counts_every_request_the_checks_and_the_verdict
     assert "nonce=" in out and "control nonce=" in out
 
 
+def test_a_live_probe_is_built_without_failover_and_says_which_it_dropped(smoke, capsys, monkeypatch, tmp_path, prices):
+    cores, providers = _live_probe(smoke, monkeypatch, prices, _PAID)
+    settings = _settings().model_copy(update={"fallback_providers": ["openai"]})
+
+    code = smoke.main(
+        ["--deferred-probe", "--out-dir", str(tmp_path)], settings=settings, build=providers, build_core=cores
+    )
+
+    assert code == 0, capsys.readouterr().out
+    assert [asked[0].fallback_providers for asked in cores.asked] == [
+        []
+    ]  # no request can leave through another provider
+    (path,) = tmp_path.glob("probe-*.json")
+    assert json.loads(path.read_text())["meta"]["failover_disabled"] == ["openai"]
+
+
 def test_the_probe_names_the_added_tool_by_its_prefix_and_never_touches_a_core_one(
     smoke, capsys, monkeypatch, tmp_path, prices
 ):

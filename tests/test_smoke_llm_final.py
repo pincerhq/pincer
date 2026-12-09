@@ -1693,15 +1693,17 @@ def test_the_dry_run_prints_every_request_with_its_layout_and_parameters_and_no_
     plan = [line for line in out.splitlines() if "check=cache-probe" in line]
     layouts = [line for line in out.splitlines() if line.startswith("chain ") and ": messages:" in line]
     params = [line for line in out.splitlines() if line.startswith("chain ") and ": params:" in line]
-    assert code == 0 and len(plan) == 6 and len(layouts) == 6 and len(params) == 6 and build.llm.requests == []
+    assert code == 0 and len(plan) == 12 and len(layouts) == 6 and len(params) == 6 and build.llm.requests == []
+    # each paid request is planned behind the free count of its prompt (6 paid requests and 6 counts)
     assert [line.split(" check=")[1].split(" ")[0] for line in plan] == [
-        f"cache-probe/p{n}-{x}" for n in (1, 2, 3) for x in "AB"
+        f"cache-probe/{kind}p{n}-{x}" for n in (1, 2, 3) for x in "AB" for kind in ("precount-", "")
     ]
     # each of the six prompts counts 12,900 tokens; the worst case of one is 12,900 x $4 + 600 x $10 = $0.0576
     assert "chain p1 request A: 12900 prompt tokens, worst case $0.0576" in out
     assert "the sum of the worst cases is $0.3456 " in out and "cache ttl 1h, full prefix" in out
     assert "the gate refuses a request whose own worst case plus the spend so far passes $0.14" in out
-    assert "live stop at 9 requests; only free token counts were sent, no billed request" in out
+    assert "12 requests (6 free token counts; bound: 40 requests)" in out
+    assert "live stop at 15 requests; only free token counts were sent, no billed request" in out
     assert (
         "chain p1 request A: messages: user[text:2], system[tool_addition:15]; tools: 50 declared, 30 deferred"
         in layouts[0]
@@ -1738,7 +1740,7 @@ def test_the_chains_to_run_can_be_chosen_and_an_unknown_one_is_refused(
     )
     out = capsys.readouterr().out
     assert code == 0 and "chain p4 request A:" in out and "chain p1 request A:" not in out
-    assert "the sum of the worst cases is $0.1152 " in out and "live stop at 5 requests" in out
+    assert "the sum of the worst cases is $0.1152 " in out and "live stop at 7 requests" in out
 
     for argv, message in [
         (["--cache-probe", "--cache-chains", "p1,zz", "--dry-run"], "unknown chain(s) zz"),
@@ -1868,7 +1870,7 @@ def test_a_cache_probe_can_be_given_its_own_spend_cap(smoke, capsys, monkeypatch
     )
 
     out = capsys.readouterr().out
-    assert "passes $0.11; live stop at 7 requests; nothing was sent" in out
+    assert "passes $0.11; live stop at 11 requests; nothing was sent" in out
     assert "check=cache-probe/d-A max_tokens=100 effort=low thinking=disabled" in out
 
 

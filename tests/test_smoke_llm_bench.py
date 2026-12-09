@@ -28,6 +28,7 @@ from test_smoke_llm_final import (
     SilentIndex,
     Transport,
     WordIndex,
+    _cache_probe,
     _cli,
     _core,
     _cp_script,
@@ -299,13 +300,32 @@ async def test_a_request_whose_worst_case_passes_the_cap_is_refused_before_it_is
     assert baseline.requests == []
 
 
-async def test_a_request_that_follows_another_is_priced_with_that_requests_prompt_as_a_cache_read(
+# The fake counter answers 10,000 for every prompt; request 1 writes 4,712 tokens and costs $0.0182, each later one
+# reads the whole previous prompt and costs about $0.0011. A request priced cold has a worst case of $0.0550
+# (10,000 x $2.5 + 3,000 x $10 per MTok). With 4,712 of its tokens known to be read: $0.0437.
+
+
+async def test_a_request_is_priced_cold_when_the_request_before_it_read_nothing_from_the_cache(
     smoke, weather_settings, session_manager, cost_tracker, prices, ten_thousand_token_prompts
 ):
-    # Priced cold, each later request has a worst case of $0.0550 and the second would be refused (request 1 cost
-    # $0.0182, and $0.0182 + $0.0550 > $0.07). With the 4,712 tokens of the request before it read at $0.10 per
-    # MTok it is $0.0437, and the seventh still fits: $0.0236 spent + $0.0437 < $0.07.
+    # request 1 wrote its whole prompt and read none of it: nothing is known to be read by request 2, whose worst case
+    # is $0.0550 and $0.0182 + $0.0550 passes the cap of $0.07
     gate = smoke.RequestGate(60, 0.07)
+
+    baseline, llm = await _run(
+        smoke, weather_settings, _weather_chain(), session_manager, cost_tracker, prices, gate=gate
+    )
+
+    assert len(llm.requests) == 1  # request 1 only
+    assert "a request with a worst case $0.0550 would pass the spend cap of $0.07" in baseline.refused
+
+
+async def test_a_request_prices_as_reads_only_what_the_request_before_it_read(
+    smoke, weather_settings, session_manager, cost_tracker, prices, ten_thousand_token_prompts
+):
+    # From request 3 on the request before it has read 4,712 tokens: worst case $0.0437, and the seventh still fits
+    # ($0.0235 spent + $0.0437); priced cold, request 3 would not ($0.0192 + $0.0550 > $0.074)
+    gate = smoke.RequestGate(60, 0.074)
 
     baseline, llm = await _run(
         smoke, weather_settings, _weather_chain(), session_manager, cost_tracker, prices, gate=gate
@@ -313,6 +333,28 @@ async def test_a_request_that_follows_another_is_priced_with_that_requests_promp
 
     assert baseline.refused == ""
     assert len(llm.requests) == 7 and len(llm.counts) == 7 + 8  # a count before each request, then the 8 of the split
+
+
+async def test_a_cache_entry_older_than_its_lifetime_is_not_counted_as_read(
+    smoke, weather_settings, session_manager, cost_tracker, prices, ten_thousand_token_prompts, monkeypatch
+):
+    # the same run as above, but five minutes and a second pass between request 2 and request 3: the 5-minute entry
+    # the previous request read has expired, so request 3 is priced cold and refused
+    ticks = [0]
+
+    def clock() -> float:  # request 1 finishes, request 2 is checked and finishes (all at 0), then time has passed
+        ticks[0] += 1
+        return 0.0 if ticks[0] <= 3 else 301.0
+
+    monkeypatch.setattr(smoke, "_clock", clock)
+    gate = smoke.RequestGate(60, 0.074)
+
+    baseline, llm = await _run(
+        smoke, weather_settings, _weather_chain(), session_manager, cost_tracker, prices, gate=gate
+    )
+
+    assert len(llm.requests) == 2
+    assert "a request with a worst case $0.0550 would pass the spend cap of $0.07" in baseline.refused
 
 
 # ── 5. The command line: --script weather ────────────────────────────────────────────────────────────────────
@@ -809,3 +851,114 @@ def test_a_cache_probe_whose_first_request_is_refused_with_the_key_prints_the_ve
     printed = capsys.readouterr().out
     assert code == 1 and "cache probe: INVALID (chain p1 request A was refused: " in printed
     assert "invalid x-api-key <redacted>" in printed and KEY not in printed
+
+
+# ── 11. A measurement runs on Anthropic alone: failover would send paid requests nobody counts ──────────────
+
+
+class SpyCore:
+    """`build_core=` that records the settings the core is built with, then builds the scripted one."""
+
+    def __init__(self, inner):
+        self.inner, self.settings = inner, []
+
+    async def __call__(self, settings, out_dir, **options):
+        self.settings.append(settings)
+        return await self.inner(settings, out_dir, **options)
+
+
+@pytest.fixture
+def failover_settings(weather_settings):
+    """Settings that would fail over to OpenAI when Anthropic errors."""
+    return weather_settings.model_copy(update={"fallback_providers": ["openai"]})
+
+
+def test_a_baseline_is_built_without_failover_and_the_run_says_which_it_dropped(
+    smoke, capsys, monkeypatch, tmp_path, failover_settings, session_manager, cost_tracker, prices
+):
+    inner = _cli(smoke, monkeypatch, prices, failover_settings, _weather_chain(), session_manager, cost_tracker)
+    spy = SpyCore(inner)
+    out = tmp_path / "out"
+
+    code = smoke.main(
+        ["--cost-baseline", "--script", "weather", "--out-dir", str(out)], settings=failover_settings, build_core=spy
+    )
+
+    assert code == 0, capsys.readouterr().out
+    assert [s.fallback_providers for s in spy.settings] == [[]]  # no request can leave through another provider
+    (path,) = out.glob("baseline-*.json")
+    assert json.loads(path.read_text())["meta"]["failover_disabled"] == ["openai"]
+
+
+def test_a_compaction_pair_is_built_without_failover_and_the_run_says_which_it_dropped(
+    smoke, capsys, monkeypatch, tmp_path, failover_settings, session_manager, cost_tracker, prices
+):
+    settings = failover_settings.model_copy(
+        update={"reasoning_effort": "high", "compact_at_tokens": 2000, "compact_to_tokens": 1000}
+    )
+    spy = SpyCore(_cli(smoke, monkeypatch, prices, settings, _pair_script(), session_manager, cost_tracker))
+    out = tmp_path / "out"
+
+    code = smoke.main(["--compaction-pair", "--out-dir", str(out)], settings=settings, build_core=spy)
+
+    assert code == 0, capsys.readouterr().out
+    assert [s.fallback_providers for s in spy.settings] == [[]]
+    (path,) = out.glob("pair-*.json")
+    assert json.loads(path.read_text())["meta"]["failover_disabled"] == ["openai"]
+
+
+# ── 12. The cache probe: its plan is what it really sends, and its ceiling is checked before anything is built ──
+
+ALL_CHAINS = "c1,c2,c3,p1,p2,p3,p4,d,e,f,g,h"
+
+
+def test_the_plan_of_all_twelve_chains_counts_the_free_token_counts_and_is_over_the_ceiling(
+    smoke, capsys, deferred_settings
+):
+    code = smoke.main(["--cache-probe", "--cache-chains", ALL_CHAINS, "--dry-run"], settings=deferred_settings)
+
+    out = capsys.readouterr().out
+    assert code == 2  # a plan over the ceiling is not a plan a live run would be allowed to follow
+    assert "48 requests (24 free token counts; bound: 40 requests)" in out
+
+
+def test_a_live_cache_probe_over_the_ceiling_is_refused_before_a_provider_is_built(
+    smoke, capsys, tmp_path, deferred_settings
+):
+    def never(*args):
+        raise AssertionError("a provider was built")
+
+    code = smoke.main(
+        ["--cache-probe", "--cache-chains", ALL_CHAINS, "--out-dir", str(tmp_path / "out")],
+        settings=deferred_settings,
+        build=never,
+    )
+
+    assert code == 2
+    assert "Refusing to run: 48 requests" in capsys.readouterr().err
+
+
+def test_a_chain_named_twice_is_refused(smoke, capsys, deferred_settings):
+    with pytest.raises(SystemExit) as stop:
+        smoke.main(["--cache-probe", "--cache-chains", "p1,p2,p1", "--dry-run"], settings=deferred_settings)
+
+    assert stop.value.code == 2
+    assert "--cache-chains: repeated chain(s) p1" in capsys.readouterr().err
+
+
+async def test_the_gate_counts_the_free_token_counts_as_requests(smoke, deferred_settings, prices):
+    # chain p1 is a count and a paid request for A, then a count and a paid request for B: four requests. A ceiling of
+    # three stops it before B is sent.
+    probe, llm, _ = await _cache_probe(
+        smoke, deferred_settings, _cp_script(), prices, chains=["p1"], gate=smoke.RequestGate(3, 5.0)
+    )
+
+    assert len(llm.requests) == 1 and probe.verdict == "INCOMPLETE"
+    assert "request limit of 3 reached" in probe.refused
+
+
+def test_a_request_that_follows_one_the_api_refused_is_known_to_read_nothing(smoke):
+    refused = smoke.CapturedCall({}, None, finished=smoke._clock())  # no message: the API refused it, a moment ago
+
+    assert smoke._certain_read(None, "5m") == 0
+    assert smoke._certain_read(refused, "5m") == 0
