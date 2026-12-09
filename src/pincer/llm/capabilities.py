@@ -14,6 +14,8 @@ import openai
 from pincer.llm.model_params import ReasoningWire
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pincer.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,26 @@ _BETA_FEATURES = {
     BINDING_BETA: Feature.DROP_BLOCK,
     TOOL_CHANGES_BETA: Feature.TOOL_CHANGES,
 }
+# What the role shape's match starts with besides the path it names
+_PATH_LEAD = " \t\r\n`'\""
+# What an Anthropic-wire 400 can say that proves a missing feature: each message shape, with how its match names
+# the features and what the endpoint said (the text the match covers, `message` being the whole answer). A shape
+# earlier in the table wins a feature over a later one
+_ANTHROPIC_SHAPES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str], str], dict[Feature, str]]], ...] = (
+    (
+        _UNKNOWN_BETA,
+        lambda m, _: {
+            _BETA_FEATURES[name]: m.group(0) for name in re.findall(r"`([^`]+)`", m.group(1)) if name in _BETA_FEATURES
+        },
+    ),
+    (
+        _BETA_REQUIRED,
+        lambda m, _: {_BETA_FEATURES[m.group(1)]: m.group(0)} if m.group(1) in _BETA_FEATURES else {},
+    ),
+    (_EXTRA_FIELD, lambda m, message: {_FIELD_FEATURES[m.group(1)]: message[m.start(1) : m.end()]}),
+    (_ROLE_REJECTED, lambda m, _: {Feature.TOOL_CHANGES: m.group(0).lstrip(_PATH_LEAD)}),
+    (_TAG_REJECTED, lambda m, _: {Feature.TOOL_CHANGES: m.group(0)}),
+)
 # What the process logs once when an endpoint loses a feature, and what doctor lists
 _SWITCHED_OFF_LOG = {
     Feature.RESPONSES_API: "Endpoint %s answered %d on /responses: it has no Responses API, so it uses Chat "
@@ -204,16 +226,10 @@ def _matches(error: BaseException) -> dict[Feature, str]:
     if isinstance(error, anthropic.APIStatusError) and error.status_code == 400:
         message = anthropic_error_field(error, "message")
         found: dict[Feature, str] = {}
-        if (beta := _UNKNOWN_BETA.search(message)) is not None:
-            for name in re.findall(r"`([^`]+)`", beta.group(1)):
-                if name in _BETA_FEATURES:
-                    found.setdefault(_BETA_FEATURES[name], beta.group(0))
-        if (required := _BETA_REQUIRED.search(message)) is not None and required.group(1) in _BETA_FEATURES:
-            found.setdefault(_BETA_FEATURES[required.group(1)], required.group(0))
-        if (field := _EXTRA_FIELD.search(message)) is not None:
-            found.setdefault(_FIELD_FEATURES[field.group(1)], message[field.start(1) : field.end()])
-        if (rejected := _ROLE_REJECTED.search(message) or _TAG_REJECTED.search(message)) is not None:
-            found.setdefault(Feature.TOOL_CHANGES, rejected.group(0).lstrip(" \t\r\n`'\""))
+        for pattern, resolve in _ANTHROPIC_SHAPES:
+            if (match := pattern.search(message)) is not None:
+                for feature, said in resolve(match, message).items():
+                    found.setdefault(feature, said)
         return found
     return {}
 

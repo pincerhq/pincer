@@ -638,6 +638,18 @@ async def test_the_warning_quotes_what_the_endpoint_matched_and_not_the_rest_of_
     ]
 
 
+async def test_the_warning_quotes_the_first_shape_that_names_the_feature(settings, caplog):
+    """Two shapes in one answer can prove the same feature: the unknown-beta text, listed first, is what is quoted."""
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    both = f"{unknown_beta(BETA)} messages.1.content.0.tool_addition: Extra inputs are not permitted"
+    async with ScriptedAnthropic(settings, [Reject(400, both), ([text("ok")], "end_turn")]) as llm:
+        await llm.provider.complete([user("alpha", "t5")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert len(llm.requests) == 2  # precondition: the answer was recognised
+    [record] = caplog.records
+    assert record.getMessage() == _off_log("anthropic", f"Unexpected value(s) `{BETA}` for the `anthropic-beta` header")
+
+
 async def test_the_warning_cuts_what_the_endpoint_said_at_200_characters(settings, caplog):
     caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
     long_name = "x" * 300
