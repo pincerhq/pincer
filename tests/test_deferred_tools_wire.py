@@ -8,6 +8,7 @@ request body that went over the wire; the agent's side is in `test_deferred_tool
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from typing import Any
@@ -528,6 +529,115 @@ def test_no_caller_of_the_converter_ever_sees_the_private_tag(settings, deferrab
         body = provider._build_kwargs(history, KEPT, SONNET, None, "sys", tool_plan=tool_plan)
         assert "_surfaced" not in json.dumps(body)
     assert "_surfaced" not in json.dumps(provider._validate_api_messages([{"role": "user", "content": "x"}]))
+
+
+# ── the repair of tool pairs before a request, and the request's own validator ─────────────────────────────────
+# The agent repairs a history (`_sanitize_tool_pairs`) before it records the tools a turn surfaced, on the claim that
+# the converter's validator (`_validate_api_messages`, pass 2) then drops nothing, so no record is lost with a
+# message. It holds because the repair is the stricter of the two.
+
+
+def _tagged(history: list[LLMMessage]) -> list[LLMMessage]:
+    """`history` with a tool of its own recorded on every user and tool-result message (t0, t1, ...)."""
+    names = iter(f"t{i}" for i in range(len(history)))
+    return [
+        dataclasses.replace(m, tool_additions=[next(names)])
+        if m.role in {MessageRole.USER, MessageRole.TOOL_RESULT}
+        else m
+        for m in history
+    ]
+
+
+def _lost(settings, history: list[LLMMessage]) -> tuple[set[str], int, int]:
+    """What the converter's validator drops from `history`: the recorded tools missing from the request's additions,
+    the tool calls and the tool results that did not make it."""
+    provider = AnthropicCompatibleProvider(settings, "anthropic")
+    wanted = {n for m in history for n in m.tool_additions}
+    request = provider._convert_messages(history, SONNET, frozenset(wanted))
+    surfaced = {block["tool"]["name"] for m in request if m["role"] == "system" for block in m["content"]}
+    blocks = [b for m in request if isinstance(m["content"], list) for b in m["content"]]
+    calls = sum(len(m.tool_calls) for m in history)
+    results = sum(1 for m in history if m.role == MessageRole.TOOL_RESULT)
+    sent_calls = sum(1 for b in blocks if b.get("type") == "tool_use")
+    sent_results = sum(1 for b in blocks if b.get("type") == "tool_result")
+    return wanted - surfaced, calls - sent_calls, results - sent_results
+
+
+def _reply_with_raw(*ids: str) -> LLMMessage:
+    """An assistant message of this wire that still holds its own output, as a response left it."""
+    blocks = [{"type": "tool_use", "id": i, "name": "t1", "input": {}} for i in ids]
+    return dataclasses.replace(_call(*ids), raw=blocks, wire=f"anthropic:{SONNET}")
+
+
+def _summary_block() -> LLMMessage:
+    return LLMMessage(
+        role=MessageRole.SYSTEM,
+        content="[Previous conversation summary]\nS",
+        raw=[{"type": "compaction", "content": "S", "signature": "SIG"}],
+        wire=f"anthropic:{SONNET}",
+    )
+
+
+def _res(call_id: str) -> LLMMessage:
+    return _result(call_id)
+
+
+# (history, whether the validator alone would drop a recorded tool with its message: the control's expectation)
+PAIR_HISTORIES = {
+    "cross-run orphan result": (
+        [
+            user("a"),
+            _call("c1"),
+            _res("c1"),
+            user("b"),
+            _res("c1"),
+            LLMMessage(role=MessageRole.ASSISTANT, content="ok"),
+        ],
+        False,  # the validator is the more lenient: a result whose id some call had is kept (the repair strips it)
+    ),
+    "id answered twice": ([user("a"), _call("c1"), _res("c1"), _res("c1")], False),
+    "assistant rebuilt from its tool calls": (
+        [
+            user("a"),
+            _reply_with_raw("c1", "c2"),
+            _res("c1"),
+            user("b"),
+            LLMMessage(role=MessageRole.ASSISTANT, content="ok"),
+        ],
+        False,
+    ),
+    "compaction block first": (
+        [_summary_block(), user("a"), _call("c1"), _res("c1"), _res("c9"), user("b")],
+        True,
+    ),
+    "trailing orphan result": ([user("a"), _call("c1"), _res("c1"), user("b"), _res("zz")], True),
+    "trailing unanswered call": ([user("a"), _call("c1"), _res("c1"), user("b"), _call("c2")], False),
+    "an intact history": (
+        [user("a"), _call("c1"), _res("c1"), LLMMessage(role=MessageRole.ASSISTANT, content="ok"), user("b")],
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", PAIR_HISTORIES)
+def test_a_repaired_history_loses_nothing_to_the_validator(settings, name):
+    from pincer.core.agent import _sanitize_tool_pairs
+
+    history = _tagged(PAIR_HISTORIES[name][0])
+    repaired = _sanitize_tool_pairs(history)
+
+    assert _lost(settings, repaired) == (set(), 0, 0)
+    assert any(m.tool_additions for m in repaired)  # precondition: there are records to lose
+
+
+@pytest.mark.parametrize("name", PAIR_HISTORIES)
+def test_the_validator_alone_drops_what_the_repair_would_have(settings, name):
+    """The control: the check above can fail. Skip the repair and a history with an orphan result loses its record to
+    the validator; one whose only orphan is a call, or none, loses none."""
+    history, loses_a_record = PAIR_HISTORIES[name]
+    lost_names, _, _ = _lost(settings, _tagged(history))
+
+    assert bool(lost_names) is loses_a_record
 
 
 # ── an endpoint that rejects the beta (slice 9): list mode, in the same call, remembered ──────────────────────
