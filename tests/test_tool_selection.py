@@ -1010,13 +1010,13 @@ async def test_find_tools_reports_the_matches_in_the_format_the_agent_reads(sele
     assert "find_tools" not in found_tools(result)  # never reports itself
 
 
-async def test_find_tools_without_ranking_reports_an_error_and_finds_nothing(selection_settings: Settings) -> None:
-    from pincer.tools.builtin.find_tools import found_tools
+async def test_find_tools_without_ranking_raises_a_tool_error(selection_settings: Settings) -> None:
+    """A failed search is a tool error (is_error), so repeated failures count toward the agent's error stop."""
+    from pincer.exceptions import ToolReportedError
 
     registry = _find_tools_registry(_doc_registry(), _companion_selector(None, selection_settings))
-    result = await registry.get("find_tools").handler(query="read a doc")
-    assert result.startswith("Error: tool search is unavailable right now (no memory MCP server")
-    assert found_tools(result) == []
+    with pytest.raises(ToolReportedError, match="tool search is unavailable right now \\(no memory MCP server"):
+        await registry.get("find_tools").handler(query="read a doc")
 
 
 async def test_find_tools_when_every_tool_is_sent_says_so(selection_settings: Settings) -> None:
@@ -1088,3 +1088,39 @@ def test_companions_given_twice_are_merged() -> None:
     registry.add_companions(["a"], ["b", "c"])
     registry.add_companions(["a", "d"], ["c", "e"])
     assert registry.companions() == {"a": ("b", "c", "e"), "d": ("c", "e")}
+
+
+def _capped(settings: Settings, default: list[str]) -> Settings:
+    return settings.model_copy(
+        update={"tool_selection_max": 10, "tool_selection_headroom": 0, "tool_selection_default": default}
+    )
+
+
+async def test_a_head_cut_at_the_cap_never_keeps_a_tool_without_its_companions(settings: Settings) -> None:
+    """PR #491 review: eight defaults and a recent create_doc (with two companions) pass a cap of ten; the unit
+    is dropped whole rather than sent with part of its companions."""
+    capped = _capped(settings, [f"filler_{i:03d}" for i in range(8)])
+    selector = _companion_selector(None, capped)
+    names = set(_names(await selector.select(_schemas(_doc_registry()), "", recent_tool_names=["google__create_doc"])))
+    assert ("google__create_doc" in names) == ({"google__get_doc_content", "google__search_drive_files"} <= names)
+    assert "google__create_doc" not in names
+    assert len(names) <= 10
+
+
+async def test_find_tools_survives_a_default_list_that_fills_the_cap(settings: Settings) -> None:
+    """PR #491 review: a default pattern matching more than the cap still leaves find_tools in the turn's tools."""
+    capped = _capped(settings, ["filler_*"])
+    selector = _companion_selector(None, capped)
+    names = _names(await selector.select(_schemas([*_registry_names(), "find_tools"]), "hello"))
+    assert "find_tools" in names
+    assert len(names) == 10
+
+
+async def test_a_saved_list_without_companions_is_repaired(settings: Settings) -> None:
+    """PR #491 review: a list saved before create_doc had companions gets them appended, after its prefix, even
+    when create_doc is neither recent nor ranked this turn."""
+    selector = _companion_selector(FakeManager(FakeIndexSession(["filler_001"])), settings)
+    kept = ["filler_000", "google__create_doc"]
+    names = _names(await selector.select(_schemas(_doc_registry()), "something else", kept=kept))
+    assert names[:2] == kept
+    assert {"google__get_doc_content", "google__search_drive_files"} <= set(names[2:])

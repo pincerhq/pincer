@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from pincer.exceptions import ToolReportedError
+
 if TYPE_CHECKING:
     from pincer.tools.registry import ToolRegistry
     from pincer.tools.selection import ToolSelector
@@ -38,7 +40,7 @@ HINT = (
 
 
 def found_tools(content: str) -> list[str]:
-    """The tool names a `find_tools` result reported, else [] (an error, nothing found, or another tool's text)."""
+    """The tool names a `find_tools` result reported, else [] (nothing found, or another tool's text)."""
     first, _, rest = content.partition("\n")
     if first != _FOUND_HEADER:
         return []
@@ -59,7 +61,8 @@ def register_find_tools(registry: ToolRegistry, selector: ToolSelector) -> None:
         try:
             names = await selector.search(schemas, query)
         except RuntimeError as e:
-            return f"Error: tool search is unavailable right now ({e})."
+            # A tool error, so repeated failures count toward the agent's consecutive-error stop
+            raise ToolReportedError(f"tool search is unavailable right now ({e})") from None
         names = [n for n in names if n != TOOL_NAME]
         if not names:
             return "No tool matches that request."

@@ -395,7 +395,9 @@ sends only:
 
 A tool that is sent brings its *companions*, the tools it is used with. A
 tool and its companions are sent together or not at all, so a cut never
-separates them. Every Google Docs tool brings the ones that read, edit and
+separates them, not even when the always-sent tools pass the cap. A
+conversation's saved list that lacks a tool's companions gets them appended on
+its next turn. Every Google Docs tool brings the ones that read, edit and
 find an existing document (`google__get_doc_content`,
 `google__get_doc_structure`, `google__insert_text`, `google__replace_text`,
 `google__search_drive_files`, `google__list_recent_files`). Every Drive tool
@@ -405,14 +407,16 @@ At debug level, each ranked turn logs the Google tools it left out.
 
 When a task needs a tool that was not sent, the model calls `find_tools` with a
 short description of the task.
-- Under `pincer run`, it is always sent and declared normally in deferred mode,
-  whatever `PINCER_TOOL_SELECTION_DEFAULT` holds. The system prompt tells the
+- Under `pincer run`, it is always sent, ahead of the default tools, and
+  declared normally in deferred mode, whatever `PINCER_TOOL_SELECTION_DEFAULT`
+  holds. The system prompt tells the
   model to use it.
 - The best matches from the memory server's index, with their companions, are
   sent from the model's next step on, as head tools.
 - A scheduled run limited to `allowed_tools` searches only those.
-- Without the memory server, `find_tools` answers that tool search is
-  unavailable. The standalone API server does not register it.
+- Without the memory server, `find_tools` fails with a tool error saying that
+  tool search is unavailable. Repeated failures count toward the agent's
+  consecutive-error stop. The standalone API server does not register it.
 
 A conversation's first selection goes out in registry order. Later turns keep
 that list and append, at the end, the tools they need that it lacks: the three
