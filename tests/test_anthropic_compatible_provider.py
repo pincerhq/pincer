@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import anthropic_sse as sse
 import pytest
 from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
+from pydantic import SecretStr
 
 from pincer.config.pricing import TokenUsage
 from pincer.llm.base import ImageContent, LLMMessage, MessageRole, ToolCall
@@ -225,13 +226,11 @@ async def test_complete_passes_system_and_tools(anthropic_settings):
         )
 
     kwargs = mock_client.messages.stream.call_args.kwargs
-    # tools and system pass through with their 1-hour cache breakpoints (issue #357 slice 10)
-    assert kwargs["system"] == [
-        {"type": "text", "text": "be nice", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
-    ]
+    # tools and system pass through with their cache breakpoints, the 5-minute kind by default (issue #357, D9)
+    assert kwargs["system"] == [{"type": "text", "text": "be nice", "cache_control": {"type": "ephemeral"}}]
     sent = kwargs["tools"]
     assert [{k: v for k, v in t_.items() if k != "cache_control"} for t_ in sent] == tools
-    assert sent[-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert sent[-1]["cache_control"] == {"type": "ephemeral"}
 
 
 @pytest.mark.asyncio
@@ -311,7 +310,7 @@ async def test_complete_accepts_max_tokens_the_sdk_refuses_to_send_unstreamed(an
     operations that may take longer than 10 minutes" on a non-streaming call."""
     import json
 
-    import httpx
+    import httpx2
 
     from pincer.llm.anthropic_common import AnthropicCompatibleProvider
 
@@ -342,9 +341,9 @@ async def test_complete_accepts_max_tokens_the_sdk_refuses_to_send_unstreamed(an
     body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
     sent: list[dict] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         sent.append(json.loads(request.content))
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
 
     provider = AnthropicCompatibleProvider(anthropic_settings, "anthropic")
     await provider._client.close()
@@ -559,68 +558,6 @@ async def test_close(anthropic_settings):
         await provider.close()
 
     mock_client.close.assert_awaited_once()
-
-
-# ── Per-model request params: temperature only where the model accepts it ──
-
-
-class TestTemperatureByModel:
-    REJECTS = "claude-haiku-5-5"
-    ACCEPTS = "claude-haiku-4-5-20251001"
-
-    def _provider(self, settings):
-        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
-
-        with patch(f"{MODULE}.AsyncAnthropic"):
-            provider = AnthropicCompatibleProvider(settings, "anthropic")
-
-        async def _text_stream():
-            yield "ok"
-
-        stream = MagicMock(text_stream=_text_stream())
-        stream.get_final_message = AsyncMock(return_value=_make_message())
-        stream_cm = MagicMock()
-        stream_cm.__aenter__ = AsyncMock(return_value=stream)
-        stream_cm.__aexit__ = AsyncMock(return_value=False)
-
-        provider._set_client(MagicMock())
-        provider._client.messages.stream = MagicMock(return_value=stream_cm)
-        provider._client.beta.messages.stream = provider._client.messages.stream  # a thinking model goes beta
-        return provider
-
-    async def _sent_kwargs(self, provider, method, **call_kwargs):
-        messages = [LLMMessage(role=MessageRole.USER, content="hi")]
-        if method == "complete":
-            await provider.complete(messages, **call_kwargs)
-            return provider._client.messages.stream.call_args.kwargs
-        _ = [e async for e in getattr(provider, method)(messages, **call_kwargs)]
-        return provider._client.messages.stream.call_args.kwargs
-
-    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
-    async def test_dropped_for_model_that_rejects_it(self, anthropic_settings, method):
-        provider = self._provider(anthropic_settings)
-        kwargs = await self._sent_kwargs(provider, method, model=self.REJECTS, temperature=0, max_tokens=150)
-        assert "temperature" not in kwargs
-        assert kwargs["model"] == self.REJECTS
-        assert kwargs["max_tokens"] == 150
-
-    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
-    async def test_sent_for_model_that_accepts_it(self, anthropic_settings, method):
-        provider = self._provider(anthropic_settings)
-        kwargs = await self._sent_kwargs(provider, method, model=self.ACCEPTS, temperature=0)
-        assert kwargs["temperature"] == 0  # an explicit 0 is not replaced by the default
-
-    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
-    async def test_default_model_and_temperature(self, anthropic_settings, method):
-        """No per-call model: the rule applies to the provider's default model."""
-        anthropic_settings.anthropic_model = self.REJECTS
-        provider = self._provider(anthropic_settings)
-        assert "temperature" not in await self._sent_kwargs(provider, method)
-
-        anthropic_settings.anthropic_model = self.ACCEPTS
-        provider = self._provider(anthropic_settings)
-        kwargs = await self._sent_kwargs(provider, method)
-        assert kwargs["temperature"] == anthropic_settings.temperature
 
 
 # ── Thinking blocks (issue #345) ─────────────────────
@@ -842,6 +779,140 @@ async def _sent_request(settings, method: str = "complete", **call_kwargs) -> di
     return llm.requests[0]
 
 
+def _compatible(settings, model: str):
+    return settings.model_copy(
+        update={
+            "default_provider": "my-claude",
+            "anthropic_compatible_provider": "my-claude",
+            "anthropic_compatible_base_url": "https://proxy.example/v1",
+            "anthropic_compatible_model": model,
+            "temperature": 0.7,
+        }
+    )
+
+
+async def _compatible_request(settings, model: str, method: str, **call_kwargs) -> dict:
+    """The request body sent to a compatible endpoint that serves `model` (the setting `temperature` is 0.7)."""
+    async with sse.ScriptedAnthropic(_compatible(settings, model), [_OK_REPLY], provider="my-claude") as llm:
+        if method == "complete":
+            await llm.provider.complete(_HI, **call_kwargs)
+        else:
+            _ = [e async for e in llm.provider.stream_turn(_HI, **call_kwargs)]
+    assert len(llm.requests) == 1
+    return llm.requests[0]
+
+
+# ── No temperature on the Anthropic wire (the 2026-10-21 API rejects it on every model) ──
+
+# Models that used to be sent a temperature, models that never were, and names Pincer does not recognise
+_USED_TO_TAKE_TEMPERATURE = (
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-4-5",
+    "claude-opus-4-5",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-3-5-sonnet-20241022",
+    "claude-x",
+    "local-model",
+    "voice-fast",
+)
+_NEVER_TOOK_TEMPERATURE = ("claude-sonnet-5-5", "claude-opus-4-7", "claude-haiku-5-5")
+
+
+class TestNoTemperatureOnTheAnthropicWire:
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    @pytest.mark.parametrize("passed", [0.3, 0, None])
+    async def test_the_summary_model_is_sent_no_temperature_whatever_the_caller_passes(
+        self, anthropic_settings, method, passed
+    ):
+        settings = anthropic_settings.model_copy(update={"default_model": "claude-haiku-4-5-20251001"})
+        body = await _sent_request(settings, method, temperature=passed, max_tokens=150)
+
+        assert (body["model"], body["max_tokens"]) == ("claude-haiku-4-5-20251001", 150)  # the request is real
+        assert "temperature" not in body
+
+    @pytest.mark.parametrize("thinking", ["", "adaptive"])
+    @pytest.mark.parametrize("model", [*_USED_TO_TAKE_TEMPERATURE, *_NEVER_TOOK_TEMPERATURE])
+    async def test_no_model_is_sent_the_configured_temperature(self, anthropic_settings, model, thinking):
+        settings = anthropic_settings.model_copy(
+            update={"default_model": model, "temperature": 0.7, "thinking": thinking}
+        )
+        body = await _sent_request(settings)
+
+        assert body["model"] == model
+        if thinking == "adaptive" and model in _ADAPTIVE_MODELS:
+            assert body["thinking"]["type"] == "adaptive"  # precondition: thinking is on, as it was when the rule bit
+        assert "temperature" not in body
+
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    async def test_a_compatible_endpoint_is_sent_no_temperature(self, anthropic_settings, method):
+        settings = anthropic_settings.model_copy(
+            update={
+                "default_provider": "my-claude",
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_model": "claude-haiku-4-5-20251001",
+                "temperature": 0.7,
+            }
+        )
+        async with sse.ScriptedAnthropic(settings, [_OK_REPLY], provider="my-claude") as llm:
+            if method == "complete":
+                await llm.provider.complete(_HI, temperature=0.3)
+            else:
+                _ = [e async for e in llm.provider.stream_turn(_HI, temperature=0.3)]
+
+        assert [r["model"] for r in llm.requests] == ["claude-haiku-4-5-20251001"]
+        assert "temperature" not in llm.requests[0]
+
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    @pytest.mark.parametrize(
+        ("passed", "sent"), [(0.3, 0.3), (0, 0), (None, 0.7)], ids=["the caller's", "a zero", "the setting"]
+    )
+    @pytest.mark.parametrize("model", ["deepseek-chat", "kimi-k2"])
+    async def test_a_compatible_endpoint_serving_a_name_outside_claudes_scheme_keeps_its_temperature(
+        self, anthropic_settings, method, passed, sent, model
+    ):
+        """The SDK has no `temperature` keyword any more; the value goes in the request body as an extra, as the
+        removed rule did for such names (DeepSeek, Kimi, a LiteLLM route)."""
+        body = await _compatible_request(anthropic_settings, model, method, temperature=passed)
+
+        assert body["model"] == model  # the request is real
+        assert body["temperature"] == sent
+
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    @pytest.mark.parametrize(
+        "model",
+        ["claude-sonnet-5-5", "claude-3-5-sonnet-20241022", "anthropic/claude-3-opus", "claude-x", "Claude-Next"],
+    )
+    async def test_a_compatible_endpoint_serving_any_claude_name_is_sent_none(self, anthropic_settings, method, model):
+        body = await _compatible_request(anthropic_settings, model, method, temperature=0.3)
+
+        assert body["model"] == model
+        assert "temperature" not in body
+
+    @pytest.mark.parametrize("model", ["deepseek-chat", "local-model"])
+    async def test_the_built_in_provider_is_sent_none_whatever_the_name(self, anthropic_settings, model):
+        settings = anthropic_settings.model_copy(update={"default_model": model, "temperature": 0.7})
+        body = await _sent_request(settings, temperature=0.3)
+
+        assert body["model"] == model
+        assert "temperature" not in body
+
+    async def test_a_compaction_request_keeps_both_extras(self, anthropic_settings):
+        settings = _compatible(anthropic_settings, "deepseek-chat")
+        async with sse.ScriptedAnthropic(settings, [_OK_REPLY], provider="my-claude") as llm:
+            await llm.provider.compact(_HI)
+
+        body = llm.requests[0]
+        assert body["temperature"] == 0.7 and body["compaction"] == {"type": "summarize"}  # both extras went out
+
+
+# Models of the table above that take adaptive thinking (what the precondition in the test above expects)
+_ADAPTIVE_MODELS = frozenset(
+    {"claude-opus-4-6", "claude-sonnet-4-6", "claude-sonnet-5-5", "claude-opus-4-7", "claude-haiku-5-5"}
+)
+
+
 # What a request thinking on the 5.x generation carries on an endpoint with the binding controls (issue #358)
 _DROP_BLOCK_THINKING = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
 _THINKS_BY_DEFAULT = (
@@ -869,15 +940,6 @@ class TestReasoningSettings:
         assert body["output_config"] == {"effort": "low"}
         assert body["thinking"] == _DROP_BLOCK_THINKING  # the 'anthropic' endpoint takes the binding controls
 
-    @pytest.mark.parametrize("model", ["claude-opus-4-6", "claude-sonnet-4-6"])
-    async def test_adaptive_thinking_drops_temperature(self, anthropic_settings, model):
-        """These models still take `temperature`, but not together with thinking (a 400)."""
-        settings = anthropic_settings.model_copy(update={"default_model": model, "thinking": "adaptive"})
-        body = await _sent_request(settings, temperature=0)
-
-        assert body["thinking"] == {"type": "adaptive"}
-        assert "temperature" not in body
-
     @pytest.mark.parametrize(
         "model",
         [
@@ -903,20 +965,16 @@ class TestReasoningSettings:
         self, anthropic_settings, model
     ):
         """Issue #358: a model that thinks by default also gets adaptive thinking with `block_binding`, as
-        it thinks adaptively either way; every other model is sent what it always was."""
+        it thinks adaptively either way; every other model is sent what it always was, minus the temperature
+        that no Anthropic-wire request carries any more."""
         settings = anthropic_settings.model_copy(update={"default_model": model})
         assert (settings.reasoning_effort, settings.thinking) == ("", "")
         body = await _sent_request(settings)
 
-        takes_temperature = model in ("claude-haiku-4-5-20251001", "claude-sonnet-4-5", "claude-opus-4-5")
-        takes_temperature |= model in ("claude-opus-4-6", "claude-sonnet-4-6", "claude-3-5-sonnet-20241022")
         binds = model in _THINKS_BY_DEFAULT
-        expected = {"model", "max_tokens", "messages", "stream"} | ({"temperature"} if takes_temperature else set())
-        assert set(body) == expected | ({"thinking"} if binds else set())
+        assert set(body) == {"model", "max_tokens", "messages", "stream"} | ({"thinking"} if binds else set())
         if binds:
             assert body["thinking"] == _DROP_BLOCK_THINKING
-        if takes_temperature:
-            assert body["temperature"] == settings.temperature
 
     @staticmethod
     async def _two_requests(settings) -> None:
@@ -1137,4 +1195,449 @@ async def test_writes_without_a_ttl_breakdown_are_five_minute_writes(anthropic_s
     usage = {"input_tokens": 36, "cache_creation_input_tokens": 500, "cache_read_input_tokens": 0}
     assert await _usage_of(anthropic_settings, "complete", usage) == TokenUsage(
         input_tokens=36, cache_write_5m_tokens=500, output_tokens=5
+    )
+
+
+# ── What the 2.x SDK changed: typed `input_transformations`, bearer keys, no tracing ──
+
+_BINDING_SETTINGS = {"default_model": "claude-sonnet-5-5", "thinking": "adaptive"}  # binds, so the beta types answer
+_DROP = {"type": "thinking_dropped", "path": "messages.1.content.0", "reason": "prefix_binding_mismatch"}
+_ALLOWED = {"type": "thinking_mismatch_allowed", "path": "messages.3.content.0", "reason": "prefix_binding_mismatch"}
+
+
+async def _drops(settings, *, message: dict | None = None, delta: dict | None = None) -> list[tuple[str, str]]:
+    """(path, reason) of the thinking blocks the provider reports dropped for one scripted reply."""
+    reply = ([sse.text("ok")], "end_turn", {}, message or {}, delta or {})
+    async with sse.ScriptedAnthropic(settings, [reply]) as llm:
+        response = await llm.provider.complete(_HI)
+    assert llm.requests[0]["thinking"]["block_binding"]  # precondition: a request the API reports drops for
+    return [(d.path, d.reason) for d in response.thinking_dropped]
+
+
+class TestThinkingDropsOnTheBetaMessage:
+    async def test_a_drop_the_api_reports_is_read(self, anthropic_settings):
+        settings = anthropic_settings.model_copy(update=_BINDING_SETTINGS)
+
+        drops = await _drops(settings, message={"input_transformations": [_DROP]})
+
+        assert drops == [("messages.1.content.0", "prefix_binding_mismatch")]
+
+    async def test_a_mismatch_the_api_allowed_is_not_a_drop(self, anthropic_settings):
+        settings = anthropic_settings.model_copy(update=_BINDING_SETTINGS)
+
+        drops = await _drops(settings, message={"input_transformations": [_ALLOWED, _DROP]})
+
+        assert drops == [("messages.1.content.0", "prefix_binding_mismatch")]
+
+    async def test_a_drop_on_the_closing_message_delta_is_read_too(self, anthropic_settings):
+        settings = anthropic_settings.model_copy(update=_BINDING_SETTINGS)
+
+        drops = await _drops(settings, delta={"input_transformations": [_DROP]})
+
+        assert drops == [("messages.1.content.0", "prefix_binding_mismatch")]
+
+    async def test_an_entry_of_a_kind_pincer_does_not_know_is_ignored(self, anthropic_settings):
+        settings = anthropic_settings.model_copy(update=_BINDING_SETTINGS)
+        unknown = {"type": "not_a_kind_pincer_knows", "path": "messages.5.content.0", "reason": "whatever"}
+
+        drops = await _drops(settings, message={"input_transformations": [unknown]})
+
+        assert drops == []
+
+
+class TestOneBearerCredential:
+    """The provider's own client construction (the SDK's real client, only its transport replaced)."""
+
+    @staticmethod
+    def _install(monkeypatch) -> list[Any]:
+        """Replace `AsyncAnthropic` in the provider module by the real class wearing a recording transport."""
+        import httpx2
+        from anthropic import AsyncAnthropic
+
+        seen: list[Any] = []
+
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            seen.append(request)
+            return httpx2.Response(
+                200, headers={"content-type": "text/event-stream"}, content=sse.sse_body([sse.text("ok")], "end_turn")
+            )
+
+        def build(**kwargs: Any) -> AsyncAnthropic:
+            return AsyncAnthropic(**kwargs, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+
+        monkeypatch.setattr(f"{MODULE}.AsyncAnthropic", build)
+        # credentials a developer's shell may hold: an explicit key must win, and be the only one sent
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "decoy-token-from-the-environment")
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        return seen
+
+    @pytest.mark.parametrize("compatible", [False, True])
+    async def test_the_configured_key_is_sent_as_the_only_credential_and_as_a_bearer_token(
+        self, anthropic_settings, monkeypatch, compatible
+    ):
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        seen = self._install(monkeypatch)
+        settings = anthropic_settings.model_copy(
+            update={
+                "anthropic_api_key": SecretStr("sk-ant-the-key"),
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_api_key": SecretStr("proxy-the-key"),
+            }
+        )
+        provider = AnthropicCompatibleProvider(settings, "my-claude" if compatible else "anthropic")
+        await provider.complete(_HI)
+        await provider.close()
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        expected = "proxy-the-key" if compatible else "sk-ant-the-key"
+        assert headers["authorization"] == f"Bearer {expected}"
+        assert "x-api-key" not in headers
+        assert headers["anthropic-version"] == "2026-10-21"
+
+    async def test_a_compatible_endpoint_without_a_key_gets_the_placeholder_as_a_bearer_token(
+        self, anthropic_settings, monkeypatch
+    ):
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        seen = self._install(monkeypatch)
+        settings = anthropic_settings.model_copy(
+            update={
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_api_key": SecretStr(""),
+            }
+        )
+        provider = AnthropicCompatibleProvider(settings, "my-claude")
+        await provider.complete(_HI)
+        await provider.close()
+
+        assert seen[0].headers["authorization"] == "Bearer none"
+        assert "x-api-key" not in seen[0].headers
+
+    # What the SDK reads from ANTHROPIC_CUSTOM_HEADERS: a credential line replaced the explicit key (2.x reads it)
+    _AMBIENT = "Authorization: Bearer decoy-custom\nX-Api-Key: decoy-custom-key\nX-Custom: kept"
+
+    @pytest.mark.parametrize("retries", [True, False], ids=["sdk-retries", "no-retry-copy"])
+    @pytest.mark.parametrize("compatible", [False, True], ids=["anthropic", "compatible"])
+    async def test_an_authorization_header_in_the_environment_never_replaces_the_key(
+        self, anthropic_settings, monkeypatch, compatible, retries
+    ):
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+        from pincer.llm.base import rate_limit_retries
+
+        seen = self._install(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", self._AMBIENT)
+        settings = anthropic_settings.model_copy(
+            update={
+                "anthropic_api_key": SecretStr("sk-ant-the-key"),
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_api_key": SecretStr("proxy-the-key"),
+            }
+        )
+        provider = AnthropicCompatibleProvider(settings, "my-claude" if compatible else "anthropic")
+        with rate_limit_retries(retries):
+            await provider.complete(_HI)
+        await provider.close()
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        assert headers["x-custom"] == "kept"  # precondition: the SDK did read the variable
+        expected = "proxy-the-key" if compatible else "sk-ant-the-key"
+        assert headers.get_list("authorization") == [f"Bearer {expected}"]
+
+    @pytest.mark.parametrize("compatible", [False, True], ids=["anthropic", "compatible"])
+    async def test_an_x_api_key_header_in_the_environment_is_not_sent_either(
+        self, anthropic_settings, monkeypatch, compatible
+    ):
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        seen = self._install(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", self._AMBIENT)
+        settings = anthropic_settings.model_copy(
+            update={
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": "https://proxy.example/v1",
+                "anthropic_compatible_api_key": SecretStr("proxy-the-key"),
+            }
+        )
+        provider = AnthropicCompatibleProvider(settings, "my-claude" if compatible else "anthropic")
+        await provider.complete(_HI)
+        await provider.close()
+
+        assert len(seen) == 1
+        assert seen[0].headers["x-custom"] == "kept"  # precondition: the SDK did read the variable
+        assert "x-api-key" not in seen[0].headers
+
+    async def test_a_request_made_inside_a_traced_span_carries_no_trace_context(self, anthropic_settings, monkeypatch):
+        """With a tracer provider registered (the `telemetry` extra) the 2.x SDK would open a span per call and
+        send `traceparent` to the endpoint. Pincer keeps the SDK's tracing off."""
+        pytest.importorskip("opentelemetry.sdk.trace")
+        from opentelemetry.sdk.trace import TracerProvider
+
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        seen = self._install(monkeypatch)
+        provider = AnthropicCompatibleProvider(anthropic_settings, "anthropic")
+        with TracerProvider().get_tracer("test").start_as_current_span("outer") as span:
+            assert span.get_span_context().is_valid  # precondition: a recording span is current
+            await provider.complete(_HI)
+        await provider.close()
+
+        assert len(seen) == 1
+        assert "traceparent" not in seen[0].headers
+
+
+class TestXApiKeyHeader:
+    """`PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER`: the provider's own client construction (the SDK's real
+    client; its transport replaced by a mock that keeps the HTTP client's hooks and redirect following)."""
+
+    _DECOYS = ("decoy-token-from-the-environment", "decoy-key-from-the-environment")
+
+    @staticmethod
+    def _install(monkeypatch, script: list[Any] | None = None) -> list[Any]:
+        """Replace `AsyncAnthropic` in the provider module by the real class on a recording transport.
+        `script` holds one handler per request (`request -> response`); without one every request is answered."""
+        import httpx2
+        from anthropic import AsyncAnthropic
+
+        seen: list[Any] = []
+        queue = list(script or [])
+
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            seen.append(request)
+            if queue:
+                return queue.pop(0)(request)
+            return _answer(request)
+
+        def build(**kwargs: Any) -> AsyncAnthropic:
+            # What the provider hands the SDK as its HTTP client contributes its hooks and its redirect rule,
+            # the transport is the mock's
+            made = kwargs.pop("http_client", None)
+            options: dict[str, Any] = {}
+            if made is not None:
+                options = {
+                    "event_hooks": made.event_hooks,
+                    "auth": made.auth,
+                    "follow_redirects": made.follow_redirects,
+                }
+            client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle), **options)
+            return AsyncAnthropic(**kwargs, http_client=client)
+
+        monkeypatch.setattr(f"{MODULE}.AsyncAnthropic", build)
+        # credentials a developer's shell may hold: an explicit key must win, and be the only one sent
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", TestXApiKeyHeader._DECOYS[0])
+        monkeypatch.setenv("ANTHROPIC_API_KEY", TestXApiKeyHeader._DECOYS[1])
+        return seen
+
+    @staticmethod
+    def _settings(
+        anthropic_settings, *, flag: bool = True, key: str = "proxy-the-key", base_url: str = "https://proxy.example/v1"
+    ):
+        return anthropic_settings.model_copy(
+            update={
+                "anthropic_api_key": SecretStr("sk-ant-the-key"),
+                "anthropic_compatible_provider": "my-claude",
+                "anthropic_compatible_base_url": base_url,
+                "anthropic_compatible_api_key": SecretStr(key),
+                "anthropic_compatible_x_api_key_header": flag,
+            }
+        )
+
+    @staticmethod
+    async def _complete(settings, provider: str = "my-claude") -> None:
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+
+        llm = AnthropicCompatibleProvider(settings, provider)
+        try:
+            await llm.complete(_HI)
+        finally:
+            await llm.close()
+
+    async def test_with_the_setting_on_the_key_goes_out_as_x_api_key_and_no_bearer(
+        self, anthropic_settings, monkeypatch
+    ):
+        seen = self._install(monkeypatch)
+
+        await self._complete(self._settings(anthropic_settings))
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        assert headers.get("x-api-key") == "proxy-the-key"
+        assert "authorization" not in headers
+        assert not any(decoy in str(headers) for decoy in self._DECOYS)
+
+    async def test_a_credential_in_the_environments_custom_headers_does_not_become_the_key_header(
+        self, anthropic_settings, monkeypatch
+    ):
+        seen = self._install(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer decoy-custom\nX-Api-Key: decoy-key")
+
+        await self._complete(self._settings(anthropic_settings))
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        assert headers.get_list("x-api-key") == ["proxy-the-key"]
+        assert "authorization" not in headers
+
+    async def test_the_built_in_anthropic_provider_ignores_the_setting(self, anthropic_settings, monkeypatch):
+        seen = self._install(monkeypatch)
+
+        await self._complete(self._settings(anthropic_settings), provider="anthropic")
+
+        assert len(seen) == 1  # precondition: a request went out
+        headers = seen[0].headers
+        assert headers.get("authorization") == "Bearer sk-ant-the-key"
+        assert "x-api-key" not in headers
+
+    async def test_with_the_setting_off_the_key_goes_out_as_a_bearer_token(self, anthropic_settings, monkeypatch):
+        seen = self._install(monkeypatch)
+        settings = self._settings(anthropic_settings, flag=False)
+
+        await self._complete(settings)
+
+        assert settings.anthropic_compatible_x_api_key_header is False  # precondition: the setting is off
+        assert len(seen) == 1
+        assert seen[0].headers.get("authorization") == "Bearer proxy-the-key"
+        assert "x-api-key" not in seen[0].headers
+
+    async def test_a_keyless_endpoint_gets_the_placeholder_as_x_api_key(self, anthropic_settings, monkeypatch):
+        seen = self._install(monkeypatch)
+
+        await self._complete(self._settings(anthropic_settings, key=""))
+
+        assert len(seen) == 1
+        assert seen[0].headers.get("x-api-key") == "none"
+        assert "authorization" not in seen[0].headers
+
+    @staticmethod
+    def _redirect(location: str):
+        import httpx2
+
+        return lambda request: httpx2.Response(307, headers={"location": location})
+
+    @staticmethod
+    def _credentials(request: Any) -> tuple[str, str | None, str | None]:
+        return (request.url.host, request.headers.get("x-api-key"), request.headers.get("authorization"))
+
+    async def test_a_redirect_to_another_origin_does_not_carry_the_key_and_it_does_not_come_back(
+        self, anthropic_settings, monkeypatch
+    ):
+        """The HTTP layer strips an Authorization header when a redirect leaves the origin but copies any other,
+        so a key in X-Api-Key would follow the redirect to the other host."""
+        seen = self._install(
+            monkeypatch,
+            [
+                self._redirect("https://other.example/v1/messages"),
+                self._redirect("https://proxy.example/again/v1/messages"),
+            ],
+        )
+
+        await self._complete(self._settings(anthropic_settings))
+
+        assert [self._credentials(r) for r in seen] == [
+            ("proxy.example", "proxy-the-key", None),
+            ("other.example", None, None),
+            ("proxy.example", None, None),
+        ]
+
+    @pytest.mark.parametrize(
+        "base_url", ["http://proxy.example/v1", "http://proxy.example:443/v1"], ids=["port-80", "port-443"]
+    )
+    async def test_an_upgrade_to_https_on_the_same_host_does_not_carry_the_key(
+        self, anthropic_settings, monkeypatch, base_url
+    ):
+        """Same scheme only, on purpose (it fails safe): an `http` base URL that redirects to `https` on one host
+        is another origin, so the second hop goes without the key, also when both hops use one port number. The
+        base URL to configure is the `https` one."""
+        seen = self._install(monkeypatch, [self._redirect("https://proxy.example/v1/v1/messages")])
+
+        await self._complete(self._settings(anthropic_settings, base_url=base_url))
+
+        assert [(r.url.scheme, *self._credentials(r)) for r in seen] == [
+            ("http", "proxy.example", "proxy-the-key", None),
+            ("https", "proxy.example", None, None),
+        ]
+
+    @pytest.mark.parametrize(
+        "base_url", ["https://proxy.example/v1", "https://proxy.example:443/v1", "HTTPS://Proxy.Example/v1"]
+    )
+    async def test_a_redirect_within_the_origin_keeps_the_key(self, anthropic_settings, monkeypatch, base_url):
+        """Whatever way the configured URL spells its origin (default port, letter case)."""
+        seen = self._install(monkeypatch, [self._redirect("https://proxy.example/elsewhere/v1/messages")])
+
+        await self._complete(self._settings(anthropic_settings, base_url=base_url))
+
+        assert [self._credentials(r) for r in seen] == [
+            ("proxy.example", "proxy-the-key", None),
+            ("proxy.example", "proxy-the-key", None),
+        ]
+
+    async def test_an_internationalised_host_is_the_endpoints_origin_as_httpx_spells_it(
+        self, anthropic_settings, monkeypatch
+    ):
+        """The request URL the hook sees is the normalised one (`https://xn--bcher-kva.example/...`): the configured
+        host must be compared in that spelling, or the key is dropped on the endpoint's own first request."""
+        seen = self._install(monkeypatch, [self._redirect("https://bücher.example/elsewhere/v1/messages")])
+
+        await self._complete(self._settings(anthropic_settings, base_url="https://bücher.example/v1"))
+
+        assert [self._credentials(r) for r in seen] == [
+            ("bücher.example", "proxy-the-key", None),
+            ("bücher.example", "proxy-the-key", None),
+        ]
+
+    @pytest.mark.parametrize("method", ["complete", "stream_turn"])
+    @pytest.mark.parametrize("retrying", [True, False], ids=["sdk-retries", "no-retry-copy"])
+    async def test_every_attempt_and_the_no_retry_copy_of_the_client_send_the_key_header(
+        self, anthropic_settings, monkeypatch, method, retrying
+    ):
+        """An SDK retry sends a new request, and the router's `rate_limit_retries(False)` sends through
+        `with_options(max_retries=0)`, a copy of the client: both go through the same HTTP client and its hook."""
+        import httpx2
+
+        from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+        from pincer.llm.base import rate_limit_attempts, rate_limit_retries
+
+        overloaded = lambda request: httpx2.Response(  # noqa: E731
+            500, headers={"retry-after-ms": "1"}, json={"type": "error", "error": {"type": "api_error", "message": "x"}}
+        )
+        seen = self._install(monkeypatch, [overloaded] if retrying else [])
+        provider = AnthropicCompatibleProvider(self._settings(anthropic_settings), "my-claude")
+        try:
+            with rate_limit_retries(retrying):
+                assert (rate_limit_attempts() > 1) is retrying  # precondition: the path under test is taken
+                if method == "complete":
+                    await provider.complete(_HI)
+                else:
+                    _ = [e async for e in provider.stream_turn(_HI)]
+        finally:
+            await provider.close()
+
+        assert len(seen) == (2 if retrying else 1)
+        assert [(r.headers.get("x-api-key"), r.headers.get("authorization")) for r in seen] == [
+            ("proxy-the-key", None)
+        ] * len(seen)
+
+    async def test_the_sdk_s_own_tracing_stays_off_with_the_setting_on(self, anthropic_settings, monkeypatch):
+        pytest.importorskip("opentelemetry.sdk.trace")
+        from opentelemetry.sdk.trace import TracerProvider
+
+        seen = self._install(monkeypatch)
+        with TracerProvider().get_tracer("test").start_as_current_span("outer") as span:
+            assert span.get_span_context().is_valid  # precondition: a recording span is current
+            await self._complete(self._settings(anthropic_settings))
+
+        assert len(seen) == 1
+        assert "traceparent" not in seen[0].headers
+
+
+def _answer(request: Any) -> Any:
+    import httpx2
+
+    return httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, content=sse.sse_body([sse.text("ok")], "end_turn")
     )

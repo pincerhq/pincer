@@ -2130,12 +2130,16 @@ class _RecordingSelector(ToolSelector):
         self.keeps = list(keeps)
         self.calls: list[tuple[str, list[str]]] = []
 
+    def applies(self, schemas: list[dict[str, Any]]) -> bool:
+        return True  # it trims whatever the registry holds
+
     async def select(
-        self, schemas: list[dict[str, Any]], query: str, recent_tool_names: Iterable[str] = ()
+        self, schemas: list[dict[str, Any]], query: str, recent_tool_names: Iterable[str] = (), kept: Any = ()
     ) -> list[dict[str, Any]]:
         self.calls.append((query, list(recent_tool_names)))
         keep = self.keeps[min(len(self.calls), len(self.keeps)) - 1]
-        return [s for s in schemas if s["name"] in keep]
+        tools = [s for s in schemas if s["name"] in keep]
+        return tools
 
 
 def _phone_and_google_registry(skill_text: str = "skill") -> ToolRegistry:

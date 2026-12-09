@@ -2,10 +2,11 @@
 Per-model request parameter rules.
 
 Newer models reject request params older ones accept (a 400, not a silent
-ignore), so the providers ask here before putting them on the wire. Both rules
+ignore), so the providers ask here before putting them on the wire. The rules
 are written so that a model released later lands on the restrictive side:
-dropping `temperature` from a model that would have taken it is harmless,
-sending it to one that rejects it fails the request.
+dropping a param from a model that would have taken it is harmless, sending it
+to one that rejects it fails the request. (The Anthropic wire has no
+temperature rule: it never sends one.)
 """
 
 from __future__ import annotations
@@ -47,13 +48,6 @@ class _OpenAIReasoningRule(NamedTuple):
 # dot ("anthropic/claude-opus-4.7"). The pre-4 naming
 # (claude-3-5-sonnet-20241022) puts the version first and does not match.
 _CLAUDE_MODEL_RE = re.compile(r"claude-([a-z]+)-(\d+)(?:[.-](\d{1,2})(?!\d))?")
-
-# Last (major, minor) of each family that still accepts `temperature`.
-_CLAUDE_LAST_SAMPLING_VERSION: dict[str, tuple[int, int]] = {
-    "opus": (4, 6),
-    "sonnet": (4, 6),
-    "haiku": (4, 5),
-}
 
 # OpenAI families that predate reasoning models and accept sampling params.
 _OPENAI_SAMPLING_PREFIXES = ("gpt-4", "gpt-3.5")
@@ -209,6 +203,14 @@ _CLAUDE_DISABLED_FORMS: dict[tuple[str, int, int], dict[str, str]] = {
     ("opus", 5, 0): {"type": "disabled"},
 }
 
+# The Claude models that take mid-conversation tool changes (`defer_loading` and `tool_addition`, the beta
+# `inline-tools-2026-09-15`): Sonnet 5.5, the one model measured live.
+# The documentation also names Opus 4.8, Opus 5 and 5.5, Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2 and
+# Haiku 5.5 (not Sonnet 5): documented, not measured, so not enabled. A rejection switches the feature off per
+# endpoint, which would turn it off for the measured model on that endpoint too. An allow-list, like
+# `thinking_is_bound`: a model released later is on the restrictive side.
+_TOOL_CHANGES_MODELS = frozenset({("sonnet", 5, 5)})
+
 
 def model_max_output_tokens(model: str) -> int | None:
     """The model's own limit on `max_tokens` (its synchronous output limit), or None when
@@ -230,23 +232,6 @@ def model_max_output_tokens(model: str) -> int | None:
     if bare.startswith("ft:"):
         bare = bare.removeprefix("ft:").split(":", 1)[0]
     return _OPENAI_MAX_OUTPUT_TOKENS.get(bare)
-
-
-def anthropic_accepts_sampling(model: str) -> bool:
-    """Whether `temperature` may be sent to this Anthropic-wire model.
-
-    Opus 4.7+, Sonnet 5+, Haiku 5+ and every later family (Fable, Mythos, …)
-    reject it. Names that don't follow the Claude naming scheme — the old
-    claude-3 ids, or whatever a compatible endpoint serves — keep it.
-    """
-    version = _claude_version(model)
-    if version is None:
-        return True
-    family, major, minor = version
-    last = _CLAUDE_LAST_SAMPLING_VERSION.get(family)
-    if last is None:
-        return False
-    return (major, minor) <= last
 
 
 def openai_is_reasoning_model(model: str) -> bool:
@@ -332,7 +317,6 @@ class ReasoningParams:
     """What to send: `fragment` is merged into the request kwargs as is."""
 
     fragment: dict[str, Any] = field(default_factory=dict)
-    drop_temperature: bool = False
     dropped: tuple[DroppedSetting, ...] = ()
 
 
@@ -366,7 +350,6 @@ def resolve_reasoning(
 
     fragment: dict[str, Any] = {}
     dropped: list[DroppedSetting] = []
-    drop_temperature = False
     sent_effort = _step_down(effort, rule.efforts) if effort else ""
     if effort and not sent_effort:
         dropped.append(DroppedSetting("reasoning_effort", effort, DropReason.UNSUPPORTED_BY_MODEL))
@@ -378,7 +361,6 @@ def resolve_reasoning(
     if thinking == "adaptive":
         if rule.adaptive:
             fragment["thinking"] = {"type": "adaptive"}
-            drop_temperature = anthropic_accepts_sampling(model)
         else:
             dropped.append(DroppedSetting("thinking", thinking, DropReason.UNSUPPORTED_BY_MODEL))
     elif thinking == "disabled" and rule.thinks_by_default:
@@ -389,7 +371,7 @@ def resolve_reasoning(
             dropped.append(DroppedSetting("thinking", thinking, DropReason.INVALID_COMBINATION))
         else:
             fragment["thinking"] = dict(disabled)
-    return ReasoningParams(fragment=fragment, drop_temperature=drop_temperature, dropped=tuple(dropped))
+    return ReasoningParams(fragment=fragment, dropped=tuple(dropped))
 
 
 def resolve_and_warn(
@@ -457,6 +439,19 @@ def thinking_is_bound(model: str, params: ReasoningParams) -> bool:
     if rule is None or not (rule.adaptive and rule.thinks_by_default):
         return False
     return model_thinks(ReasoningWire.ANTHROPIC, model, params) is True
+
+
+def endpoint_takes_temperature(model: str) -> bool:
+    """Whether a compatible Anthropic-wire endpoint serving `model` may be sent a `temperature`: a name outside
+    Claude's scheme (DeepSeek, Kimi, a LiteLLM route). Anything named Claude is not: the API version of the 2.x
+    SDK rejects it on every Claude model, and a gateway in front of one passes that 400 on."""
+    return _claude_version(model) is None and "claude" not in model.lower()
+
+
+def takes_tool_changes(model: str) -> bool:
+    """Whether a Claude model takes mid-conversation tool changes: the tools declared once, the ones a
+    conversation picks surfaced by messages after it. Sonnet 5.5 in any spelling of its id; no other model."""
+    return _claude_version(model) in _TOOL_CHANGES_MODELS
 
 
 def _resolve_openai(

@@ -158,6 +158,11 @@ class LLMMessage:
     # block before the user's words, saved with the session and replayed as it was; never shown
     # to people as history (the user's words are `content`).
     context: str = ""
+    # The tools surfaced with this message, by name: on a user message or a tool result, the tools the model was
+    # given from here on in deferred mode (a system-role `tool_addition` message after it, see `llm.anthropic_common`).
+    # Written on every wire whenever the tool selector applies, so a conversation that fails over keeps its record;
+    # a wire that does not defer ignores it. Saved with the session, never shown to people as history.
+    tool_additions: list[str] = field(default_factory=list)
     # The row the message is stored as, set by the session store when the message is saved or loaded;
     # None before. Not in `to_dict`, not compared. A message built to replace another in a history (a
     # tool-pair repair) takes it over, so it keeps that message's place instead of moving to the end.
@@ -186,6 +191,8 @@ class LLMMessage:
             d["images"] = [image.to_ref() for image in self.images if image.sha256]
         if self.context:
             d["context"] = self.context
+        if self.tool_additions:
+            d["tool_additions"] = list(self.tool_additions)
         if self.raw:
             d["raw"] = self.raw
         if self.wire:
@@ -221,6 +228,7 @@ class LLMMessage:
             raw=list(d.get("raw", [])),
             wire=d.get("wire", ""),
             context=d.get("context", ""),
+            tool_additions=list(d.get("tool_additions", [])),
         )
 
 
@@ -330,8 +338,26 @@ class StreamTurnEvent:
     response: LLMResponse | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ToolPlan:
+    """What a request needs to declare its tools once for the whole conversation (deferred mode), beside
+    the `tools` list it is sent as today: `registry` is every registered tool, in registry order, and `core`
+    the names declared normally (the default tools and the memory MCP server's); every other tool is declared
+    deferred. The conversation's list stays the `tools` argument, so a wire that does not defer (OpenAI, a
+    compatible endpoint, a model outside the allow-list) sends it as before."""
+
+    registry: list[dict[str, Any]]
+    core: frozenset[str]
+
+
 class BaseLLMProvider(ABC):
     """Abstract interface every LLM provider must implement."""
+
+    def defers_tools(self) -> bool:
+        """Whether a request to this provider (for its default model) declares every tool once and
+        surfaces the picks through addition messages, given a `ToolPlan`. False unless a provider says so; the
+        router answers for its primary."""
+        return False
 
     @abstractmethod
     async def complete(
@@ -345,11 +371,14 @@ class BaseLLMProvider(ABC):
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
+        tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
         """Send messages and get a complete response.
 
         ``pinned`` marks an internal structured call whose effort and thinking are fixed by
         Pincer, not the operator's: a value the model can't take is then logged at DEBUG only.
+        ``tool_plan`` asks a provider that defers tools (``defers_tools``) to declare the whole registry
+        once; every other provider sends ``tools`` and ignores it.
         """
         ...
 
@@ -363,6 +392,7 @@ class BaseLLMProvider(ABC):
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> AsyncIterator[StreamTurnEvent]:
         """Stream ONE turn: text tokens as they arrive, then the complete
         LLMResponse (with tool calls and usage) as the final event.
@@ -388,6 +418,7 @@ class BaseLLMProvider(ABC):
             system=system,
             reasoning_effort=reasoning_effort,
             thinking=thinking,
+            tool_plan=tool_plan,
         )
         if response.content:
             yield StreamTurnEvent(text=response.content)

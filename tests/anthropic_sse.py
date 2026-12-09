@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx2
 from anthropic import AsyncAnthropic
 
 from pincer.llm.anthropic_common import AnthropicCompatibleProvider
@@ -40,11 +40,12 @@ class StreamError:
 
 
 # One scripted response: streamed blocks + stop reason (+ usage), an HTTP error status, or an
-# exception the transport raises (e.g. httpx.ReadTimeout)
+# exception the transport raises (e.g. httpx2.ReadTimeout)
 Scripted = (
     tuple[list[dict[str, Any]], str]
     | tuple[list[dict[str, Any]], str, dict[str, Any]]
     | tuple[list[dict[str, Any]], str, dict[str, Any], dict[str, Any]]
+    | tuple[list[dict[str, Any]], str, dict[str, Any], dict[str, Any], dict[str, Any]]
     | int
     | Reject
     | StreamError
@@ -54,12 +55,37 @@ Scripted = (
 
 def serve_anthropic(
     provider: AnthropicCompatibleProvider,
-    handle: Callable[[httpx.Request], Awaitable[httpx.Response] | httpx.Response] | httpx.MockTransport,
+    handle: Callable[[httpx2.Request], Awaitable[httpx2.Response] | httpx2.Response] | httpx2.MockTransport,
 ) -> None:
     """Send ``provider``'s requests to ``handle`` from now on: a new SDK client over a mock
     transport. The provider's previous client is not closed: close it first if it was used."""
-    transport = handle if isinstance(handle, httpx.MockTransport) else httpx.MockTransport(handle)
-    provider._set_client(AsyncAnthropic(api_key="sk-ant-test", http_client=httpx.AsyncClient(transport=transport)))
+    transport = handle if isinstance(handle, httpx2.MockTransport) else httpx2.MockTransport(handle)
+    provider._set_client(AsyncAnthropic(api_key="sk-ant-test", http_client=httpx2.AsyncClient(transport=transport)))
+
+
+def marker_lifetimes(request: dict[str, Any]) -> list[int]:
+    """The lifetime in seconds of every cache breakpoint of a request body, in the order the API renders it: the
+    tools, the system prompt, the messages, then the top-level automatic breakpoint (placed after the last
+    message). A breakpoint that names no `ttl` is the 5-minute kind."""
+
+    def seconds(marker: dict[str, Any]) -> int:
+        return 3600 if marker.get("ttl") == "1h" else 300
+
+    def marked(blocks: Any) -> list[int]:
+        found: list[int] = []
+        for block in blocks if isinstance(blocks, list) else []:
+            if isinstance(block, dict):
+                if "cache_control" in block:
+                    found.append(seconds(block["cache_control"]))
+                found.extend(marked(block.get("content")))
+        return found
+
+    found = marked(request.get("tools")) + marked(request.get("system"))
+    for message in request.get("messages", []):
+        found.extend(marked(message.get("content")))
+    if "cache_control" in request:
+        found.append(seconds(request["cache_control"]))
+    return found
 
 
 def thinking(text: str, signature: str) -> dict[str, Any]:
@@ -111,10 +137,12 @@ def sse_body(
     model: str = "claude-x",
     usage: dict[str, Any] | None = None,
     message: dict[str, Any] | None = None,
+    delta: dict[str, Any] | None = None,
 ) -> bytes:
     """One streamed Messages response holding `blocks`, in order; `usage` adds to the start usage
     (e.g. ``cache_read_input_tokens``, ``iterations``), `message` adds fields to the message (e.g.
-    ``input_transformations``)."""
+    ``input_transformations``), `delta` adds fields to the closing ``message_delta`` event (which the API
+    may carry ``input_transformations`` on, too)."""
     events: list[dict[str, Any]] = [
         {
             "type": "message_start",
@@ -138,6 +166,7 @@ def sse_body(
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": None},
             "usage": {"output_tokens": (usage or {}).get("output_tokens", 5)},
+            **(delta or {}),
         }
     )
     events.append({"type": "message_stop"})
@@ -155,8 +184,8 @@ class ScriptedAnthropic:
         self._responses = list(responses)
         self.requests: list[dict[str, Any]] = []
         self.raw_requests: list[str] = []
-        self.headers: list[httpx.Headers] = []  # each request's headers
-        self.urls: list[httpx.URL] = []  # each request's URL
+        self.headers: list[httpx2.Headers] = []  # each request's headers
+        self.urls: list[httpx2.URL] = []  # each request's URL
         # Request number (1-based) -> event: that request's response is held back until the event is set
         self.gates: dict[int, asyncio.Event] = {}
         self.provider = AnthropicCompatibleProvider(settings, provider)
@@ -169,7 +198,7 @@ class ScriptedAnthropic:
     async def __aexit__(self, *exc: object) -> None:
         await self.provider.close()
 
-    async def _serve(self, request: httpx.Request) -> httpx.Response:
+    async def _serve(self, request: httpx2.Request) -> httpx2.Response:
         """`_handle`, then hold the response back while the request has a gate that is not set."""
         response = self._handle(request)
         gate = self.gates.get(len(self.requests))
@@ -177,7 +206,7 @@ class ScriptedAnthropic:
             await gate.wait()
         return response
 
-    def _handle(self, request: httpx.Request) -> httpx.Response:
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
         self.raw_requests.append(request.content.decode())
         self.headers.append(request.headers)
         self.urls.append(request.url)
@@ -191,20 +220,21 @@ class ScriptedAnthropic:
             start = sse_body([], "end_turn").split(b"\n\n", 1)[0] + b"\n\n"  # message_start only
             error = {"type": "error", "error": {"type": scripted.type, "message": scripted.message}}
             body = start + f"event: error\ndata: {json.dumps(error)}\n\n".encode()
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body)
         if isinstance(scripted, Reject):
             error = {"type": "error", "error": {"type": "invalid_request_error", "message": scripted.message}}
-            return httpx.Response(scripted.status, json=error)
+            return httpx2.Response(scripted.status, json=error)
         if isinstance(scripted, int):  # an HTTP error status (4xx is not retried by the SDK, except 429)
             error = {"type": "error", "error": {"type": "invalid_request_error", "message": "scripted failure"}}
             # A 429 asks for no wait: the SDK's own retries take 1 ms, the provider's retry 0 s
             headers = {"retry-after-ms": "1", "retry-after": "0"} if scripted == 429 else None
-            return httpx.Response(scripted, json=error, headers=headers)
+            return httpx2.Response(scripted, json=error, headers=headers)
         blocks, stop_reason, *extras = scripted
         body = sse_body(
             blocks,
             stop_reason,
             usage=extras[0] if extras else None,
             message=extras[1] if len(extras) > 1 else None,
+            delta=extras[2] if len(extras) > 2 else None,
         )
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body)

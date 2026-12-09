@@ -219,12 +219,15 @@ class MCPClientManager:
         return statuses
 
     def tool_names(self, server_name: str) -> list[str]:
-        """Registry names of the LLM-visible tools a connected server registered ([] otherwise)."""
+        """Registry names of the LLM-visible tools a server registered ([] when it registered none). They stay
+        registered while the server is down, until a reconnect replaces them, so they stay named too."""
         bridge = self._bridges.get(server_name)
+        return [] if bridge is None else bridge.registered_names
+
+    def has_tool(self, server_name: str, tool_name: str) -> bool:
+        """Whether a connected server offers a tool by its own name, LLM-visible or not (False otherwise)."""
         session = self._sessions.get(server_name)
-        if bridge is None or session is None or not session.connected:
-            return []
-        return bridge.registered_names
+        return session is not None and session.connected and any(t.name == tool_name for t in session.tools)
 
     def total_tool_count(self) -> int:
         """Total MCP tools currently registered."""
@@ -275,14 +278,12 @@ class MCPClientManager:
                 new_session = self._new_session(srv_config)
                 await new_session.connect()
 
-                # Deregister old tools, register new ones
+                # Swap the registered tools with no await between removing the old and adding the new, so a turn
+                # that starts meanwhile never sees the server's tools missing (the core set, and with it the
+                # declared tools, would change and change back)
                 if name in self._bridges:
                     self._bridges[name].deregister_tools()
-
                 self._sessions[name] = new_session
-                # Close the replaced connection; it may still hold a transport open.
-                with contextlib.suppress(Exception):
-                    await session.disconnect()
                 bridge = MCPToolBridge(
                     session=new_session,
                     tool_registry=self.tool_registry,
@@ -294,6 +295,9 @@ class MCPClientManager:
                 )
                 bridge.register_tools()
                 self._bridges[name] = bridge
+                # Close the replaced connection; it may still hold a transport open.
+                with contextlib.suppress(Exception):
+                    await session.disconnect()
 
                 await self._audit.log_reconnect(name, attempt=attempt, success=True)
                 logger.info("MCP '%s' reconnected (attempt %d)", name, attempt)

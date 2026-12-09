@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -165,6 +166,54 @@ async def test_reconnect_closes_the_replaced_session() -> None:
     assert first.closed is True
     assert (await manager.get_session("srv")).connected is True
     await manager.stop()
+
+
+async def test_the_memory_tools_stay_registered_while_a_reconnect_closes_the_replaced_session() -> None:
+    """A turn that starts while the old connection is being closed must still find the memory server's tools in the
+    registry: a core set without them changes the declared tools (a cache write) and changes back a moment later."""
+    from pincer.config import Settings
+    from pincer.tools.selection import ToolSelector
+
+    manager = _make_manager(_make_config("memsrv"))
+    settings = Settings(telegram_bot_token="123456:TEST", memory_mcp_server="memsrv", tool_selection_default=[])  # type: ignore[arg-type]
+    selector = ToolSelector(manager, settings)
+    seen_cores: list[list[str]] = []
+
+    def _session() -> MagicMock:
+        session = MagicMock()
+        session.name = "memsrv"
+        session.config = manager.config.servers[0]
+        session.tools = [_FakeMCPTool("store")]
+        session.connected = True
+        session.connect = AsyncMock()
+        return session
+
+    old, new = _session(), _session()
+
+    async def _disconnect_old() -> None:
+        await asyncio.sleep(0)  # a real transport close yields: a turn can start here
+        seen_cores.append(selector.core(manager.tool_registry.get_schemas()))
+
+    old.disconnect = _disconnect_old
+    new.disconnect = AsyncMock()
+    sessions = iter([old, new])
+    with patch("pincer.mcp.manager.MCPClientSession", side_effect=lambda *_a, **_k: next(sessions)):
+        await manager.start()
+        assert selector.core(manager.tool_registry.get_schemas()) == ["memsrv__store"]  # precondition
+        await manager._reconnect("memsrv")
+
+    assert seen_cores == [["memsrv__store"]]  # the window was reached, and the tool was there
+    assert selector.core(manager.tool_registry.get_schemas()) == ["memsrv__store"]  # and after the swap
+    await manager.stop()
+
+
+@dataclass
+class _FakeMCPTool:
+    name: str
+    description: str = "A test tool"
+    input_schema: dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
+    annotations: Any = None
+    meta: dict[str, Any] | None = None
 
 
 # ── Stop / cleanup ────────────────────────────────────────────────────────────
@@ -614,9 +663,11 @@ async def test_reconnect_applies_notification_handler_to_new_session() -> None:
     new_session.set_notification_handler.assert_called_once_with(handler)
 
 
-def test_tool_names_returns_connected_servers_bridge_names() -> None:
+def test_tool_names_returns_the_registered_names_of_a_server_while_it_reconnects() -> None:
+    """The tools stay in the registry until a reconnect replaces them, so they stay named: the selector's core set
+    (declared tools, byte-identical across requests) must not lose them for the length of an outage."""
     manager = _make_manager(_make_config("srv"))
-    assert manager.tool_names("srv") == []
+    assert manager.tool_names("srv") == []  # never connected: nothing registered
 
     session = MagicMock(connected=True)
     bridge = MagicMock(registered_names=["srv__memory_store", "srv__memory_search"])
@@ -624,8 +675,28 @@ def test_tool_names_returns_connected_servers_bridge_names() -> None:
     manager._bridges["srv"] = bridge
     assert manager.tool_names("srv") == ["srv__memory_store", "srv__memory_search"]
 
-    session.connected = False
+    session.connected = False  # dropped: the registry still holds them
+    assert manager.tool_names("srv") == ["srv__memory_store", "srv__memory_search"]
+
+    bridge.registered_names = []  # deregistered (a reconnect replacing them, or a disabled server)
     assert manager.tool_names("srv") == []
+
+
+def test_has_tool_is_true_only_for_a_connected_server_that_offers_it() -> None:
+    from types import SimpleNamespace
+
+    manager = _make_manager(_make_config("srv"))
+    assert manager.has_tool("srv", "tool_index_search") is False  # no session yet
+
+    session = MagicMock(connected=True, tools=[SimpleNamespace(name="memory_store")])
+    manager._sessions["srv"] = session
+    assert manager.has_tool("srv", "tool_index_search") is False  # connected, but an older image without the index
+
+    session.tools = [SimpleNamespace(name="memory_store"), SimpleNamespace(name="tool_index_search")]
+    assert manager.has_tool("srv", "tool_index_search") is True
+
+    session.connected = False
+    assert manager.has_tool("srv", "tool_index_search") is False
 
 
 async def test_tool_counts_skip_internal_tools() -> None:

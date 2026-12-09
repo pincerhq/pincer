@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 from anthropic_sse import ScriptedAnthropic, serve_anthropic, text, thinking, tool_use
+from openai import AsyncOpenAI
 from openai_wire import serve_openai
 
 from pincer.config import Settings
@@ -39,6 +41,9 @@ def _guard_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fakes go through MockTransport; any real transport is a bug in the test or the script."""
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _no_network)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _no_network)
+    # Both SDKs send through httpx2, which the two lines above do not reach
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", _no_network)
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", _no_network)
 
 
 async def test_the_network_guard_is_live():
@@ -46,6 +51,23 @@ async def test_the_network_guard_is_live():
     async with httpx.AsyncClient() as client:
         with pytest.raises(NetworkUsed):
             await client.get("https://smoke-guard.invalid/")  # .invalid never resolves, even unguarded
+
+
+async def test_the_network_guard_covers_the_http_layer_the_anthropic_sdk_uses():
+    # control: the SDK sends through httpx2, which the httpx patches do not reach; this must raise too
+    async with httpx2.AsyncClient() as client:
+        with pytest.raises(NetworkUsed):
+            await client.get("https://smoke-guard.invalid/")
+
+
+async def test_the_network_guard_covers_the_http_layer_the_openai_sdk_uses():
+    # control: the OpenAI SDK's default client sends through httpx2 too (the old guard let it reach the DNS)
+    client = AsyncOpenAI(api_key="sk-test", base_url="https://smoke-guard.invalid/v1", max_retries=0)
+    try:
+        with pytest.raises(NetworkUsed):
+            await client.chat.completions.create(model="gpt-5.2", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await client.close()
 
 
 @pytest.fixture(scope="module")
@@ -93,12 +115,12 @@ class ScriptedOpenAI:
         self.provider = OpenAICompatibleProvider(settings.model_copy(update={field: model}), name)
         serve_openai(self.provider, self._handle)
 
-    def _handle(self, request: httpx.Request) -> httpx.Response:
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(json.loads(request.content))
         scripted = self._responses.pop(0)
         if isinstance(scripted, int):
-            return httpx.Response(scripted, json={"error": {"message": "scripted failure", "type": "invalid"}})
-        return httpx.Response(200, json=_COMPLETION)
+            return httpx2.Response(scripted, json={"error": {"message": "scripted failure", "type": "invalid"}})
+        return httpx2.Response(200, json=_COMPLETION)
 
 
 class FakeBuild:
@@ -115,21 +137,30 @@ class FakeBuild:
         if provider in ("openai", settings.openai_compatible_provider):
             openai_fake = ScriptedOpenAI(settings, provider, model, self._scripts.get(key, []))
             self.fakes[key] = openai_fake
-            serve_openai(openai_fake.provider, self._ordered(openai_fake))
+            serve_openai(openai_fake.provider, self._ordered_openai(openai_fake))
             return openai_fake.provider
         fake = ScriptedAnthropic(settings, self._scripts.get(key, []))
-        serve_anthropic(fake.provider, self._ordered(fake))
+        serve_anthropic(fake.provider, self._ordered_anthropic(fake))
         self.fakes[key] = fake
         return fake.provider
 
-    def _ordered(self, fake: ScriptedAnthropic | ScriptedOpenAI) -> httpx.MockTransport:
-        def handle(request: httpx.Request) -> httpx.Response:
+    def _ordered_openai(self, fake: ScriptedOpenAI) -> httpx2.MockTransport:
+        def handle(request: httpx2.Request) -> httpx2.Response:
             try:
                 return fake._handle(request)
             finally:
                 self.order.append(fake.requests[-1])
 
-        return httpx.MockTransport(handle)
+        return httpx2.MockTransport(handle)
+
+    def _ordered_anthropic(self, fake: ScriptedAnthropic) -> httpx2.MockTransport:
+        def handle(request: httpx2.Request) -> httpx2.Response:
+            try:
+                return fake._handle(request)
+            finally:
+                self.order.append(fake.requests[-1])
+
+        return httpx2.MockTransport(handle)
 
     def requests(self, key: str = _VOICE) -> list[dict[str, Any]]:
         return self.fakes[key].requests
@@ -272,6 +303,26 @@ def test_edited_history_rejected_with_400_passes(smoke, capsys):
     assert _assistant_blocks(edited)[0] == _assistant_blocks(control)[0]  # the thinking is unchanged
 
 
+def test_the_edited_history_request_asks_the_api_to_refuse_it_and_every_other_request_keeps_drop_block(smoke, capsys):
+    """Pincer's default drop_block binding makes the API drop a block that no longer fits and accept the request, so
+    the check asks for "error" itself, for its edited request only: its first request and control are Pincer's."""
+    code, build = _run(smoke, ["--check", "edited-history"], {_VOICE: [_STEP1, _ANSWER, _STEP1, 400]})
+
+    assert code == 0, capsys.readouterr().out
+    modes = [r["thinking"]["block_binding"]["prefix_mismatch_behavior"] for r in build.requests()]
+    assert modes == ["drop_block", "drop_block", "drop_block", "error"]  # step 1, the control's two steps, the edit
+
+
+def test_the_strict_binding_of_the_edited_history_check_does_not_outlive_it(smoke, capsys):
+    code, build = _run(smoke, ["--check", "edited-history", "--check", "changed-tools-continuation"], {
+        _VOICE: [_STEP1, _ANSWER, _STEP1, 400, _STEP1, _ANSWER]
+    })  # fmt: skip
+
+    assert code == 0, capsys.readouterr().out
+    after = build.requests()[-1]  # a later check on the same provider
+    assert after["thinking"]["block_binding"]["prefix_mismatch_behavior"] == "drop_block"
+
+
 def test_edited_history_accepted_fails(smoke, capsys):
     code, _ = _run(smoke, ["--check", "edited-history"], {_VOICE: [_STEP1, _ANSWER, _STEP1, _ANSWER]})
 
@@ -355,7 +406,8 @@ def test_cache_reads_reported_for_two_turns_with_the_thinking_kept(smoke, capsys
     assert len(requests) == 3
     for body in requests:
         assert len(body["tools"]) == 2
-        assert body["tools"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}  # production's breakpoints
+        # production's breakpoints, the 5-minute kind by default
+        assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
         assert body["cache_control"] == {"type": "ephemeral"}
 
     def thinking_count(body: dict[str, Any]) -> int:
@@ -505,6 +557,8 @@ def _never_build(*args: Any) -> Any:
 def test_dry_run_lists_every_request_and_sends_nothing(smoke, capsys, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", _no_network)
     monkeypatch.setattr(httpx.Client, "send", _no_network)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", _no_network)
+    monkeypatch.setattr(httpx2.Client, "send", _no_network)
 
     code = smoke.main(["--dry-run"], settings=_azure_settings(), build=_never_build)
 
@@ -540,7 +594,8 @@ def _as_planned(body: dict[str, Any]) -> tuple[Any, ...]:
     return body["model"], max_tokens, effort, body.get("thinking", {}).get("type", "-"), replays
 
 
-async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys):
+async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys, monkeypatch):
+    monkeypatch.setattr(smoke, "OPENAI_CACHE_WAIT_S", 0.0)  # the cache check pauses before asking again
     switch, basic = "anthropic:claude-sonnet-5-5", "anthropic:claude-opus-5-5"
     cut = ([thinking("long", _SIG), text("Kyiv has")], "max_tokens")
     pong = ([text("pong")], "end_turn")
@@ -549,8 +604,8 @@ async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys):
         _VOICE: [pong, pong, _STEP1, _ANSWER, _STEP1, 400, _STEP1, 400, _STEP1, _ANSWER, _STEP1]
         + [_STEP1, _ANSWER, _ANSWER, cut],
         switch: [_ANSWER],
-        _MINI: ["ok", "ok", "ok", 400],
-        _UNRECOGNISED: ["ok"],
+        _MINI: ["ok", "ok", "ok", 400, "ok", "ok", "ok"],  # the last three: the cache check (no cached tokens)
+        _UNRECOGNISED: ["ok", "ok", "ok", "ok"],
     }
     settings = _settings(**_foundry_openai())
     kwargs: dict[str, Any] = {
@@ -564,7 +619,7 @@ async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys):
     failures = await smoke.run(settings, [("anthropic", "claude-opus-5-5")], build=build, **kwargs)
 
     assert failures == 0, capsys.readouterr().out
-    assert len(planned) == len(build.order) == 4 + 16 + 4 + 1
+    assert len(planned) == len(build.order) == 4 + 16 + 4 + 1 + 3 + 3  # + the cache check on each OpenAI model
 
     def sent(value: str) -> str:  # a dropped setting is absent from the body
         return "-" if value.startswith("dropped(") else value
@@ -572,7 +627,9 @@ async def test_dry_run_plan_is_exactly_what_a_live_run_sends(smoke, capsys):
     assert [(p.model, p.max_tokens, sent(p.effort), sent(p.thinking), p.replays_thinking) for p in planned] == [
         _as_planned(body) for body in build.order
     ]
-    assert [p.effort for p in planned if p.model == "voice-fast"] == ["dropped(unrecognised model)"]
+    assert [p.effort for p in planned if p.model == "voice-fast" and "cache" not in p.check] == [
+        "dropped(unrecognised model)"
+    ]
 
 
 def _many_models(n: int) -> list[str]:
@@ -687,15 +744,16 @@ def test_dry_run_of_the_live_gate_command(smoke, capsys):
     assert not [line for line in lines if line.startswith("anthropic:")]
     assert sum(line.startswith(f"{_AZURE} check=") for line in lines) == 4 + 15
     assert sum(line.startswith("azure:claude-sonnet-5-5 check=model-switch") for line in lines) == 1
-    assert sum(line.startswith(f"{_MINI} check=openai-") for line in lines) == 4
+    assert sum(line.startswith(f"{_MINI} check=openai-") for line in lines) == 4 + 3  # + the cache check's three
     # gpt-6.1-terra is recognised (issue #357): the four table checks, no unrecognised one
     assert [line.split(" thinking=")[0] for line in lines if line.startswith(f"{_TERRA} check=")] == [
         f"{_TERRA} check=openai-effort-low max_tokens=512 effort=low",
         f"{_TERRA} check=openai-disabled max_tokens=512 effort=none",
         f"{_TERRA} check=openai-xhigh max_tokens=512 effort=xhigh",
         f"{_TERRA} check=openai-minimal max_tokens=512 effort=minimal",
+        *[f"{_TERRA} check=openai-cache-key-order max_tokens=512 effort=-"] * 3,
     ]
-    assert "28 requests, largest max_tokens 1024" in out
+    assert "34 requests, largest max_tokens 1024" in out
 
 
 def test_openai_disabled_skips_a_model_that_cannot_turn_reasoning_off(smoke, capsys):

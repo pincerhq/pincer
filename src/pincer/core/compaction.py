@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from pincer.config import Settings
     from pincer.config.llm import ReasoningEffort, ThinkingMode
     from pincer.core.session import Session, SessionManager
-    from pincer.llm.base import BaseLLMProvider, LLMResponse
+    from pincer.llm.base import BaseLLMProvider, LLMResponse, ToolPlan
     from pincer.llm.cost_tracker import CostTracker
     from pincer.llm.router import LLMRouter
     from pincer.memory.base import BaseMemoryBackend
@@ -162,7 +162,8 @@ def _sizes(messages: list[LLMMessage], wire: str | None) -> list[int]:
 class SentRequest:
     """How a turn's last LLM request was made, for a server compaction to repeat it: the
     provider that served it, the model it asked for, its system prompt and tools, and the
-    per-call reasoning settings (voice sets its own)."""
+    per-call reasoning settings (voice sets its own). `tool_plan` is the turn's plan when it declared its tools
+    deferred: the compaction repeats it, so its tools, system prompt and additions are the turn's."""
 
     provider: str
     model: str
@@ -170,6 +171,7 @@ class SentRequest:
     tools: list[dict[str, Any]] | None
     reasoning_effort: ReasoningEffort | None = None
     thinking: ThinkingMode | None = None
+    tool_plan: ToolPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -508,6 +510,7 @@ class Compactor:
                 system=request.system,
                 reasoning_effort=request.reasoning_effort,
                 thinking=request.thinking,
+                tool_plan=request.tool_plan,
             ),
         )
         if response is None:

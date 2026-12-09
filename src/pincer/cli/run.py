@@ -348,7 +348,7 @@ async def _build_core(settings: Settings) -> CoreComponents:
     memory_store: BaseMemoryBackend | None = None
 
     # Create LLM provider (primary + optional random failover)
-    from pincer.llm.router import LLMRouter
+    from pincer.llm.router import LLMRouter, openai_wire_reachable
 
     llm_router = LLMRouter()
     llm = llm_router.get_llm()
@@ -777,8 +777,12 @@ async def _build_core(settings: Settings) -> CoreComponents:
     if settings.tool_selection_enabled:
         from pincer.tools.selection import ToolSelector
 
-        # The index warm-up (start_sync) runs once the caller has registered every tool.
-        agent.tool_selector = ToolSelector(mcp_manager, settings)
+        # Without the memory MCP server connected there is no ranking, and a selector would only cut the registry
+        # at the cap in registry order: that is for a wire that rejects more tools, not for an Anthropic-only
+        # deployment, which keeps sending every tool. The selector asks per turn, so a server that is down at
+        # boot and comes up later is picked up. The index warm-up (start_sync) runs once the caller has
+        # registered every tool.
+        agent.tool_selector = ToolSelector(mcp_manager, settings, unranked_ok=openai_wire_reachable(settings))
 
     return CoreComponents(
         session_mgr=session_mgr,

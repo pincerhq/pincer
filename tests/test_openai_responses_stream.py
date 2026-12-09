@@ -8,6 +8,7 @@ scripted server-sent events.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -348,4 +349,5 @@ async def test_an_unlisted_endpoint_streams_the_chat_completions_body_it_always_
     path, body = await golden_chat_request(settings, scenario, stream=True)
 
     assert path == "/v1/chat/completions"
-    assert body == (FIXTURES / f"openai_chat_stream_body_15aa37f_{scenario}.json").read_text()
+    # Parsed, not byte for byte: the 3.x SDK writes `model` and `stream` first, the values are as captured
+    assert json.loads(body) == json.loads((FIXTURES / f"openai_chat_stream_body_15aa37f_{scenario}.json").read_text())

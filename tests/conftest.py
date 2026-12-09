@@ -51,6 +51,29 @@ from pincer.tools.registry import ToolRegistry
 
 
 @pytest.fixture(autouse=True)
+def _openai_clients_use_httpx2(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fake transport handed to an OpenAI client must be an `httpx2` one.
+
+    The SDK's 3.x line still takes a legacy `httpx` client at runtime whenever `httpx` is imported (Pincer
+    always imports it), so a fake left on `httpx` keeps passing and proves nothing about the real HTTP
+    layer. The SDK's types forbid it; the tests are not type-checked, so this refuses it at run time.
+    Tests that replace the `AsyncOpenAI` class itself never reach this constructor.
+    """
+    import httpx2
+    import openai
+
+    construct = openai.AsyncOpenAI.__init__
+
+    def checked(self: openai.AsyncOpenAI, *args: Any, **kwargs: Any) -> None:
+        client = kwargs.get("http_client")
+        if client is not None and not isinstance(client, httpx2.AsyncClient):
+            raise TypeError(f"an OpenAI client's http_client must be an httpx2 client, got {type(client)}")
+        construct(self, *args, **kwargs)
+
+    monkeypatch.setattr(openai.AsyncOpenAI, "__init__", checked)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unit tests must not read the developer's project .env file.
 
@@ -635,6 +658,7 @@ def mock_llm() -> AsyncMock:
         stop_reason="end_turn",
     )
     llm.close.return_value = None
+    llm.defers_tools.return_value = False  # a plain provider: its tools are the list
 
     async def stream_turn(*args: Any, **kwargs: Any) -> AsyncIterator[StreamTurnEvent]:
         # A spec'd mock's stream_turn iterates empty, and a stream that ends without a final response is an error

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from pincer.config import Settings
     from pincer.config.llm import ReasoningEffort, ThinkingMode
+    from pincer.llm.base import ToolPlan
 
     # (provider name, model hint) → the provider, or why it can't be built
     BuildFn = Callable[[str, str], BaseLLMProvider | str]
@@ -68,6 +69,11 @@ def known_provider_names(settings: Settings) -> set[str]:
 def is_openai_wire(settings: Settings, name: str) -> bool:
     """True when `name` resolves to an OpenAI-wire provider."""
     return name == "openai" or (bool(name) and name == settings.openai_compatible_provider)
+
+
+def openai_wire_reachable(settings: Settings) -> bool:
+    """Whether the default or a failover provider is OpenAI-wire, i.e. capped at 128 tools."""
+    return any(is_openai_wire(settings, name) for name in (settings.default_provider, *settings.fallback_providers))
 
 
 def summary_target(settings: Settings) -> tuple[str, str]:
@@ -236,6 +242,7 @@ class _TurnArgs(TypedDict):
     system: str | None
     reasoning_effort: ReasoningEffort | None
     thinking: ThinkingMode | None
+    tool_plan: ToolPlan | None
 
 
 class LLMRouter(BaseLLMProvider):
@@ -386,6 +393,13 @@ class LLMRouter(BaseLLMProvider):
 
     # ── BaseLLMProvider ──────────────────────────────────
 
+    def defers_tools(self) -> bool:
+        """Whether the primary takes its tools deferred. The agent asks before it knows which provider will
+        serve a request; every request also carries the conversation's list, so a failover to a provider that
+        does not defer sends that list."""
+        primary, _ = self._primary_and_failovers()
+        return primary.defers_tools()
+
     async def complete(
         self,
         messages: list[LLMMessage],
@@ -397,6 +411,7 @@ class LLMRouter(BaseLLMProvider):
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
         pinned: bool = False,
+        tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
         """Providers in the order of ``_first_tries`` until one answers, as in ``stream_turn``:
         each raises a 429 at once. Then the primary again, with its retry, when its first
@@ -409,6 +424,7 @@ class LLMRouter(BaseLLMProvider):
             system=system,
             reasoning_effort=reasoning_effort,
             thinking=thinking,
+            tool_plan=tool_plan,
         )
         primary, first_tries = self._first_tries()
         primary_err: LLMError | None = None
@@ -436,6 +452,7 @@ class LLMRouter(BaseLLMProvider):
         system: str | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> AsyncIterator[StreamTurnEvent]:
         """Failover discipline: providers are tried in the order of ``_first_tries``
         until one produces its first event; a mid-stream failure propagates.
@@ -454,6 +471,7 @@ class LLMRouter(BaseLLMProvider):
             system=system,
             reasoning_effort=reasoning_effort,
             thinking=thinking,
+            tool_plan=tool_plan,
         )
         primary, first_tries = self._first_tries()
         primary_err: LLMError | None = None
