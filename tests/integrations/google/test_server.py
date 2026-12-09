@@ -215,3 +215,22 @@ async def test_build_server_skips_a_tool_whose_schema_cannot_be_served(monkeypat
     assert [t.name for t in await server.list_tools()] == ["google__fake_echo"]
     assert "skipping tool 'google__broken'" in caplog.text
     assert "1 of 2 tools registered" in caplog.text
+
+
+async def test_every_docs_and_drive_tool_brings_the_tools_that_find_and_read_a_document(mock_factory):
+    """Issue #490: tool selection may pick google__create_doc alone; its companions bring the tools that work on
+    a document that already exists (and find it on Drive), and every companion is a registered tool."""
+    from pincer.integrations.google import COMPANION_TOOLS
+
+    registry = ToolRegistry()
+    register_all_tools(registry, mock_factory)
+    companions = registry.companions()
+    registered = set(registry.list_tools())
+
+    assert {"google__get_doc_content", "google__replace_text", "google__search_drive_files"} <= set(
+        companions["google__create_doc"]
+    )
+    assert "google__search_drive_files" in companions["google__share_file"]
+    assert "google__send_message" not in companions  # services without core tools have none
+    for core in COMPANION_TOOLS.values():
+        assert set(core) <= registered

@@ -2369,6 +2369,136 @@ async def test_failed_skill_load_keeps_the_turns_tools(settings, mock_llm, sessi
     assert second.kwargs["system"] == first.kwargs["system"]
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["handle_message", "handle_message_stream"])
+async def test_tools_find_tools_reports_are_sent_from_the_next_step(
+    settings, mock_llm, session_manager, cost_tracker, streaming
+):
+    """Issue #490: the model calls find_tools for a tool it was not sent; the reported tools go to the selector
+    as head tools (ahead of the recent ones), so the next step has them whatever the ranking."""
+    from pincer.tools.builtin.find_tools import register_find_tools
+
+    registry = _phone_and_google_registry()
+    selector = _RecordingSelector(settings, {"whoami", "find_tools"}, {"find_tools", "google__search_drive_files"})
+
+    async def search(schemas, query):  # what the index would rank
+        return ["google__search_drive_files"]
+
+    selector.search = search  # type: ignore[method-assign]
+    register_find_tools(registry, selector)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry)
+    agent.tool_selector = selector
+    mock_llm.complete.side_effect = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCall(id="tc1", name="find_tools", arguments={"query": "search Google Drive"})],
+            model="test",
+            input_tokens=10,
+            output_tokens=5,
+            stop_reason="tool_use",
+        ),
+        LLMResponse(content="done", model="test", input_tokens=10, output_tokens=5, stop_reason="end_turn"),
+    ]
+
+    if streaming:
+        mock_llm.stream_turn = _steps_from(mock_llm.complete)
+        async for _chunk in agent.handle_message_stream(user_id="user1", channel="test", text="Open my doc"):
+            pass
+    else:
+        await agent.handle_message("user1", "test", "Open my doc")
+
+    assert len(selector.calls) == 2
+    assert selector.calls[1][1][:2] == ["google__search_drive_files", "find_tools"]  # found, then recent
+    first, second = mock_llm.complete.call_args_list
+    assert "google__search_drive_files" not in _tool_names(first)
+    assert "google__search_drive_files" in _tool_names(second)
+
+
+async def test_a_find_tools_error_keeps_the_turns_tools(settings, mock_llm, session_manager, cost_tracker):
+    from pincer.tools.builtin.find_tools import register_find_tools
+
+    registry = _phone_and_google_registry()
+    selector = _RecordingSelector(settings, {"whoami", "find_tools"})
+    register_find_tools(registry, selector)  # no memory server: the search fails
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry)
+    agent.tool_selector = selector
+    mock_llm.complete.side_effect = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCall(id="tc1", name="find_tools", arguments={"query": "search Google Drive"})],
+            model="test",
+            input_tokens=10,
+            output_tokens=5,
+            stop_reason="tool_use",
+        ),
+        LLMResponse(content="done", model="test", input_tokens=10, output_tokens=5, stop_reason="end_turn"),
+    ]
+
+    await agent.handle_message("user1", "test", "Open my doc")
+
+    assert len(selector.calls) == 1  # nothing found, no re-selection
+    first, second = mock_llm.complete.call_args_list
+    assert _tool_names(second) == _tool_names(first)
+
+
+def _find_tools_then_answer() -> list[LLMResponse]:
+    return [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCall(id="tc1", name="find_tools", arguments={"query": "search Google Drive"})],
+            model="test",
+            input_tokens=10,
+            output_tokens=5,
+            stop_reason="tool_use",
+        ),
+        LLMResponse(content="done", model="test", input_tokens=10, output_tokens=5, stop_reason="end_turn"),
+    ]
+
+
+async def test_run_headless_find_tools_reports_and_sends_only_allowed_tools(
+    settings, mock_llm, session_manager, cost_tracker
+):
+    """A scheduled run limited to allowed_tools: find_tools searches only those (so what it reports is sent),
+    and the reselection sends them from the next step."""
+    from pincer.tools.builtin.find_tools import register_find_tools
+
+    registry = _phone_and_google_registry()
+    selector = _RecordingSelector(settings, {"find_tools"}, {"find_tools", "google__search_drive_files"})
+    searched: list[set[str]] = []
+
+    async def search(schemas, query):
+        searched.append({s["name"] for s in schemas})
+        return [s["name"] for s in schemas if s["name"].startswith("google__")]
+
+    selector.search = search  # type: ignore[method-assign]
+    register_find_tools(registry, selector)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry)
+    agent.tool_selector = selector
+    mock_llm.complete.side_effect = _find_tools_then_answer()
+    allowed = ["find_tools", "google__search_drive_files", "whoami"]
+
+    await agent.run_headless("Open my doc", "user1", "scheduler", allowed_tools=allowed)
+
+    assert searched == [set(allowed)]  # never make_phone_call, which the run may not send
+    assert selector.calls[1][1][0] == "google__search_drive_files"
+    first, second = mock_llm.complete.call_args_list
+    assert "google__search_drive_files" not in _tool_names(first)
+    assert "google__search_drive_files" in _tool_names(second)
+
+
+async def test_the_find_tools_hint_follows_the_tool(settings, mock_llm, session_manager, cost_tracker):
+    from pincer.tools.builtin.find_tools import HINT, register_find_tools
+
+    registry = _phone_and_google_registry()
+    register_find_tools(registry, _RecordingSelector(settings, {"whoami"}))
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry)
+    await agent.handle_message("user1", "test", "hi")
+    assert HINT in mock_llm.complete.call_args.kwargs["system"]
+
+    without = Agent(settings, mock_llm, session_manager, cost_tracker, _phone_and_google_registry())
+    await without.handle_message("user2", "test", "hi")
+    assert HINT not in mock_llm.complete.call_args.kwargs["system"]
+
+
 async def test_run_headless_reselects_from_allowed_tools_after_a_skill(
     settings, mock_llm, session_manager, cost_tracker
 ):

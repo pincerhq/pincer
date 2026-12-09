@@ -1546,6 +1546,22 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
+- **The agent can open a Google Doc made in an earlier conversation again (#490).**
+  - Tool selection could send `google__create_doc` without the tools that read,
+    edit or find a document, so a new conversation could not reopen one. The
+    agent then blamed OAuth scopes.
+  - A selected Docs or Drive tool now brings its companions: reading, editing,
+    Drive search, recent files and file metadata.
+  - A tool and its companions are sent together or not at all.
+  - The new `find_tools` tool lets the model ask for the tools a task needs.
+    They are sent from its next step on.
+    - It is always sent, whatever `PINCER_TOOL_SELECTION_DEFAULT` holds, and
+      the system prompt names it.
+    - A scheduled run searches only its `allowed_tools`.
+  - At debug level, each ranked turn logs the Google tools it left out.
+  - The Docs and Drive descriptions now name these intents.
+  - The Drive search hint now uses `get_doc_content`'s real parameter
+    (`document_id`).
 - **An MCP tool that reports an error is no longer treated as a success (#468).**
   When an external MCP server answered a tool call with an error result
   (`is_error`), the bridge audited the call as successful and gave the error
