@@ -84,8 +84,8 @@ class ToolSettings(BaseModel):
         description=(
             "Room a conversation's tool list keeps for later turns: a fresh selection sends "
             "tool_selection_max - headroom tools, and each later turn appends the new tools it needs at the end "
-            "(the cached prefix stays); only past tool_selection_max is the list selected afresh. Must be below "
-            "tool_selection_max"
+            "(the cached prefix stays); the list is selected afresh only when it has no room for a tool a turn needs "
+            "(a missing head tool, or a top-ranked match when no slot is free). Must be below tool_selection_max"
         ),
     )
     tool_selection_timeout: float = Field(

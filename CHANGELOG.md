@@ -316,8 +316,9 @@ Always on, without setting anything:
   repaired before each request). A repair rewrites and saves the session and logs "Repaired orphaned tool pairs" at INFO,
   so a message the repair removes never leaves a record of tools it surfaced.
 - Known limit: when the always-sent tools (default, memory, recently called) take the free slots of a fresh list
-  (above about 35 of them), a turn that ranks a new tool selects the list afresh: registry order, the matches
-  appended earlier dropped. A conversation in list mode (the OpenAI wire, a model other than Sonnet 5.5, or after a
+  (above about 35 of them), a full list is selected afresh only on a turn whose top matches (as many as the head
+  leaves free slots for, at most the headroom) include a tool it lacks: registry order, the matches appended
+  earlier dropped; while those are unchanged the list is kept. A conversation in list mode (the OpenAI wire, a model other than Sonnet 5.5, or after a
   fallback to list) then re-writes its tool block cache on that turn; deferred mode is not affected.
 - Known gap: once the memory MCP server has offered its ranking tool, selection counts it as able to rank for the
   life of the process. If its index never syncs, an Anthropic-only deployment still trims in registry order.

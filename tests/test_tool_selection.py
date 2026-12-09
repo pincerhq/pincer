@@ -802,6 +802,43 @@ async def test_a_head_exactly_the_fresh_fill_leaves_the_headroom_free_and_says_n
     assert _head_logs(caplog) == []
 
 
+async def test_a_list_whose_head_leaves_two_ranked_slots_is_kept_while_those_two_are_in_it(
+    head_settings: Settings,
+) -> None:
+    """Head 8 of a cap of 10: only the top two ranked tools can ever be in the list. Ranks 3-4 (inside the
+    headroom of 4) are not, and must not make the list be selected afresh turn after turn: the kept order
+    (a cached prefix, not registry order) survives."""
+    head = _t(10, 11, 12, 13, 14, 15, 16, 17)
+    selector = _head_selector(head_settings, head, ranking=_t(1, 0, 2, 3, 4))
+    kept = [*_t(1, 0), *head]  # not registry order: a fresh selection would put t0 first
+
+    selection = await selector.select(_schemas(REGISTRY_20), "hello", kept=kept)
+
+    assert _names(selection) == kept
+
+
+async def test_a_list_whose_head_leaves_two_ranked_slots_takes_a_new_top_match_that_fits(
+    head_settings: Settings,
+) -> None:
+    head = _t(10, 11, 12, 13, 14, 15, 16, 17)
+    selector = _head_selector(head_settings, head, ranking=_t(1, 0, 2, 3))
+    kept = [*head, "t1"]  # one slot left: t0, the second match, fits
+
+    selection = await selector.select(_schemas(REGISTRY_20), "hello", kept=kept)
+
+    assert _names(selection) == [*kept, "t0"]
+
+
+async def test_a_full_list_whose_top_matches_gained_a_tool_is_selected_afresh(head_settings: Settings) -> None:
+    head = _t(10, 11, 12, 13, 14, 15, 16, 17)
+    selector = _head_selector(head_settings, head, ranking=_t(2, 0, 1))
+    kept = [*head, *_t(1, 0)]  # full: t2, the new best match, does not fit
+
+    selection = await selector.select(_schemas(REGISTRY_20), "hello", kept=kept)
+
+    assert _names(selection) == [*_t(0, 2), *head]  # t1 is dropped, registry order
+
+
 async def test_a_head_exactly_the_cap_is_sent_whole_with_the_over_fill_warning(
     head_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:

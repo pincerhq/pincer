@@ -21,9 +21,9 @@ to the best ranked matches, nothing else. A head past ``max`` loses its tail (re
 tools first, then memory tools from the end, then default tools) and says which
 once per distinct set. A conversation keeps its list: later turns append the tools
 they need at the end (the head tools above that are missing, then as many of the top
-``headroom`` ranked matches as fit), so the tools already sent stay a cached prefix. Only
-a list that cannot take the head tools it lacks, or any of the matches wanted, is selected
-afresh (issue #357, Q21).
+``headroom`` ranked matches as fit, fewer where the head leaves fewer slots), so the tools
+already sent stay a cached prefix. Only a list that cannot take the head tools it lacks, or
+a wanted match it lacks, is selected afresh (issue #357, Q21).
 
 ``select`` returns the turn's whole list, in sent order.
 
@@ -90,8 +90,10 @@ def _grown(
     kept: Sequence[str], head: list[str], ranked: list[str], registered: set[str], limit: int, headroom: int
 ) -> list[str] | None:
     """`kept` (minus tools no longer registered) with the turn's new tools appended: the head tools it lacks,
-    then as many of the top `headroom` ranked ones as fit under `limit`. None, and the caller selects fresh, when
-    there is no list yet, when the head tools it lacks do not fit, or when ranked tools are wanted and none fits."""
+    then as many of the ranked ones that can have a slot as fit under `limit`: the top `headroom`, or fewer
+    where the head leaves fewer than that (the slice a fresh selection would give ranked tools). None, and the
+    caller selects fresh, when there is no list yet, when the head tools it lacks do not fit, or when such a
+    ranked tool is missing and none fits."""
     live = [n for n in kept if n in registered]
     if not live:
         return None
@@ -99,7 +101,8 @@ def _grown(
     missing = [n for n in dict.fromkeys(head) if n not in present]
     if len(live) + len(missing) > limit:
         return None
-    wanted = [n for n in dict.fromkeys(ranked[:headroom]) if n not in present and n not in missing]
+    ranked_slots = max(0, min(headroom, limit - len(set(head))))
+    wanted = [n for n in dict.fromkeys(ranked[:ranked_slots]) if n not in present and n not in missing]
     room = limit - len(live) - len(missing)
     if wanted and not room:
         return None
@@ -167,7 +170,9 @@ class ToolSelector:
         """The turn's tools. `kept` is the conversation's list so far: the turn's new tools (missing
         head tools, then the top `tool_selection_headroom` ranked ones) are appended after it, so the
         tools already sent stay a cached prefix. Past `tool_selection_max`, or with no list yet, the
-        tools are selected fresh, filling to max - headroom in registry order (issue #357, Q21)."""
+        tools are selected fresh when the list has no room for one a turn needs (a head tool it lacks, or a
+        ranked one among the matches the head leaves slots for), filling to max - headroom in registry order,
+        or past that the head and the best matches up to max (issue #357, Q21)."""
         limit = self._settings.tool_selection_max
         if not self.applies(schemas):
             return schemas

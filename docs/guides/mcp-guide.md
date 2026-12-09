@@ -401,8 +401,9 @@ provider's cache keeps hitting (on Anthropic, a turn that appends tools still
 re-writes the cache once, because the tools come first in the prompt). The list is kept with the
 session, so it survives a restart, and a conversation stored before selection
 reached Anthropic selects its list on its next turn. Appending stops at
-`PINCER_TOOL_SELECTION_MAX`; only a list that cannot take the head tools it lacks,
-or any of the ranked tools wanted, is selected afresh, which costs one cache miss. Scheduled and other headless runs select fresh on every run. Voice
+`PINCER_TOOL_SELECTION_MAX`; the list is selected afresh, which costs one cache miss, only when it has
+no room for a tool the turn needs: a head tool it lacks, or a top-ranked match it lacks while no slot is free
+(only the top `MAX` minus the head matches count, up to `HEADROOM`: the ones a fresh list could hold). Scheduled and other headless runs select fresh on every run. Voice
 calls keep their own tool filter and do not use the selector.
 
 When tools 1-3 are more than a fresh list fills (`MAX - HEADROOM`), they are all
@@ -417,8 +418,9 @@ On a turn where selection applies, orphaned tool calls and results in the histor
 are repaired before the turn's tools are chosen, on every wire, and the repaired
 session is saved ("Repaired orphaned tool pairs" at INFO). Known limit: when the
 always-sent tools take the free slots of a fresh list (above about 35 of them), a
-turn that ranks a new tool selects the list afresh, in registry order, and the
-matches appended earlier are dropped; a conversation in list mode (OpenAI wire,
+full list is selected afresh, in registry order, only on a turn whose top matches
+(as many as the head leaves slots for) include a tool it lacks, and the matches
+appended earlier are dropped; while those top matches are unchanged the list is kept. A conversation in list mode (OpenAI wire,
 a model other than Sonnet 5.5, a fallback to list) re-writes its tool block cache
 on that turn, deferred mode is not affected. Known gap: once the memory server has
 offered its ranking tool, selection counts it as able to rank until restart; if its
