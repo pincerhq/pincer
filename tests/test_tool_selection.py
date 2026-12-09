@@ -873,7 +873,8 @@ def test_the_core_is_whole_where_the_head_is_cut_at_the_cap(head_settings: Setti
     selector = _head_selector(head_settings, default, memory=["t3", "t4"])
 
     assert selector.core(_schemas(REGISTRY_20)) == [*default, "t3", "t4"]
-    assert len(selector._fit_head(selector._head(_schemas(REGISTRY_20), []))) == 10
+    # the cut keeps the ten defaults and drops the memory tools, its tail
+    assert selector._fit_head(selector._head_units(_schemas(REGISTRY_20), [])) == default
 
 
 def test_the_core_keeps_the_memory_tools_while_the_server_is_down(head_settings: Settings) -> None:
