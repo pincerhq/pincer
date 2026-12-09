@@ -13,7 +13,7 @@ import logging
 from typing import Any
 
 import pytest
-from anthropic_sse import Reject, ScriptedAnthropic, marker_lifetimes, text
+from anthropic_sse import Reject, ScriptedAnthropic, compaction, marker_lifetimes, text
 from openai_wire import ScriptedOpenAI, chat_completions_settings
 
 from pincer.exceptions import LLMError
@@ -773,6 +773,108 @@ async def test_each_beta_is_switched_off_on_its_own_and_one_answer_costs_one_ret
     assert (roles(llm.requests[1]) == ["user", "system"]) == (BETA in retry_betas)
     assert sorted(s.feature for s in SWITCHES.listed()) == log_features
     assert len([r for r in caplog.records]) == len(log_features)  # one line per feature
+
+
+BINDING_REJECTED = "thinking.block_binding: Extra inputs are not permitted"
+HEADER_STRIPPED = f"messages.1.content.0: `tool_addition` blocks require anthropic-beta: {BETA}"
+COMPACTION_REJECTED = "messages.0.content.0.compaction: Extra inputs are not permitted"
+
+
+async def _turn(llm: ScriptedAnthropic, streamed: bool, messages: list[LLMMessage]) -> str:
+    call = {"tools": KEPT, "model": SONNET, "system": "sys", "tool_plan": PLAN}
+    if not streamed:
+        return (await llm.provider.complete(messages, **call)).content
+    events = [e async for e in llm.provider.stream_turn(messages, **call)]
+    return "".join(e.text for e in events if e.text)
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["complete", "stream_turn"])
+async def test_a_gateway_that_strips_the_beta_header_answers_the_first_message_in_list_mode(settings, caplog, streamed):
+    """The gateway rejects field by field: the binding field first, then (the retry still being deferred) the
+    addition. Every rejection that changes what the endpoint takes is retried inside the call, so the user's message
+    is answered and each feature is logged once."""
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    script = [Reject(400, BINDING_REJECTED), Reject(400, HEADER_STRIPPED), ([text("ok")], "end_turn")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        answer = await _turn(llm, streamed, [user("alpha", "t5", "t6")])
+
+    assert betas(llm, 0) == {BETA, BINDING}  # precondition: the first try carried both
+    assert betas(llm, 1) == {BETA} and roles(llm.requests[1]) == ["user", "system"]  # precondition: still deferred
+    assert answer == "ok"  # the user gets an answer
+    assert len(llm.requests) == 3
+    last = llm.requests[2]
+    assert roles(last) == ["user"] and betas(llm, 2) - {""} == set()
+    assert [t["name"] for t in last["tools"]] == [t["name"] for t in KEPT]  # the kept list, not the registry
+    assert sorted(s.feature for s in SWITCHES.listed()) == ["drop-block", "tool-changes"]
+    assert [r.levelno for r in caplog.records] == [logging.WARNING] * 2  # one line per feature
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["complete", "stream_turn"])
+async def test_a_history_with_a_compaction_block_costs_a_third_retry_not_a_failed_message(settings, caplog, streamed):
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    block = {"type": "compaction", "content": "S-UMMARY", "signature": "SIG"}
+    summary = LLMMessage(
+        role=MessageRole.SYSTEM,
+        content="[Previous conversation summary]\nS-UMMARY",
+        raw=[block],
+        wire=f"anthropic:{SONNET}",
+    )
+    history = [summary, LLMMessage(role=MessageRole.ASSISTANT, content="Reply 1"), user("beta", "t5")]
+    script = [
+        Reject(400, BINDING_REJECTED),
+        Reject(400, HEADER_STRIPPED),
+        Reject(400, COMPACTION_REJECTED),
+        ([text("ok")], "end_turn"),
+    ]
+    async with ScriptedAnthropic(settings, script) as llm:
+        answer = await _turn(llm, streamed, history)
+
+    assert {COMPACTION, BETA, BINDING} <= betas(llm, 0)  # precondition: all three went out together
+    assert answer == "ok" and len(llm.requests) == 4
+    assert betas(llm, 3) - {""} == set()
+    assert llm.requests[3]["messages"][0]["content"][0]["type"] == "text"  # the stored summary, as text
+    assert sorted(s.feature for s in SWITCHES.listed()) == ["drop-block", "server-compaction", "tool-changes"]
+    assert len(caplog.records) == 3
+
+
+async def test_a_compaction_on_a_gateway_that_strips_the_beta_header_is_asked_again_in_list_mode(settings, caplog):
+    """The compaction call walks the same way down, so the Compactor gets its summary now and not after a later turn."""
+    caplog.set_level(logging.WARNING, logger="pincer.llm.capabilities")
+    script = [Reject(400, BINDING_REJECTED), Reject(400, HEADER_STRIPPED), ([compaction("S-UMMARY")], "compaction")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        response = await llm.provider.compact(
+            [user("alpha", "t5", "t6")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN
+        )
+
+    assert betas(llm, 0) == {COMPACTION, BETA, BINDING}  # precondition: the first try was deferred and bound
+    assert response.stop_reason == "compaction" and response.raw[0]["content"] == "S-UMMARY"
+    assert len(llm.requests) == 3
+    assert betas(llm, 2) == {COMPACTION} and roles(llm.requests[2]) == ["user"]  # the compaction beta stays
+    assert "compaction" in json.dumps(llm.raw_requests[2])  # and so does the parameter that asks for it
+    assert sorted(s.feature for s in SWITCHES.listed()) == ["drop-block", "tool-changes"]
+    assert len(caplog.records) == 2
+
+
+async def test_a_compaction_the_endpoint_cannot_do_is_not_asked_again(settings):
+    """When the compaction beta itself goes, there is nothing left to ask: the call fails and the Compactor uses
+    the summary model."""
+    script = [Reject(400, unknown_beta(COMPACTION)), ([compaction("never")], "compaction")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        with pytest.raises(LLMError, match="400"):
+            await llm.provider.compact([user("alpha")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert len(llm.requests) == 1
+    assert not endpoint_capabilities(settings, "anthropic").server_compaction
+
+
+async def test_an_endpoint_that_keeps_rejecting_the_same_thing_fails_the_call_after_one_retry(settings):
+    """The loop ends where nothing new was learned: a rejection that switches nothing off is not retried."""
+    script = [Reject(400, BINDING_REJECTED), Reject(400, BINDING_REJECTED), ([text("never")], "end_turn")]
+    async with ScriptedAnthropic(settings, script) as llm:
+        with pytest.raises(LLMError, match="400"):
+            await llm.provider.complete([user("alpha", "t5")], tools=KEPT, model=SONNET, system="sys", tool_plan=PLAN)
+
+    assert len(llm.requests) == 2
 
 
 async def test_a_stored_compaction_block_keeps_its_beta_when_tool_changes_are_switched_off(settings):

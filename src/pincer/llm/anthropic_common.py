@@ -220,7 +220,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         pinned: bool = False,
         tool_plan: ToolPlan | None = None,
     ) -> LLMResponse:
-        for attempt in range(2):
+        while True:
             caps = endpoint_capabilities(self._settings, self._provider_name)
             kwargs = self._build_kwargs(
                 messages, tools, model, max_tokens, system, reasoning_effort, thinking, pinned, tool_plan
@@ -228,8 +228,8 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             try:
                 response: Message = await self._call_with_retry(kwargs)
             except anthropic.APIStatusError as e:
-                if attempt == 0 and learn_from_error(self._settings, self._provider_name, e, caps):
-                    continue  # the endpoint rejected a beta: the same request goes without it
+                if learn_from_error(self._settings, self._provider_name, e, caps):
+                    continue  # the endpoint rejected a beta: the same request goes without it (see learn_from_error)
                 message = f"Anthropic API error: {e.status_code} {e.message}"
                 wire = wire_tag(self._provider_name, kwargs["model"])
                 raise LLMError(message, retryable=_transient(e), wire=wire) from e
@@ -262,7 +262,6 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         A 429 before the first event is retried as `complete()` retries it; once
         text has been yielded nothing is retried, since the caller already has it."""
         attempts = rate_limit_attempts()
-        learned = False  # a rejected beta is learned from once, before any event
         attempt = 0
         while attempt < attempts:
             caps = endpoint_capabilities(self._settings, self._provider_name)
@@ -286,9 +285,8 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 await asyncio.sleep(wait)
                 attempt += 1
             except anthropic.APIStatusError as e:
-                if not started and not learned and learn_from_error(self._settings, self._provider_name, e, caps):
-                    learned = True
-                    continue  # the endpoint rejected a beta: the same turn streams without it
+                if not started and learn_from_error(self._settings, self._provider_name, e, caps):
+                    continue  # the endpoint rejected a beta: the same turn streams without it (see learn_from_error)
                 message = f"Anthropic stream error: {e.status_code} {e.message}"
                 wire = wire_tag(self._provider_name, kwargs["model"])
                 raise LLMError(message, retryable=_transient(e), wire=wire) from e
@@ -320,21 +318,26 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         runs with the provider's default `max_tokens` (it caps the summary and any thinking
         before it). A summary comes back as `stop_reason == "compaction"` with the block in `raw`.
         """
-        kwargs = self._build_kwargs(
-            messages, tools, model, None, system, reasoning_effort, thinking, tool_plan=tool_plan
-        )
-        kwargs["betas"] = [COMPACTION_BETA, *(b for b in kwargs.get("betas", []) if b != COMPACTION_BETA)]
-        kwargs["extra_body"] = dict(_COMPACTION_PARAMETER)
-        caps = endpoint_capabilities(self._settings, self._provider_name)
-        try:
-            response: Message = await self._call_with_retry(kwargs)
-        except anthropic.APIStatusError as e:
-            # A rejected beta switches the endpoint's compaction off (the Compactor then uses the summary model)
-            learn_from_error(self._settings, self._provider_name, e, caps)
-            message = f"Anthropic API error: {e.status_code} {e.message}"
-            raise LLMError(message, retryable=_transient(e)) from e
-        except anthropic.APIConnectionError as e:
-            raise LLMError(f"Anthropic connection error: {e}") from e
+        while True:
+            kwargs = self._build_kwargs(
+                messages, tools, model, None, system, reasoning_effort, thinking, tool_plan=tool_plan
+            )
+            kwargs["betas"] = [COMPACTION_BETA, *(b for b in kwargs.get("betas", []) if b != COMPACTION_BETA)]
+            kwargs["extra_body"] = dict(_COMPACTION_PARAMETER)
+            caps = endpoint_capabilities(self._settings, self._provider_name)
+            try:
+                response: Message = await self._call_with_retry(kwargs)
+            except anthropic.APIStatusError as e:
+                # A rejected beta is learned from. Another feature going (the binding, the tool changes) means the
+                # request is asked again without it; the compaction going leaves nothing to ask, and the call fails
+                # (the Compactor then uses the summary model)
+                if learn_from_error(self._settings, self._provider_name, e, caps) and self._takes_compaction():
+                    continue
+                message = f"Anthropic API error: {e.status_code} {e.message}"
+                raise LLMError(message, retryable=_transient(e)) from e
+            except anthropic.APIConnectionError as e:
+                raise LLMError(f"Anthropic connection error: {e}") from e
+            break
 
         result = self._parse_response(response)
         result.provider = self._provider_name

@@ -265,12 +265,12 @@ def test_the_size_estimate_counts_a_message_s_tool_additions_as_nothing():
 # ── A compaction the endpoint rejects for the tool-changes beta ───────────────────────────────────────────────
 
 
-async def test_a_compaction_rejected_for_the_tool_changes_beta_leaves_the_turn_alone_and_the_next_one_is_a_list(
+async def test_a_compaction_rejected_for_the_tool_changes_beta_is_asked_again_list_shaped_in_the_same_call(
     deferred_settings, session_manager, cost_tracker, caplog
 ):
     reject = Reject(400, f"Unexpected value(s) `{BETA}` for the `anthropic-beta` header. Please consult our docs.")
     await _onboarded(session_manager)
-    script = [_reply(1, BIG), reject, _reply(2, BIG), _COMPACTED]
+    script = [_reply(1, BIG), reject, _COMPACTED, _reply(2, BIG), _COMPACTED]
     llm = ScriptedAnthropic(deferred_settings, script)
     async with llm:
         compactor = _server_compactor(deferred_settings, llm, session_manager, cost_tracker)
@@ -278,20 +278,24 @@ async def test_a_compaction_rejected_for_the_tool_changes_beta_leaves_the_turn_a
         await _turns(agent, "alpha")
         await agent.wait_compactions()
         session = await session_manager.get_or_create("user1", "test")
-        assert [m.role.value for m in session.messages] == ["user", "assistant"]  # history kept
+        assert session.messages[0].content.endswith(_SUMMARY)  # the first compaction went through, on its retry
         assert not endpoint_capabilities(deferred_settings, "anthropic").tool_changes
         await _turns(agent, "beta")
         await agent.wait_compactions()
 
-    deferred_turn, rejected, turn, compaction_request = llm.requests
+    deferred_turn, rejected, retry, turn, compaction_request = llm.requests
     assert BETA in _betas(llm, 0) and BETA in _betas(llm, 1)  # preconditions: the rejected one was deferred too
     assert _deferred(deferred_turn) and _deferred(rejected)
-    # the next turn and its compaction are list-shaped, and the compaction still repeats the turn
+    assert BETA not in _betas(llm, 2) and COMPACTION_BETA in _betas(
+        llm, 2
+    )  # the retry: list-shaped, still a compaction
+    assert _deferred(retry) == [] and _additions(retry) == []
+    # the next turn and its compaction are list-shaped too, and the compaction still repeats the turn
     assert _deferred(turn) == [] and _additions(turn) == []
     assert _declared(turn) == [DEFAULT_TOOL, "t5", "t6", MEMORY_TOOL, "t8", "t2"]
     assert {k: v for k, v in compaction_request.items() if k != "compaction"} == turn
-    assert BETA not in _betas(llm, 2) and BETA not in _betas(llm, 3)
-    assert COMPACTION_BETA in _betas(llm, 3)
+    assert BETA not in _betas(llm, 3) and BETA not in _betas(llm, 4)
+    assert COMPACTION_BETA in _betas(llm, 4)
     switched = [r for r in caplog.records if "tool-changes beta" in r.getMessage()]
     assert len(switched) == 1  # logged once
     session = await session_manager.get_or_create("user1", "test")

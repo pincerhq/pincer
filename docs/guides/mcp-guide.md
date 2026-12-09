@@ -481,8 +481,9 @@ rest. The session's tool list does not change, the size estimate that decides wh
 and a conversation fails over to an OpenAI-wire provider with its list in the same order and comes back to Claude
 with its additions unchanged. The compaction block reports the tools it summarized (`tool_changes`); Pincer sends
 the block back unchanged and its own addition after it names the same tools again, which the API accepts (measured
-live). A compaction the endpoint rejects for the tool-changes beta switches deferred tools off for it like any other
-request and is tried again, list-shaped, after the next turn: `compact()` is not retried within its call.
+live). A compaction the endpoint rejects for the tool-changes beta (or the thinking-binding beta) switches that feature off
+for it like any other request and is asked again in the same call, list-shaped; one the endpoint rejects for the
+compaction beta itself fails the call, and the summary model compacts instead.
 
 An endpoint that rejects the beta falls back by itself. These answers switch
 deferred tools off for that endpoint only:
@@ -503,8 +504,11 @@ same call with the conversation's list and no additions and no beta, and sends t
 list from then on. The switch lasts until restart, so a restart costs one
 rejected request per endpoint; the next turn's system prompt follows the tools
 sent again, the rest of the failed turn keeps the whole-registry prompt, and
-`/api/doctor` of the running agent lists the switch. The one retry of a call also
-covers a rejection that names the thinking-binding beta alongside. Any other 400,
+`/api/doctor` of the running agent lists the switch. A call is retried as long as
+an answer switches something off, so an endpoint that rejects its betas one field
+at a time (a gateway that strips the `anthropic-beta` header: the binding field,
+then the addition, then a stored compaction block) answers the first message
+after at most three retries, with one WARNING per feature. Any other 400,
 including Pincer's own (an addition naming an undeclared tool, a cache
 breakpoint on a deferred tool), fails the call and switches nothing off. A
 compatible endpoint is tried deferred only when `PINCER_TOOL_CHANGES_PROVIDERS`

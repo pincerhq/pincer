@@ -254,8 +254,11 @@ def reasoning_wire(settings: Settings, provider: str) -> ReasoningWire | None:
 def learn_from_error(settings: Settings, provider: str, error: BaseException, before: EndpointCapabilities) -> bool:
     """Switch off the features `error` proves `provider`'s endpoint lacks (the WARNING is logged on the first
     switch only), and say whether the endpoint's capabilities now differ from `before`, those the failed
-    request was built with. True means the request is retried once in the fallback mode: it holds when
-    another request switched the feature off first (two can fail at once), and cannot hold twice."""
+    request was built with. True means the request is retried in the fallback mode: it holds when
+    another request switched the feature off first (two can fail at once). A switch is never undone, so
+    a caller that retries while this says True makes at most one retry per feature of the endpoint (three
+    on the Anthropic wire): an endpoint that rejects its betas one field at a time (a gateway that strips
+    the `anthropic-beta` header) is walked down to the plain request, and the caller's message is answered."""
     status = error.status_code if isinstance(error, openai.APIStatusError | anthropic.APIStatusError) else 0
     for feature, said in _matches(error).items():
         SWITCHES.switch_off(provider, feature, status, said)

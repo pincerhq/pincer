@@ -247,7 +247,9 @@ Always on, without setting anything:
   `defer_loading` / `tool_addition` as extra inputs, "`tool_addition` blocks require anthropic-beta: <beta>", or the
   schema's own 400 to a `tool_addition` message) switches deferred tools off for that endpoint until restart, logs
   one WARNING that quotes what the endpoint said (at most 200 characters), and the same call is retried in list
-  mode. Our own 400s about deferred tools are bugs and never switch it off. The wordings are listed in
+  mode, again for each further feature the endpoint rejects (a gateway that strips the `anthropic-beta` header
+  rejects the thinking-binding field, the addition and a stored compaction block one after the other: at most
+  three retries, one WARNING each, the message is answered). Our own 400s about deferred tools are bugs and never switch it off. The wordings are listed in
   [docs/guides/mcp-guide.md](docs/guides/mcp-guide.md#tool-selection-tool-rag).
 - New setting `PINCER_TOOL_CHANGES_PROVIDERS` (default `anthropic`; `none` = no endpoint): the endpoints sent their
   tools deferred. A compatible endpoint such as Foundry stays in list mode unless it is named here and also in
