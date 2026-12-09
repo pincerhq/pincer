@@ -37,8 +37,9 @@ request of a baseline or probe saves its layout (roles, block types, cache marke
 The default run prints what its Anthropic requests cost and stops at SMOKE_MAX_COST_USD.
 
 These are real, paid API calls. --dry-run prints every request first (model,
-max_tokens, the effort and thinking sent) and sends nothing; a run above
-MAX_LIVE_REQUESTS is refused.
+max_tokens, the effort and thinking sent) and sends nothing, not even a free token count: it works offline.
+Only `--cache-probe --dry-run --count-prompts` asks the API's free token counter for each prompt (key and network
+needed, nothing billed). A run above MAX_LIVE_REQUESTS is refused.
 
 Usage:
     # what a run would send, without sending it
@@ -1805,6 +1806,12 @@ async def _canned_execute(
     return BASELINE_DEFAULT_RESULT
 
 
+def baseline_session_key(nonce: str) -> str:
+    """The session a run's turns go to: its own, named by the run's nonce. The scratch database of an `--out-dir`
+    outlives a run, so a fixed key would give the next run the last one's messages, tool picks and answers."""
+    return f"{BASELINE_CHANNEL}:{BASELINE_USER}:{nonce}"
+
+
 def _worst_case_check(
     gate: RequestGate, prices: PriceTable, ttl: str
 ) -> Callable[[AnthropicCompatibleProvider, dict[str, Any], int], Awaitable[None]]:
@@ -1874,7 +1881,9 @@ async def run_baseline(
             for number, (prompt, _expected) in enumerate(chosen, start=1):
                 start = len(calls)
                 try:
-                    await core.agent.handle_message(BASELINE_USER, BASELINE_CHANNEL, prompt, memory=False)
+                    await core.agent.handle_message(
+                        BASELINE_USER, BASELINE_CHANNEL, prompt, memory=False, session_key=baseline_session_key(nonce)
+                    )
                 except LiveLimitReached as e:
                     baseline.refused = str(e)
                     break
@@ -1993,7 +2002,15 @@ def render_baseline(baseline: Baseline, settings: Settings, meta: dict[str, Any]
     return lines
 
 
-def save_baseline(baseline: Baseline, meta: dict[str, Any], out_dir: Path, verdict: FinalVerdict | None = None) -> Path:
+def write_json(path: Path, document: dict[str, Any], settings: Settings) -> None:
+    """The one place a saved run is written: the whole text goes through `redact`, so that no configured key or base URL
+    an API refusal echoed is in a file a developer may share as evidence."""
+    path.write_text(redact(json.dumps(document, indent=2), settings))
+
+
+def save_baseline(
+    baseline: Baseline, meta: dict[str, Any], out_dir: Path, settings: Settings, verdict: FinalVerdict | None = None
+) -> Path:
     """The run as JSON under `out_dir`, raw API usage included. No prompt text: lengths and hashes only."""
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"baseline-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
@@ -2014,7 +2031,7 @@ def save_baseline(baseline: Baseline, meta: dict[str, Any], out_dir: Path, verdi
         "turn_costs": baseline.turn_costs,
         "total_cost": baseline.total_cost,
     }  # fmt: skip
-    path.write_text(json.dumps(document, indent=2))
+    write_json(path, document, settings)
     return path
 
 
@@ -2229,6 +2246,7 @@ async def _baseline_live(
         "effort": settings.reasoning_effort or "-",
         "thinking": settings.thinking or "-",
         "nonce": nonce,
+        "session_key": baseline_session_key(nonce),
         "script": script.name,
         "max_tokens": script.max_tokens,
         "source": source_state(Path(__file__).resolve().parents[1]),
@@ -2245,7 +2263,7 @@ async def _baseline_live(
     if verdict is not None:
         for line in render_final(verdict):
             print(redact(line, settings))
-    print(f"saved: {save_baseline(baseline, meta, out_dir, verdict)}")
+    print(f"saved: {save_baseline(baseline, meta, out_dir, settings, verdict)}")
     if verdict is not None:
         return verdict.exit_code
     if script.worst_case_gate and (invalid := _one_topic_invalid(baseline)):
@@ -2607,7 +2625,9 @@ async def run_compaction_pair(
         if not pair.selection.ok:
             raise BaselineRefused(f"tool selection preflight failed before any request: {pair.selection.detail}")
         with capture_requests(gate, settings.default_provider, prices) as calls:
-            await _pair_turns(core, compactor, pair, calls, prices, settings.default_provider)
+            await _pair_turns(
+                core, compactor, pair, calls, prices, settings.default_provider, baseline_session_key(nonce)
+            )
     except LiveLimitReached as e:
         pair.refused = str(e)
     finally:
@@ -2623,12 +2643,13 @@ async def _pair_turns(
     calls: list[CapturedCall],
     prices: PriceTable,
     provider: str,
+    session_key: str,
 ) -> None:
     agent = core.agent
 
     async def turn(prompt: str) -> str:
         try:
-            await agent.handle_message(BASELINE_USER, BASELINE_CHANNEL, prompt, memory=False)
+            await agent.handle_message(BASELINE_USER, BASELINE_CHANNEL, prompt, memory=False, session_key=session_key)
         except LiveLimitReached:
             raise
         except Exception as e:  # a rejected request surfaces here; the capture has its wording
@@ -2749,7 +2770,7 @@ def render_pair(pair: CompactionPair, settings: Settings, meta: dict[str, Any]) 
     return [*lines, *render_final(pair_verdict(pair), "compaction pair")]
 
 
-def save_pair(pair: CompactionPair, meta: dict[str, Any], out_dir: Path) -> Path:
+def save_pair(pair: CompactionPair, meta: dict[str, Any], out_dir: Path, settings: Settings) -> Path:
     """The pair as JSON under `out_dir`. The summary's text is not saved, only its length."""
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"pair-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
@@ -2774,7 +2795,7 @@ def save_pair(pair: CompactionPair, meta: dict[str, Any], out_dir: Path) -> Path
         ],
         "total_cost": sum(s.record.cost_usd for s in pair.steps if s.record),
     }
-    path.write_text(json.dumps(document, indent=2))
+    write_json(path, document, settings)
     return path
 
 
@@ -2824,6 +2845,7 @@ async def _pair_live(settings: Settings, build_core: Any, out_dir: Path, planned
     meta = {
         "model": BASELINE_MODEL,
         "nonce": nonce,
+        "session_key": baseline_session_key(nonce),
         "max_tokens": PAIR_MAX_TOKENS,
         "source": source_state(Path(__file__).resolve().parents[1]),
         "max_cost_usd": PAIR_MAX_COST_USD,
@@ -2833,7 +2855,7 @@ async def _pair_live(settings: Settings, build_core: Any, out_dir: Path, planned
     }
     for line in render_pair(pair, settings, meta):
         print(redact(line, settings))
-    print(f"saved: {save_pair(pair, meta, out_dir)}")
+    print(f"saved: {save_pair(pair, meta, out_dir, settings)}")
     return pair_verdict(pair).exit_code
 
 
@@ -2947,7 +2969,7 @@ async def run_rejection_probe(
     return probe
 
 
-def save_rejection_probe(probe: RejectionProbe, meta: dict[str, Any], out_dir: Path) -> Path:
+def save_rejection_probe(probe: RejectionProbe, meta: dict[str, Any], out_dir: Path, settings: Settings) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"rejections-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
     document = {
@@ -2958,7 +2980,7 @@ def save_rejection_probe(probe: RejectionProbe, meta: dict[str, Any], out_dir: P
         "unknown_beta_format": probe.unknown_beta_format,
         "results": [asdict(r) for r in probe.results],
     }
-    path.write_text(json.dumps(document, indent=2))
+    write_json(path, document, settings)
     return path
 
 
@@ -2999,9 +3021,9 @@ async def _rejection_live(settings: Settings, build: BuildFn, out_dir: Path, pla
         "source": source_state(Path(__file__).resolve().parents[1]),
     }
     why = f" ({probe.invalid or probe.refused})" if probe.invalid or probe.refused else ""
-    print(f"rejection probe: {probe.verdict}{why}")
+    print(redact(f"rejection probe: {probe.verdict}{why}", settings))
     print(f"unknown-beta text read by Pincer's matcher: {probe.unknown_beta_format}")
-    print(f"saved: {save_rejection_probe(probe, meta, out_dir)}")
+    print(f"saved: {save_rejection_probe(probe, meta, out_dir, settings)}")
     return probe.exit_code
 
 
@@ -3365,7 +3387,7 @@ def cache_probe_notes(probe: CacheProbe) -> list[str]:
     return lines
 
 
-def save_cache_probe(probe: CacheProbe, meta: dict[str, Any], out_dir: Path) -> Path:
+def save_cache_probe(probe: CacheProbe, meta: dict[str, Any], out_dir: Path, settings: Settings) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"cache-probe-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
     document = {
@@ -3388,7 +3410,7 @@ def save_cache_probe(probe: CacheProbe, meta: dict[str, Any], out_dir: Path) -> 
         ],
         "total_cost": sum(r.cost_usd for c in probe.chains for r in (c.a, c.b) if r is not None),
     }
-    path.write_text(json.dumps(document, indent=2))
+    write_json(path, document, settings)
     return path
 
 
@@ -3398,10 +3420,13 @@ async def cache_probe_layouts(
     prices: PriceTable,
     prefix: str = "full",
     ttl: str = "1h",
-) -> tuple[list[str], float]:
+    *,
+    count: bool = True,
+) -> tuple[list[str], float | None]:
     """What every request of the probe would be, built the way a live run builds it and not sent: its layout and
-    parameters, its prompt tokens (the free counter) and its worst case. Also the sum of the worst cases: the most
-    the probe could cost if every request wrote its whole prompt and used every reply token it allows."""
+    parameters and, when `count` is set, its prompt tokens (the API's free counter: a network call) and its worst
+    case. Also the sum of the worst cases: the most the probe could cost if every request wrote its whole prompt and
+    used every reply token it allows (None when nothing was counted)."""
     base = _cacheprobe_registry(prefix)
     registry = mark_nonce(base, "0" * 16, [base[0]["name"]])
     lines: list[str] = []
@@ -3411,13 +3436,16 @@ async def cache_probe_layouts(
             provider, registry, chain_nonce="0" * 16, chain=chain, reply=None, prefix=prefix
         )
         for part, request in (("A", first), ("B", second)):
-            tokens = await _count_prompt(provider, request)
-            worst = worst_case_usd(prices, BASELINE_MODEL, prompt_tokens=tokens, max_tokens=chain.max_tokens, ttl=ttl)
-            total += worst
             lines.append(f"chain {chain.name} request {part}: {_layout_line(_layout(request))}")
             lines.append(f"chain {chain.name} request {part}: params: {_params_line(request)}")
-            lines.append(f"chain {chain.name} request {part}: {tokens} prompt tokens, worst case ${worst:.4f}")
-    return lines, total
+            if count:
+                tokens = await _count_prompt(provider, request)
+                worst = worst_case_usd(
+                    prices, BASELINE_MODEL, prompt_tokens=tokens, max_tokens=chain.max_tokens, ttl=ttl
+                )
+                total += worst
+                lines.append(f"chain {chain.name} request {part}: {tokens} prompt tokens, worst case ${worst:.4f}")
+    return lines, total if count else None
 
 
 def _cache_probe_main(args: argparse.Namespace, settings: Settings, build: BuildFn, out_dir: Path | None) -> int:
@@ -3430,7 +3458,7 @@ def _cache_probe_main(args: argparse.Namespace, settings: Settings, build: Build
     planned = cache_probe_plan(settings, chains)
     cap = _cache_probe_cap(args)
     if args.dry_run:
-        return asyncio.run(_cache_probe_dry_run(settings, build, chains, prefix, planned, cap))
+        return asyncio.run(_cache_probe_dry_run(settings, build, chains, prefix, planned, cap, args.count_prompts))
     assert out_dir is not None  # `_baseline_out_dir` requires it for a live run
     return asyncio.run(_cache_probe_live(settings, build, out_dir, len(planned), chains, cap, prefix))
 
@@ -3442,9 +3470,11 @@ async def _cache_probe_dry_run(
     prefix: str,
     planned: list[PlannedRequest],
     cap: float,
+    count_prompts: bool = False,
 ) -> int:
-    """Print every request, its layout, its parameters, its prompt tokens and its worst case. The token counts are
-    the API's free counter: nothing that is billed is sent."""
+    """Print every request, its layout and its parameters, offline: nothing is sent, not even a free token count. With
+    `count_prompts` (`--count-prompts`) also each prompt's tokens and worst case, from the API's free counter: that
+    needs the key and the network, and bills nothing."""
     for request in planned:
         print(redact(_plan_line(request), settings))
     provider = build(settings, "anthropic", BASELINE_MODEL)
@@ -3455,17 +3485,24 @@ async def _cache_probe_dry_run(
             load_price_table(),
             prefix,
             settings.prompt_cache_ttl,
+            count=count_prompts,
         )
     finally:
         await provider.close()
     for line in lines:
         print(line)
+    worst = (
+        f"the sum of the worst cases is ${total:.4f} (every prompt token written at the dearest rate of the "
+        f"{settings.prompt_cache_ttl} cache, every reply token used)"
+        if total is not None
+        else "prompt tokens and worst cases are not counted offline (add --count-prompts for the API's free token "
+        "counter: it needs the key and the network and bills nothing)"
+    )
+    sent = "only free token counts were sent, no billed request" if count_prompts else "nothing was sent"
     print(
         f"\n{len(planned)} requests (bound: {MAX_LIVE_REQUESTS} requests); cache ttl {settings.prompt_cache_ttl}, "
-        f"{prefix} prefix; the sum of the worst cases is ${total:.4f} (every prompt token written at the dearest "
-        f"rate of the {settings.prompt_cache_ttl} cache, every reply token used); the gate refuses a request whose own "
-        f"worst case plus the spend so far passes ${cap:.2f}; live stop at "
-        f"{len(planned) + BASELINE_SLACK_REQUESTS} requests; nothing was sent"
+        f"{prefix} prefix; {worst}; the gate refuses a request whose own worst case plus the spend so far passes "
+        f"${cap:.2f}; live stop at {len(planned) + BASELINE_SLACK_REQUESTS} requests; {sent}"
     )
     return 0
 
@@ -3517,10 +3554,10 @@ async def _cache_probe_live(
         "source": source_state(Path(__file__).resolve().parents[1]),
     }
     for line in cache_probe_notes(probe):
-        print(line)
+        print(redact(line, settings))
     why = f" ({probe.invalid or probe.refused})" if probe.invalid or probe.refused else ""
-    print(f"cache probe: {probe.verdict}{why}")
-    print(f"saved: {save_cache_probe(probe, meta, out_dir)}")
+    print(redact(f"cache probe: {probe.verdict}{why}", settings))
+    print(f"saved: {save_cache_probe(probe, meta, out_dir, settings)}")
     return probe.exit_code
 
 
@@ -4249,7 +4286,7 @@ def save_probe(probe: Probe, meta: dict[str, Any], out_dir: Path, settings: Sett
         "steps": [asdict(s) for s in probe.steps],
         "total_cost": sum(s.record.cost_usd for s in probe.steps),
     }
-    path.write_text(redact(json.dumps(document, indent=2), settings))
+    write_json(path, document, settings)
     return path
 
 
@@ -4458,6 +4495,13 @@ def main(
         "chains; the default) or 'small' (about 1,500 tokens, a prefix of its own for each chain)",
     )
     ap.add_argument(
+        "--count-prompts",
+        action="store_true",
+        help="with --cache-probe --dry-run: also ask the API's free token counter for the prompt of every planned "
+        "request and print its worst case (needs the key and network; no billed request is sent). Without it the dry "
+        "run is offline",
+    )
+    ap.add_argument(
         "--rejection-probe",
         action="store_true",
         help=f"live, a few cents: six one-token requests on {BASELINE_MODEL} (a control the API must take, and five "
@@ -4537,6 +4581,8 @@ def main(
         ap.error("--max-cost goes with --cost-baseline or --cache-probe")
     if args.turns is not None and not 1 <= args.turns <= len(BASELINE_TURNS):
         ap.error(f"--turns must be between 1 and {len(BASELINE_TURNS)}")
+    if args.count_prompts and not (args.cache_probe and args.dry_run):
+        ap.error("--count-prompts goes with --cache-probe --dry-run (a live run counts every prompt itself)")
     if args.cache_prefix and not args.cache_probe:
         ap.error("--cache-prefix goes with --cache-probe")
     if args.cache_chains:

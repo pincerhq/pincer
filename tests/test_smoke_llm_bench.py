@@ -17,7 +17,8 @@ from typing import Any
 import httpx
 import httpx2
 import pytest
-from anthropic_sse import ScriptedAnthropic, text, tool_use
+from anthropic_sse import Reject, ScriptedAnthropic, text, tool_use
+from pydantic import SecretStr
 from test_smoke_llm_baseline import _usage
 from test_smoke_llm_final import (
     REFERENCE,
@@ -29,7 +30,11 @@ from test_smoke_llm_final import (
     WordIndex,
     _cli,
     _core,
+    _cp_script,
     _no_network,
+    _pair,
+    _pair_script,
+    _provider_builder,
     _selection_check,
 )
 from tool_index_fakes import Index
@@ -129,14 +134,16 @@ def _weather_chain() -> list[Any]:
     )
 
 
-async def _run(smoke, settings, scripted, session_manager, cost_tracker, prices, *, script=None, gate=None, **kw):
+async def _run(
+    smoke, settings, scripted, session_manager, cost_tracker, prices, *, script=None, gate=None, nonce="n0nce", **kw
+):
     async with ScriptedAnthropic(settings, scripted) as llm:
         core = await _core(smoke, settings, llm, session_manager, cost_tracker)
         baseline = await smoke.run_baseline(
             core,
             settings,
             gate=gate or smoke.RequestGate(60, 5.0),
-            nonce="n0nce",
+            nonce=nonce,
             prices=prices,
             emit=lambda _line: None,
             script=script or smoke.SCRIPTS["weather"],
@@ -562,3 +569,222 @@ def test_a_script_goes_with_a_baseline_or_a_selection_check(smoke, capsys, defer
 
     assert stop.value.code == 2
     assert "--script goes with --cost-baseline or --selection-check" in capsys.readouterr().err
+
+
+# ── 8. Every run is a new conversation: a second run in the same database must not inherit the first ─────────
+
+
+async def test_a_second_baseline_in_the_same_database_starts_a_new_conversation(
+    smoke, weather_settings, session_manager, cost_tracker, prices
+):
+    await _run(smoke, weather_settings, _weather_chain(), session_manager, cost_tracker, prices, nonce="first")
+
+    baseline, llm = await _run(
+        smoke, weather_settings, _weather_chain(), session_manager, cost_tracker, prices, nonce="second"
+    )
+
+    assert len(baseline.requests) == 7  # precondition: the second run ran to the end
+    first = llm.requests[0]
+    roles = [message["role"] for message in first["messages"]]
+    assert roles.count("assistant") == 0 and roles.count("user") == 1  # one user message: turn 1's, nothing older
+    assert _tool_results(first) == []
+    assert baseline.requests[0].additions == _additions_sent(first)  # only the picks of this conversation's turn 1
+
+
+def _additions_sent(request: dict[str, Any]) -> int:
+    return sum(len(group) for group in _addition_names_sent(request))
+
+
+async def test_a_second_compaction_pair_in_the_same_database_starts_a_new_conversation(
+    smoke, deferred_settings, session_manager, cost_tracker, prices
+):
+    settings = deferred_settings.model_copy(
+        update={"reasoning_effort": "high", "compact_at_tokens": 2000, "compact_to_tokens": 1000}
+    )
+    await _pair(smoke, settings, _pair_script(), session_manager, cost_tracker, prices, nonce="first")
+
+    pair, llm, _ = await _pair(smoke, settings, _pair_script(), session_manager, cost_tracker, prices, nonce="second")
+
+    assert len(llm.requests) == 5  # precondition: the second pair ran to the end
+    first = [message["role"] for message in llm.requests[0]["messages"]]
+    assert first.count("user") == 1 and first.count("assistant") == 0  # turn 1's prompt alone, nothing older
+
+
+def test_a_saved_run_records_the_session_it_ran_in(
+    smoke, capsys, monkeypatch, tmp_path, weather_settings, session_manager, cost_tracker, prices
+):
+    builder = _cli(smoke, monkeypatch, prices, weather_settings, _weather_chain(), session_manager, cost_tracker)
+    out = tmp_path / "out"
+
+    code = smoke.main(
+        ["--cost-baseline", "--script", "weather", "--out-dir", str(out)], settings=weather_settings, build_core=builder
+    )
+
+    assert code == 0, capsys.readouterr().out
+    (path,) = out.glob("baseline-*.json")
+    meta = json.loads(path.read_text())["meta"]
+    assert meta["session_key"] == f"baseline:baseline-user:{meta['nonce']}"
+
+
+# ── 9. A dry run sends nothing and needs no network ──────────────────────────────────────────────────────────
+
+
+def test_the_cache_probe_dry_run_is_offline_unless_it_is_asked_to_count_prompts(
+    smoke, capsys, monkeypatch, deferred_settings, prices
+):
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
+    build = _provider_builder(deferred_settings, [])
+
+    code = smoke.main(["--cache-probe", "--dry-run"], settings=deferred_settings, build=build)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert build.llm.requests == [] and build.llm.counts == []  # not one request, not even a free count
+    assert [line for line in out.splitlines() if ": messages:" in line]  # the layouts are still printed, offline
+    assert "prompt tokens, worst case" not in out and "the sum of the worst cases" not in out
+    assert "prompt tokens and worst cases are not counted offline (add --count-prompts" in out
+    assert out.rstrip().endswith("nothing was sent")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--dry-run"],
+        ["--cost-baseline", "--dry-run"],
+        ["--cost-baseline", "--turns", "2", "--dry-run"],
+        ["--cost-baseline", "--script", "weather", "--dry-run"],
+        ["--compaction-pair", "--dry-run"],
+        ["--rejection-probe", "--dry-run"],
+        ["--deferred-probe", "--dry-run"],
+        ["--deferred-probe", "--count-only", "--dry-run"],
+        ["--cache-probe", "--dry-run"],
+    ],
+    ids=lambda argv: " ".join(argv),
+)
+def test_a_dry_run_makes_no_http_request_whatever_it_plans(smoke, capsys, monkeypatch, deferred_settings, prices, argv):
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
+    # the default provider builder is the real one: any request it made would reach the guard of this module's autouse
+    # fixture and raise
+
+    code = smoke.main(argv, settings=deferred_settings)
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "nothing was sent" in out
+
+
+def test_count_prompts_goes_with_a_cache_probe_dry_run(smoke, capsys, deferred_settings):
+    for argv in (
+        ["--count-prompts"],
+        ["--cache-probe", "--count-prompts"],
+        ["--cost-baseline", "--dry-run", "--count-prompts"],
+    ):
+        with pytest.raises(SystemExit) as stop:
+            smoke.main(argv, settings=deferred_settings)
+
+        assert stop.value.code == 2
+        assert "--count-prompts goes with --cache-probe --dry-run" in capsys.readouterr().err
+
+
+# ── 10. A saved file carries no configured key, whatever text the API's refusal echoed ───────────────────────
+
+KEY = "sk-ant-api03-SECRETSECRETSECRET"
+
+
+@pytest.fixture
+def keyed_settings(deferred_settings):
+    return deferred_settings.model_copy(update={"anthropic_api_key": SecretStr(KEY)})
+
+
+def _saved(smoke, name, settings, tmp_path):
+    """Save one run whose error texts all echo the configured key, and return the text of the file written."""
+    echoed = f"HTTP 400: invalid x-api-key {KEY}"
+    record = _record(smoke, 1, read=0, w5=100, tail="user")
+    meta = {"nonce": "n0nce"}
+    out = tmp_path / "out"
+    if name == "baseline":
+        baseline = smoke.Baseline(requests=[record], refused=echoed)
+        baseline.selection = smoke.SelectionCheck(applies=True, detail=f"the tool index was not ready ({echoed})")
+        path = smoke.save_baseline(baseline, meta, out, settings)
+    elif name == "pair":
+        pair = smoke.CompactionPair(
+            steps=[smoke.PairStep("compaction", None, error=echoed)], rejection=echoed, agent_error=echoed
+        )
+        path = smoke.save_pair(pair, meta, out, settings)
+    elif name == "rejection probe":
+        probe = smoke.RejectionProbe(results=[smoke.RejectionResult("control", 400, echoed)])
+        path = smoke.save_rejection_probe(probe, meta, out, settings)
+    else:
+        probe = smoke.CacheProbe(chains=[smoke.CacheChain("p1", "label", record, None, echoed)])
+        path = smoke.save_cache_probe(probe, meta, out, settings)
+    return path.read_text()
+
+
+@pytest.mark.parametrize("name", ["baseline", "pair", "rejection probe", "cache probe"])
+def test_a_saved_run_never_carries_a_configured_key_an_error_text_echoed(smoke, keyed_settings, tmp_path, name):
+    saved = _saved(smoke, name, keyed_settings, tmp_path)
+
+    assert "invalid x-api-key <redacted>" in saved  # the wording is kept, the key is not
+    assert KEY not in saved
+
+
+def test_a_cache_probe_whose_refusal_echoes_the_key_prints_and_saves_it_redacted(
+    smoke, capsys, monkeypatch, tmp_path, keyed_settings, prices
+):
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
+    monkeypatch.setattr(smoke, "source_state", lambda repo: {"head": "abc1234", "base": "def5678"})
+    build = _provider_builder(keyed_settings, _cp_script(c1_b=Reject(400, f"invalid x-api-key {KEY}")))
+
+    smoke.main(["--cache-probe", "--out-dir", str(tmp_path / "out")], settings=keyed_settings, build=build)
+
+    printed = capsys.readouterr().out
+    (path,) = (tmp_path / "out").glob("cache-probe-*.json")
+    assert "invalid x-api-key <redacted>" in printed and KEY not in printed
+    assert "invalid x-api-key <redacted>" in path.read_text() and KEY not in path.read_text()
+
+
+def test_a_rejection_probe_whose_control_is_refused_with_the_key_prints_and_saves_it_redacted(
+    smoke, capsys, monkeypatch, tmp_path, keyed_settings, prices
+):
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
+    monkeypatch.setattr(smoke, "source_state", lambda repo: {"head": "abc1234", "base": "def5678"})
+    build = _provider_builder(keyed_settings, [Reject(401, f"invalid x-api-key {KEY}")])
+
+    code = smoke.main(["--rejection-probe", "--out-dir", str(tmp_path / "out")], settings=keyed_settings, build=build)
+
+    printed = capsys.readouterr().out
+    (path,) = (tmp_path / "out").glob("rejections-*.json")
+    assert code == 1 and "rejection probe: INVALID" in printed  # precondition: the control was refused
+    assert "invalid x-api-key <redacted>" in printed and KEY not in printed
+    assert "invalid x-api-key <redacted>" in path.read_text() and KEY not in path.read_text()
+
+
+def test_a_saved_pair_records_the_session_it_ran_in(
+    smoke, capsys, monkeypatch, tmp_path, deferred_settings, session_manager, cost_tracker, prices
+):
+    settings = deferred_settings.model_copy(
+        update={"reasoning_effort": "high", "compact_at_tokens": 2000, "compact_to_tokens": 1000}
+    )
+    builder = _cli(smoke, monkeypatch, prices, settings, _pair_script(), session_manager, cost_tracker)
+    out = tmp_path / "out"
+
+    code = smoke.main(["--compaction-pair", "--out-dir", str(out)], settings=settings, build_core=builder)
+
+    assert code == 0, capsys.readouterr().out
+    (path,) = out.glob("pair-*.json")
+    meta = json.loads(path.read_text())["meta"]
+    assert meta["session_key"] == f"baseline:baseline-user:{meta['nonce']}"
+
+
+def test_a_cache_probe_whose_first_request_is_refused_with_the_key_prints_the_verdict_redacted(
+    smoke, capsys, monkeypatch, tmp_path, keyed_settings, prices
+):
+    monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
+    monkeypatch.setattr(smoke, "source_state", lambda repo: {"head": "abc1234", "base": "def5678"})
+    build = _provider_builder(keyed_settings, [Reject(401, f"invalid x-api-key {KEY}")])
+
+    code = smoke.main(["--cache-probe", "--out-dir", str(tmp_path / "out")], settings=keyed_settings, build=build)
+
+    printed = capsys.readouterr().out
+    assert code == 1 and "cache probe: INVALID (chain p1 request A was refused: " in printed
+    assert "invalid x-api-key <redacted>" in printed and KEY not in printed

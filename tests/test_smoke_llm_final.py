@@ -886,7 +886,17 @@ def _pair_script(*, tool_changes=None, third=None, summary="SUMMARY", first_thin
 
 
 async def _pair(
-    smoke, settings, scripted, session_manager, cost_tracker, prices, *, mcp=None, gate=None, at_tokens=None
+    smoke,
+    settings,
+    scripted,
+    session_manager,
+    cost_tracker,
+    prices,
+    *,
+    mcp=None,
+    gate=None,
+    at_tokens=None,
+    nonce="n0nce",
 ):
     async with ScriptedAnthropic(settings, scripted) as llm:
         compactor = Compactor(
@@ -904,7 +914,7 @@ async def _pair(
         core = await _core(smoke, settings, llm, session_manager, cost_tracker, mcp=mcp, compactor=compactor)
         gate = gate or smoke.RequestGate(30, 5.0)
         pair = await smoke.run_compaction_pair(
-            core, settings, gate=gate, nonce="n0nce", prices=prices, emit=lambda _line: None, warmup_s=0.2
+            core, settings, gate=gate, nonce=nonce, prices=prices, emit=lambda _line: None, warmup_s=0.2
         )
     return pair, llm, gate
 
@@ -1677,7 +1687,7 @@ def test_the_dry_run_prints_every_request_with_its_layout_and_parameters_and_no_
     monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
     build = _provider_builder(deferred_settings, [])
 
-    code = smoke.main(["--cache-probe", "--dry-run"], settings=deferred_settings, build=build)
+    code = smoke.main(["--cache-probe", "--dry-run", "--count-prompts"], settings=deferred_settings, build=build)
 
     out = capsys.readouterr().out
     plan = [line for line in out.splitlines() if "check=cache-probe" in line]
@@ -1691,7 +1701,7 @@ def test_the_dry_run_prints_every_request_with_its_layout_and_parameters_and_no_
     assert "chain p1 request A: 12900 prompt tokens, worst case $0.0576" in out
     assert "the sum of the worst cases is $0.3456 " in out and "cache ttl 1h, full prefix" in out
     assert "the gate refuses a request whose own worst case plus the spend so far passes $0.14" in out
-    assert "live stop at 9 requests; nothing was sent" in out
+    assert "live stop at 9 requests; only free token counts were sent, no billed request" in out
     assert (
         "chain p1 request A: messages: user[text:2], system[tool_addition:15]; tools: 50 declared, 30 deferred"
         in layouts[0]
@@ -1721,7 +1731,11 @@ def test_the_chains_to_run_can_be_chosen_and_an_unknown_one_is_refused(
 ):
     monkeypatch.setattr(smoke, "load_price_table", lambda: prices)
     build = _provider_builder(deferred_settings, [])
-    code = smoke.main(["--cache-probe", "--cache-chains", "p4", "--dry-run"], settings=deferred_settings, build=build)
+    code = smoke.main(
+        ["--cache-probe", "--cache-chains", "p4", "--dry-run", "--count-prompts"],
+        settings=deferred_settings,
+        build=build,
+    )
     out = capsys.readouterr().out
     assert code == 0 and "chain p4 request A:" in out and "chain p1 request A:" not in out
     assert "the sum of the worst cases is $0.1152 " in out and "live stop at 5 requests" in out
