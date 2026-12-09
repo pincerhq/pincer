@@ -353,8 +353,8 @@ class ToolPlan:
 class BaseLLMProvider(ABC):
     """Abstract interface every LLM provider must implement."""
 
-    def defers_tools(self, model: str | None = None) -> bool:
-        """Whether a request to this provider (for `model`, else its default) declares every tool once and
+    def defers_tools(self) -> bool:
+        """Whether a request to this provider (for its default model) declares every tool once and
         surfaces the picks through addition messages, given a `ToolPlan`. False unless a provider says so; the
         router answers for its primary."""
         return False

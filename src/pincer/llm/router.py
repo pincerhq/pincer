@@ -393,12 +393,12 @@ class LLMRouter(BaseLLMProvider):
 
     # ── BaseLLMProvider ──────────────────────────────────
 
-    def defers_tools(self, model: str | None = None) -> bool:
+    def defers_tools(self) -> bool:
         """Whether the primary takes its tools deferred. The agent asks before it knows which provider will
         serve a request; every request also carries the conversation's list, so a failover to a provider that
         does not defer sends that list."""
         primary, _ = self._primary_and_failovers()
-        return primary.defers_tools(model)
+        return primary.defers_tools()
 
     async def complete(
         self,

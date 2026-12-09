@@ -268,14 +268,25 @@ async def test_the_default_stream_hands_the_plan_to_complete_whether_or_not_ther
 
 @pytest.mark.parametrize(
     ("model", "expected"),
-    [(None, True), (SONNET, True), ("claude-sonnet-5", False), ("claude-haiku-4-5", False)],
+    [(SONNET, True), ("claude-sonnet-5", False), ("claude-haiku-4-5", False)],
 )
 def test_the_anthropic_leaf_defers_tools_on_an_allow_listed_model(settings, model, expected):
     from pincer.llm.anthropic_common import AnthropicCompatibleProvider
 
-    leaf = AnthropicCompatibleProvider(settings.model_copy(update={"anthropic_model": SONNET}), "anthropic")
+    leaf = AnthropicCompatibleProvider(settings.model_copy(update={"anthropic_model": model}), "anthropic")
 
-    assert leaf.defers_tools(model) is expected
+    assert leaf.defers_tools() is expected
+
+
+def test_no_provider_is_asked_about_a_model_the_agent_does_not_pass_one():
+    """`defers_tools()` answers for the provider's own default model: no caller passes another, so none takes one."""
+    import inspect
+
+    from pincer.llm.anthropic_common import AnthropicCompatibleProvider
+    from pincer.llm.router import LLMRouter
+
+    for owner in (BaseLLMProvider, AnthropicCompatibleProvider, LLMRouter):
+        assert list(inspect.signature(owner.defers_tools).parameters) == ["self"], owner.__name__
 
 
 def test_a_compatible_endpoint_defers_no_tools(settings):
@@ -302,7 +313,7 @@ async def test_the_router_answers_for_its_primary_and_hands_the_plan_to_whoever_
             self.defers = defers
             self.seen: list[Any] = []
 
-        def defers_tools(self, model: str | None = None) -> bool:
+        def defers_tools(self) -> bool:
             return self.defers
 
         async def complete(self, messages=None, **kwargs):  # type: ignore[override]
@@ -657,8 +668,8 @@ async def test_the_switch_is_remembered_and_logged_once_naming_the_endpoint(sett
     assert all(BETA not in betas(llm, n) for n in (1, 2, 3))
     assert all(roles(r) == ["user"] for r in llm.requests[1:])
     assert not endpoint_capabilities(settings, "anthropic").tool_changes
-    # the agent asks per turn: it builds no plan for any spelling of the model once the endpoint is off
-    assert [llm.provider.defers_tools(m) for m in (None, SONNET, "claude-sonnet-5-5-20260301")] == [False] * 3
+    # the agent asks per turn: it builds no plan once the endpoint is off
+    assert llm.provider.defers_tools() is False
     assert [s.feature for s in SWITCHES.listed()] == [Feature.TOOL_CHANGES]
     assert [r.getMessage() for r in caplog.records] == [
         _off_log("anthropic", f"Unexpected value(s) `{BETA}` for the `anthropic-beta` header")

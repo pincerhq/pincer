@@ -213,11 +213,11 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             kwargs["extra_body"] = {"temperature": self._default_temperature if temperature is None else temperature}
         return kwargs
 
-    def defers_tools(self, model: str | None = None) -> bool:
-        """Whether a request for `model` (else the default) takes its tools deferred: an endpoint that takes
+    def defers_tools(self) -> bool:
+        """Whether a request for the default model takes its tools deferred: an endpoint that takes
         mid-conversation tool changes (`anthropic` itself for now) and a model on the allow-list."""
         caps = endpoint_capabilities(self._settings, self._provider_name)
-        return caps.tool_changes and takes_tool_changes(model or self._default_model)
+        return caps.tool_changes and takes_tool_changes(self._default_model)
 
     async def complete(
         self,
