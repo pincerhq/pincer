@@ -507,7 +507,7 @@ def _inbound(pincer_user_id: str = ""):
     ("caller_identity", "thread_owner", "default_user", "expected"),
     [
         ("", "alice", "", "alice"),  # an unknown number calling back on alice's thread
-        ("bob", "alice", "", "alice"),  # the matter is alice's, whoever calls
+        ("bob", "alice", "", "bob"),  # a registered caller on alice's thread keeps their note (#451)
         ("bob", "", "", "bob"),  # a registered caller with no owned thread
         ("", "", "owner", "+4930111222"),  # a stranger: the caller's own key, never the default user
     ],
@@ -531,6 +531,28 @@ async def test_inbound_memory_note_user(settings, monkeypatch, caller_identity, 
     unverified = not caller_identity
     assert note["content"].startswith("[Call note, unverified caller]" if unverified else "[Call note]")
     assert ("unverified_caller" in note["extra_tags"]) is unverified
+
+
+@pytest.mark.parametrize(
+    ("initiator", "pincer_user_id", "expected"),
+    [
+        ("777", "bob", "bob"),  # bob places a call on alice's thread (#451)
+        ("website-demo", "", "alice"),  # no identity: the thread's owner
+    ],
+)
+async def test_outbound_memory_note_user_on_an_owned_thread(settings, monkeypatch, initiator, pincer_user_id, expected):
+    from pincer.voice import threads
+
+    monkeypatch.setattr(threads, "get_thread_manager", lambda settings=None: _OwnedThreads("alice"))
+    status_notify.register_outbound_call("CA_out", user_id=initiator, channel="telegram", pincer_user_id=pincer_user_id)
+    mem = _Mem()
+    registry = ToolRegistry()
+    register_call_tools(registry, settings, memory=mem)
+    with call_context("CA_out"):
+        assert await registry.execute("memory_note", {"note": "Rückruf Freitag"}) == "Note stored."
+    note = mem.stored[0]
+    assert note["user_id"] == expected
+    assert note["content"].startswith("[Call note]")
 
 
 async def test_memory_note_with_nothing_known_is_an_explicit_guest(settings, monkeypatch):

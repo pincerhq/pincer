@@ -145,10 +145,8 @@ def make_memory_note(settings: Any, memory: BaseMemoryBackend | None) -> Any:
         if not body:
             return "Error: empty note."
 
-        # One user for every note of the call, the post-call and thread notes
-        # included (#253): the thread owner, the call's identity, and so on
-        # (`note_user`). Never the turn context's id, which on a call is the
-        # remote party's raw number.
+        # Whose memory: `note_user` (#253, #451). Never the turn context's id,
+        # which on a call is the remote party's raw number.
         from pincer.voice.note_user import log_fallback, note_user_for_call
 
         note_user = await note_user_for_call(call_sid, settings)

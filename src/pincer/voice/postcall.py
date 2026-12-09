@@ -105,8 +105,8 @@ class PostCallProcessor:
         target_label = state.target_name or state.target_number or state.caller_number or "unknown"
 
         # Memory is keyed by the canonical id the owner's chat recall searches
-        # under (#252), not the channel-native id the status push uses. Every
-        # note of the call, the thread's included, goes to one user (#253).
+        # under (#252), not the channel-native id the status push uses. Whose
+        # memory each note goes to: `note_user` (#253, #451).
         note_user = await note_user_for_call(call_sid, self._settings, state)
 
         # Sprint 12: receptionist calls report to the OWNER with the §12 template
@@ -379,7 +379,8 @@ class PostCallProcessor:
     ) -> threads.ThreadUpdate | None:
         """Fold the finished call into its thread; None when threadless.
 
-        The thread note goes to ``note_user``, as the call's other notes do (#253).
+        The thread note's user is `ThreadManager._thread_note_user`'s, not
+        necessarily ``note_user`` (#451).
 
         Best effort on purpose: thread bookkeeping is a convenience layer over
         the call, and a failure in it must never cost the user the report they
