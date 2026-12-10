@@ -292,6 +292,22 @@ def test_changed_services_build_a_new_factory(env):
     assert second.auth.services == ["calendar"]
 
 
+def test_a_token_granting_no_service_drops_the_shared_factory(env):
+    """A token that loses every scope is None, like the switch turned off; the token granting them
+    again builds a fresh factory, even with the same grant and client as the dropped one."""
+    oauth_dir, _ = env
+    _write_files(oauth_dir, ALL_SCOPES)
+    first = get_google_factory()
+    assert first is not None
+
+    _write_files(oauth_dir, ["openid"])  # same refresh token and client, no configured service granted
+    assert get_google_factory() is None
+
+    _write_files(oauth_dir, ALL_SCOPES)
+    second = get_google_factory()
+    assert second is not None and second is not first
+
+
 def test_a_rotated_client_secret_in_the_token_file_builds_a_new_factory(env):
     oauth_dir, _ = env
     _write_files(oauth_dir, ALL_SCOPES)

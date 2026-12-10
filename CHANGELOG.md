@@ -211,6 +211,23 @@ Always on, without setting anything:
 
 ### Changed
 
+#### Google Workspace: one shared session per process (#317)
+
+- The Google tools, the upcoming-event reminders, the morning briefing, the MCP
+  `pincer_calendar_today` alias and Gmail send now share one Google session:
+  one token load and refresh, one set of API clients and one cache of each
+  calendar's timezone. Before, each built its own, so the same calendar's zone
+  was fetched up to four times every few minutes.
+- The integration switch and the token are still read on every check. A re-auth
+  (`pincer google setup`), a rotated OAuth client secret or a changed service
+  list starts a new session for callers that ask after the change; the tools
+  and readers already running keep theirs until a restart, as before.
+- Every Google API request now opens its own connection (with the client's
+  default timeout), because the shared clients run requests from several
+  threads at once. There is no keep-alive between calls.
+- `Google Workspace token loaded` is logged once per token change, not on every
+  `GET /api/integrations`.
+
 #### A registered caller on another user's call thread keeps the call's notes (#451)
 
 - When a registered user places a call on another user's thread
