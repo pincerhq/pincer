@@ -65,7 +65,9 @@ INVALID_DATE_TIME_MESSAGE = (
     "optionally followed by an offset or an uppercase Z (no Feb 30, no 25:00)."
 )
 
-# One resolver (and so one zone cache) per Google service factory.
+# One resolver (and so one zone cache) per Google service factory. get_google_factory shares one
+# factory per token state within a process, so callers resolved under the same token (the tools,
+# the background calendar readers) share one zone cache.
 _RESOLVERS: weakref.WeakKeyDictionary[Any, CalendarTimezoneResolver] = weakref.WeakKeyDictionary()
 
 

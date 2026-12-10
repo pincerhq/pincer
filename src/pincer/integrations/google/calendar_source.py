@@ -7,6 +7,13 @@ is disabled or no token is configured), and calendar reads also need
 ``calendar`` among the services the factory serves. Switched off means no
 calendar call at all.
 
+The factory is the one ``get_google_factory`` shares within the process, so
+the tools and the readers that resolve under the same token use one token, one
+service cache and one calendar-zone cache. After a re-auth, later callers get a
+new factory while readers that already resolved keep theirs (see below), so the
+sharing holds until the restart that rule asks for anyway. ``pincer mcp serve``
+is another process with its own factory.
+
 The factory is resolved once, lazily, and cached — including "unavailable" —
 for the life of the reader, like the tool registry: a token added later needs
 a restart. Re-resolving on every 60-second tick would re-probe the token and

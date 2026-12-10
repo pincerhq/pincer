@@ -440,6 +440,31 @@ async def test_a_dropped_connection_warns_once_then_debug_without_a_traceback(
     assert "TimeoutError" in records[0].getMessage()
 
 
+# ── One factory for every reader ─────────────────────────────────────────────
+
+
+async def test_tools_reminder_briefing_and_mcp_alias_share_one_factory_and_zone_cache(triggers, briefing, fake) -> None:
+    """The tools, the reminder loop, the briefing and the MCP alias use one Google factory, so a
+    calendar zone fetched by one of them is not fetched again by the others."""
+    from pincer.integrations.google import get_google_factory
+    from pincer.integrations.google.tools_calendar import google__list_events
+    from pincer.mcp.calendar_alias import CalendarTodayAlias
+
+    tools_factory = get_google_factory()  # what the tool bootstrap registers the tools with
+    assert tools_factory is not None
+    today = datetime.now(KYIV).date().isoformat()
+    _seed(fake, "Standup", _in_minutes(10))
+
+    await google__list_events(tools_factory, "primary", time_min=today, time_max=today)
+    await _tick(triggers)
+    section = await briefing._calendar()
+    listing = await CalendarTodayAlias()()
+
+    assert len(fake.sent("events.list")) == 4  # precondition: every reader really read the calendar
+    assert "Standup" in section and "Standup" in listing and _sent(triggers)
+    assert len(fake.sent("calendars.get")) == 1  # one zone lookup, shared by all four
+
+
 # ── Briefing ─────────────────────────────────────────────────────────────────
 
 

@@ -22,6 +22,7 @@ Setup::
 from __future__ import annotations
 
 import logging
+import threading
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pincer.core.log_once import LogOnce
@@ -40,13 +41,48 @@ _PARTIAL_SCOPE_LOG = LogOnce(_log)
 _partial_scope_state: _ScopeState | None = None
 
 
-class _ScopeState(NamedTuple):
-    """The token state a partial-scope warning was logged for."""
+class _TokenIdentity(NamedTuple):
+    """Which grant a token is: where it comes from and its fingerprint (see
+    ``GoogleAuth.token_fingerprint``: a re-auth changes it, an access-token refresh does not)."""
 
     source: str
     token_path: str
-    token_fingerprint: str  # changes on a re-auth, even one that misses the same scopes again
+    token_fingerprint: str
+
+
+def _token_identity(auth: GoogleAuth) -> _TokenIdentity:
+    return _TokenIdentity(auth.source, str(auth.token_path), auth.token_fingerprint())
+
+
+class _ScopeState(NamedTuple):
+    """The token state a partial-scope warning was logged for."""
+
+    token: _TokenIdentity
     skipped: tuple[str, ...]
+
+
+class _FactoryKey(NamedTuple):
+    """The token state a shared factory was built for: a new state gets a new factory."""
+
+    token: _TokenIdentity
+    client: str  # GoogleAuth.client_fingerprint: a rotated client secret needs a new GoogleAuth
+    services: tuple[str, ...]
+
+
+# One factory per token state, shared by every caller of get_google_factory in this process
+# (the tools, the reminder and briefing readers, the MCP calendar alias, Gmail send): one
+# GoogleAuth, one service cache and one calendar-zone cache (resolver_for is keyed by factory)
+# instead of one per caller. Locked, unlike _partial_scope_state: two threads racing past an empty
+# slot would hand out two factories, while a race on the warning state at worst logs once more.
+_shared_lock = threading.Lock()
+_shared: tuple[_FactoryKey, GoogleServiceFactory] | None = None
+
+
+def reset_shared_factory() -> None:
+    """Forget the shared factory: the next get_google_factory builds a new one (used by tests)."""
+    global _shared
+    with _shared_lock:
+        _shared = None
 
 
 def reset_partial_scope_warning() -> None:
@@ -62,7 +98,7 @@ def _scope_state(resolved: tuple[GoogleAuth, list[str], list[str]] | None) -> _S
     if resolved is None or not resolved[1]:
         return None
     auth, skipped, _missing = resolved
-    return _ScopeState(auth.source, str(auth.token_path), auth.token_fingerprint(), tuple(skipped))
+    return _ScopeState(_token_identity(auth), tuple(skipped))
 
 
 def _note_partial_scope_state(state: _ScopeState | None) -> None:
@@ -147,12 +183,23 @@ def get_google_factory() -> GoogleServiceFactory | None:
     Performs an eager scope check so a stale token is surfaced at startup
     (with a clear warning) rather than mid-conversation when a tool is invoked.
     Services whose scopes are missing are skipped; the rest stay enabled.
-    """
-    from pincer.integrations.google.service_factory import GoogleServiceFactory
 
+    The switch and the token file are re-read on every call (that is what keeps the switch
+    live), but the factory is shared within the process: while the token state (source, path,
+    grant, OAuth client, services) is unchanged every caller gets the same instance, so the tools, the
+    background calendar readers, the MCP alias and Gmail send share one ``GoogleAuth`` (one
+    credentials load and refresh), one service cache and one zone cache. "Token loaded" is
+    logged once per state, not per call.
+
+    A changed state (re-auth, rotated client secret, other services) builds a new factory for later callers; callers
+    that already hold the old one (the registered tools, readers that resolved at startup) keep
+    it until a restart, as before. A disabled integration returns None and drops the shared
+    factory. Another process (``pincer mcp serve``, the standalone server) has its own.
+    """
     resolved = _resolve_auth()
     _note_partial_scope_state(_scope_state(resolved))
     if resolved is None:
+        reset_shared_factory()
         return None
     auth, skipped, missing = resolved
 
@@ -170,13 +217,27 @@ def get_google_factory() -> GoogleServiceFactory | None:
             else "pincer google setup",
         )
     if not auth.services:
+        reset_shared_factory()
         return None
+    return _shared_factory(auth)
 
+
+def _shared_factory(auth: GoogleAuth) -> GoogleServiceFactory:
+    """The process's factory for ``auth``'s token state, built (and logged) on the first call."""
+    from pincer.integrations.google.service_factory import GoogleServiceFactory
+
+    global _shared
+    key = _FactoryKey(_token_identity(auth), auth.client_fingerprint(), tuple(auth.services))
+    with _shared_lock:
+        if _shared is not None and _shared[0] == key:
+            return _shared[1]
+        factory = GoogleServiceFactory(auth)
+        _shared = (key, factory)
     _log.info(
         "Google Workspace token loaded from %s",
         "PINCER_GOOGLE_TOKEN_JSON" if auth.source == "env" else auth.token_path,
     )
-    return GoogleServiceFactory(auth)
+    return factory
 
 
 # The tools a service's other tools need to work on something that already exists: with tool selection on,

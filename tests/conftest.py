@@ -142,6 +142,17 @@ def _reset_google_oauth_logs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _reset_shared_google_factory() -> Iterator[None]:
+    """get_google_factory shares one factory per process: a factory built in one test (its token,
+    services and caches) must not be handed to the next."""
+    from pincer.integrations.google import reset_shared_factory
+
+    reset_shared_factory()
+    yield
+    reset_shared_factory()
+
+
+@pytest.fixture(autouse=True)
 def _reset_skill_service() -> Iterator[None]:
     """The SkillService is a per-process singleton built from the first settings
     that ask for it; a test's mocked settings must not leak into the next test."""
