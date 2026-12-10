@@ -72,6 +72,8 @@ ROLE_FIELDS: dict[str, tuple[str, ...]] = {
     "raw": ("assistant", "system"),
     "wire": ("assistant", "system"),
     "context": ("user",),
+    # The tools a message surfaced (deferred tools): added by migration 0039
+    "tool_additions": ("user", "tool_result"),
     "channel_message_id": ("user",),
     "updated_at": ("user",),
 }
@@ -114,6 +116,8 @@ class SessionMessage(SQLModel, table=True):
       after a reload is the one sent before it.
     - `images`: `[{sha256, media_type}]`, the bytes in `pincer_session_images`.
     - `context`: the per-turn context of a user message (recalled memories, the time).
+    - `tool_additions`: `[name]`, the tools surfaced with a user message or a tool result (deferred tools:
+      the model is given them by a system message after it). Never shown to people.
     - `channel_message_id`, `updated_at`: the messenger's id of a user message, and when it was
       edited there. User messages only.
     - `is_error` on an assistant message: a reply cut short (the client went away while it streamed);
@@ -156,6 +160,7 @@ class SessionMessage(SQLModel, table=True):
     tool_calls: list[dict[str, Any]] | None = Field(default=None, sa_column=Column(JsonDocument))
     images: list[dict[str, Any]] | None = Field(default=None, sa_column=Column(JsonbDocument))
     context: str | None = Field(default=None, sa_column=Column(Text()))
+    tool_additions: list[str] | None = Field(default=None, sa_column=Column(JsonDocument))
     raw: list[dict[str, Any]] | None = Field(default=None, sa_column=Column(JsonDocument))
     wire: str | None = Field(default=None, sa_column=Column(Text()))
     channel_message_id: str | None = Field(default=None, sa_column=Column(Text()))

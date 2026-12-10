@@ -378,9 +378,10 @@ The `pincer_user_id` is the unified cross-channel identity — the same ID regar
 
 ### Tool selection (tool RAG)
 
-OpenAI-compatible APIs reject requests with more than 128 tools. When the
-default or a failover provider is OpenAI-wire and the registry holds more than
-`PINCER_TOOL_SELECTION_MAX` tools (default 127, at most 127), each chat turn
+Every provider takes a long tool list at a price (OpenAI-compatible APIs even
+reject more than 128 tools), so when the registry holds more than
+`PINCER_TOOL_SELECTION_MAX` tools (default 50, at most 127: the bound keeps
+OpenAI's limit out of reach on any wire, also after a failover), each chat turn
 sends only:
 
 1. the `PINCER_TOOL_SELECTION_DEFAULT` tools (phone, `send_file`/`send_image`,
@@ -390,17 +391,183 @@ sends only:
 3. tools already called in the conversation,
 4. the tools that best match the request, filling the slots up to
    `PINCER_TOOL_SELECTION_MAX` minus `PINCER_TOOL_SELECTION_HEADROOM` (default
-   27, so 100 tools).
+   15, so 35 tools).
+
+A tool that is sent brings its *companions*, the tools it is used with. A
+tool and its companions are sent together or not at all, so a cut never
+separates them, not even when the always-sent tools pass the cap. A
+conversation's saved list that lacks a tool's companions gets them appended on
+its next turn. Every Google Docs tool brings the ones that read, edit and
+find an existing document (`google__get_doc_content`,
+`google__get_doc_structure`, `google__insert_text`, `google__replace_text`,
+`google__search_drive_files`, `google__list_recent_files`). Every Drive tool
+brings Drive search, recent files and file metadata. So a turn that ranks only
+`google__create_doc` can still open a document made in an earlier conversation.
+At debug level, each ranked turn logs the Google tools it left out.
+
+When a task needs a tool that was not sent, the model calls `find_tools` with a
+short description of the task.
+- Under `pincer run`, it is always sent, ahead of the default tools, and
+  declared normally in deferred mode, whatever `PINCER_TOOL_SELECTION_DEFAULT`
+  holds. The system prompt tells the
+  model to use it.
+- The best matches from the memory server's index, with their companions, are
+  sent from the model's next step on, as head tools.
+- A scheduled run limited to `allowed_tools` searches only those.
+- Without the memory server, `find_tools` fails with a tool error saying that
+  tool search is unavailable. Repeated failures count toward the agent's
+  consecutive-error stop. The standalone API server does not register it.
 
 A conversation's first selection goes out in registry order. Later turns keep
 that list and append, at the end, the tools they need that it lacks: the three
 kinds above that are missing, plus the top `PINCER_TOOL_SELECTION_HEADROOM`
-ranked matches. The tools already sent stay the same prompt prefix, so OpenAI's
-cache keeps hitting. The list is kept with the session, so it survives a
-restart. Only when appending would pass `PINCER_TOOL_SELECTION_MAX` is the list
-selected afresh, which costs one cache miss. Anthropic-only setups always get every tool: Anthropic has no
-cap, and it caches the whole tools block as a static prefix, which a per-turn
-selection would invalidate. Voice calls keep their own tool filter.
+ranked matches. The tools already sent stay the same prompt prefix, so the
+provider's cache keeps hitting (on Anthropic, a turn that appends tools still
+re-writes the cache once, because the tools come first in the prompt). The list is kept with the
+session, so it survives a restart, and a conversation stored before selection
+reached Anthropic selects its list on its next turn. Appending stops at
+`PINCER_TOOL_SELECTION_MAX`; the list is selected afresh, which costs one cache miss, only when it has
+no room for a tool the turn needs: a head tool it lacks, or a top-ranked match it lacks while no slot is free
+(only the top `MAX` minus the head matches count, up to `HEADROOM`: the ones a fresh list could hold). Scheduled and other headless runs select fresh on every run. Voice
+calls keep their own tool filter and do not use the selector.
+
+When tools 1-3 are more than a fresh list fills (`MAX - HEADROOM`), they are all
+sent, so fewer than `HEADROOM` slots stay free and the best ranked matches
+take those; a warning says so once and names the fix: raise
+`PINCER_TOOL_SELECTION_MAX` or shorten `PINCER_TOOL_SELECTION_DEFAULT`. When
+they exceed `MAX`, the tail is cut (recently called tools first, then memory
+tools from the end, then default tools) and a warning names what was dropped,
+once per distinct set.
+
+On a turn where selection applies, orphaned tool calls and results in the history
+are repaired before the turn's tools are chosen, on every wire, and the repaired
+session is saved ("Repaired orphaned tool pairs" at INFO). Known limit: when the
+always-sent tools take the free slots of a fresh list (above about 35 of them), a
+full list is selected afresh, in registry order, only on a turn whose top matches
+(as many as the head leaves slots for) include a tool it lacks, and the matches
+appended earlier are dropped; while those top matches are unchanged the list is kept. A conversation in list mode (OpenAI wire,
+a model other than Sonnet 5.5, a fallback to list) re-writes its tool block cache
+on that turn, deferred mode is not affected. Known gap: once the memory server has
+offered its ranking tool, selection counts it as able to rank until restart; if its
+index never syncs, an Anthropic-only deployment still trims in registry order.
+
+An explicit `PINCER_TOOL_SELECTION_HEADROOM` must stay below `MAX`: with the
+default `MAX` of 50, a headroom of 50 or more fails at startup unless you also
+raise `MAX`.
+
+Without the memory server connected (the standalone `pincer serve`, or a
+`pincer run` that does not configure it or whose server is down) there is nothing to rank on and no memory tools, so
+a selector could only cut the registry in registry order. There it only selects
+(default and recent tools first, then registry order) when an OpenAI-wire
+provider is reachable, whose 128-tool limit can bite, and sends every tool
+otherwise: an Anthropic-only deployment keeps sending its whole list, with no
+deferred mode (that needs the selector). Pincer asks on every turn, so a memory
+server that connects later turns selection on from then (the conversation's next
+request re-writes its tools and system prompt cache once, because the tools sent
+and the prompt's tool hints change), and once it has been seen connected a drop
+does not switch selection off under a conversation; nothing reverses it. While it
+waits, one INFO line says that every tool is sent as a list. With
+the memory server connected, `pincer run` selects above the cap, and the web chat
+shares that agent.
+
+**Deferred tools (`anthropic` with `claude-sonnet-5-5`).** On the built-in
+`anthropic` provider and that model (no other, and no compatible endpoint unless
+`PINCER_TOOL_CHANGES_PROVIDERS` names it), the
+growing list above would re-write Claude's prompt cache on every append, because
+the tools come first in the prompt. So there Pincer declares every registered
+tool once, in registry order: the default tools and the memory server's tools
+normally, all others with `defer_loading` (which the API does not bill). The
+tools the selector picks reach the model in a system-role `tool_addition`
+message placed after the user message of the turn that picked them (beta
+`inline-tools-2026-09-15`), and the declared tools never change, nor does the
+system prompt, which is built from the whole registry in this mode (its tool
+hints and its MCP server block cover every tool). User and tool-result messages
+store the names of the tools they surfaced (`tool_additions`, migration 0039; a
+skill load's ride on the last tool result of its step), so the additions are
+sent again in place on every request and after a restart. A turn names the tools of its list
+that the conversation has not been given yet: after a compaction or a cut the
+next turn surfaces what went with the removed messages, and a conversation whose
+list was built before this (or on OpenAI) is surfaced whole by its first turn,
+about 208 tokens per surfaced tool, once ($0.0005 per tool at the 5-minute write
+rate; 15 tools are 3,125 tokens). The record is written on every wire, so a
+conversation that fails over keeps it. A request retried after a history cut
+surfaces, in that same request, the tools the cut messages had surfaced.
+Scheduled and other headless runs work the same way; voice calls do not use it.
+The session's tool list is unchanged and is what OpenAI-wire requests and a
+failover send. The documentation also names Opus 4.8, 5 and 5.5, Fable 5, 5.1 and
+5.2, Mythos 5, 5.1 and 5.2 and Haiku 5.5 for this beta; they are not measured
+here, so they keep the list, as does every other model.
+
+A tool is surfaced once in a whole request: a name that an earlier addition of
+the request already carries is left out of a later one. A turn whose core set is
+empty (no default tool and no memory server tool is registered for it, for
+example a headless `allowed_tools` subset) is sent in list mode, because the API
+wants one tool declared normally. Deferred mode is decided by the primary
+provider alone: a turn that fails over from Claude to an OpenAI-wire provider
+sends the conversation's list, about `MAX - HEADROOM` tools, with the system
+prompt built for the deferred request, so the prompt names tools that request
+does not carry (issue #300); and a conversation whose primary is OpenAI-wire and
+whose failover is Claude sends Claude the appending list, so an addition
+re-writes its prompt cache as before. Both are bounded to the failed-over
+request.
+
+A server compaction of a deferred conversation repeats the turn it summarizes (the same declared tools, system prompt
+and additions), so the compaction call is a cache read. The next turn surfaces the tools of the replaced messages
+again, once: one addition after the compaction block (it follows the turn's user message), or, after a summary-model
+compaction (an endpoint without server compaction), the last exchange's record in place plus one addition for the
+rest. The session's tool list does not change, the size estimate that decides when to compact ignores the records,
+and a conversation fails over to an OpenAI-wire provider with its list in the same order and comes back to Claude
+with its additions unchanged. The compaction block reports the tools it summarized (`tool_changes`); Pincer sends
+the block back unchanged and its own addition after it names the same tools again, which the API accepts (measured
+live). A compaction the endpoint rejects for the tool-changes beta (or the thinking-binding beta) switches that feature off
+for it like any other request and is asked again in the same call, list-shaped; one the endpoint rejects for the
+compaction beta itself fails the call, and the summary model compacts instead.
+
+An endpoint that rejects the beta falls back by itself. These answers switch
+deferred tools off for that endpoint only:
+
+- `inline-tools-2026-09-15` named as an unknown beta in an `anthropic-beta`
+  header error;
+- `defer_loading` or `tool_addition: Extra inputs are not permitted`;
+- "`tool_addition` blocks require anthropic-beta: <beta>" (what a gateway that
+  strips our header gets; measured live on Anthropic direct);
+- the schema's own 400 to a `tool_addition` message from an endpoint that does
+  not know the beta: `messages.N.role: Input should be 'user' or 'assistant'`,
+  or `Input tag 'tool_addition' found using 'type'` (these two are matched but
+  unmeasured live: no such endpoint was available).
+
+Pincer then logs one WARNING naming the endpoint and quoting the matched text of
+its answer (at most 200 characters, never the rest of its message), retries the
+same call with the conversation's list and no additions and no beta, and sends the
+list from then on. The switch lasts until restart, so a restart costs one
+rejected request per endpoint; the next turn's system prompt follows the tools
+sent again, the rest of the failed turn keeps the whole-registry prompt, and
+`/api/doctor` of the running agent lists the switch. A call is retried as long as
+an answer switches something off, so an endpoint that rejects its betas one field
+at a time (a gateway that strips the `anthropic-beta` header: the binding field,
+then the addition, then a stored compaction block) answers the first message
+after at most three retries, with one WARNING per feature. Any other 400,
+including Pincer's own (an addition naming an undeclared tool, a cache
+breakpoint on a deferred tool), fails the call and switches nothing off. A
+compatible endpoint is tried deferred only when `PINCER_TOOL_CHANGES_PROVIDERS`
+lists it (`none` lists no endpoint) and `PINCER_SERVER_COMPACTION_PROVIDERS` lets
+it take betas; the default is `anthropic`, so Foundry stays on the list. A gateway
+that rejects the fields in a wording not listed here fails that message: pass one
+live request after listing it.
+
+Measured live on Anthropic direct, `claude-sonnet-5-5`, 234 tools, cold cache:
+deferred definitions are not billed (a probe counted 9,443 prompt tokens against
+51,810 with every tool declared) and a turn that appends tools cost 6.5 times less
+than editing the tool list; the first request of a conversation costs $0.046
+against $0.208 (22.3%, from unrounded totals) with `PINCER_PROMPT_CACHE_TTL=1h` and $0.033 against $0.131
+at `5m`; a five-turn script costs $0.086 against $0.241 (35.7%) at `1h`; no thinking
+block was dropped and the tools and the system prompt were read from the cache on
+every request. Known limit: with adaptive thinking the addition of the previous
+turn is written again by the next request (`thinking: between_tools` reads it
+back), which raises the second request from $0.007 to $0.014; Pincer does not
+change the thinking setting for it. Whether that miss depends on the model having
+thought in its previous reply is not established (one run). The 20 always-included
+tools are 5,278 tokens.
 
 The ranking query is the user's message plus the end of the assistant message
 it answers, so a short "ja, bitte" to a proposal still ranks the proposed tool.
@@ -408,8 +575,19 @@ When a skill is loaded mid-turn (`load_skill`, in chat and in scheduled
 actions), the turn's tools are selected again with the skill's text first, so
 the skill can reach tools the message didn't rank; tools already called stay,
 and a scheduled action still picks only from its `allowed_tools`. The system
-prompt is rebuilt with the new set, so its tool hints match. A failed load
-(`Error: no skill named …`) changes nothing.
+prompt is rebuilt with the new set, so its tool hints match. In deferred mode
+the prompt never changes: the skill's newly ranked tools arrive in a
+`tool_addition` message directly after the tool results of the step that loaded
+the skill, recorded on the last of those results (so it is sent again in place
+on later requests). A failed load (`Error: no skill named …`), or a skill whose
+tools the conversation already holds, adds nothing; in list mode a skill load
+appends to the conversation's list.
+
+A `tool_addition` message always follows a whole run of consecutive user
+messages or tool results, never one of them in the middle: the API takes a
+system message only as the last entry or before an assistant message. A user
+message that was saved without a reply therefore no longer makes every later
+request of the conversation invalid.
 
 Ranking runs on the memory server: its `tool_index_sync` / `tool_index_search`
 tools embed tool names and descriptions with

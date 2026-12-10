@@ -111,6 +111,7 @@ class ScriptedLLM(BaseLLMProvider):
         max_tokens: int | None = None,
         temperature: float | None = None,
         system: str | None = None,
+        tool_plan: Any = None,
     ) -> LLMResponse:
         offered = {t["name"]: str(t.get("description", "")) for t in tools or []}
         self.offered.append(set(offered))
@@ -338,6 +339,7 @@ class _OneCallLLM(BaseLLMProvider):
         system: str | None = None,
         reasoning_effort: str | None = None,
         thinking: str | None = None,
+        tool_plan: Any = None,
     ) -> LLMResponse:
         self.offered.append({t["name"] for t in tools or []})
         last_user = max(i for i, m in enumerate(messages) if m.role == MessageRole.USER)

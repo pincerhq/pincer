@@ -45,9 +45,9 @@ async def transcribe_voice(
     ext = _MIME_TO_EXT.get(mime_type, "ogg")
 
     try:
-        from openai import AsyncOpenAI
+        from pincer.llm.openai_common import build_openai_client
 
-        client = AsyncOpenAI(api_key=api_key)
+        client = build_openai_client(api_key)
         audio_file = io.BytesIO(audio_data)
         audio_file.name = f"voice.{ext}"
 

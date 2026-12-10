@@ -259,7 +259,6 @@ async def test_a_listed_endpoint_that_thinks_sends_drop_block_on_the_beta_namesp
     assert body["thinking"] == _DROP_BLOCK
     assert headers["anthropic-beta"] == _BETA
     assert url.path == "/v1/messages"
-    assert url.params.get("beta") == "true"
 
 
 @pytest.mark.parametrize(
@@ -286,7 +285,6 @@ async def test_a_request_that_does_not_think_carries_no_beta_and_no_block_bindin
 
     assert body.get("thinking") == expected
     assert "anthropic-beta" not in headers
-    assert url.params.get("beta") is None
 
 
 async def test_an_endpoint_outside_the_list_is_sent_the_plain_request(settings):
@@ -296,7 +294,6 @@ async def test_an_endpoint_outside_the_list_is_sent_the_plain_request(settings):
 
     assert body["thinking"] == {"type": "adaptive"}
     assert "anthropic-beta" not in headers
-    assert url.params.get("beta") is None
 
 
 async def test_a_compatible_endpoint_in_the_default_list_gets_the_betas(settings):

@@ -37,6 +37,7 @@ class ScriptedProvider(BaseLLMProvider):
         system=None,
         reasoning_effort=None,
         thinking=None,
+        tool_plan=None,
     ):
         raise AssertionError("voice turns must not use complete()")
 
@@ -50,6 +51,7 @@ class ScriptedProvider(BaseLLMProvider):
         system=None,
         reasoning_effort=None,
         thinking=None,
+        tool_plan=None,
     ):
         self.calls.append(
             {
@@ -84,6 +86,7 @@ class CompleteOnlyProvider(BaseLLMProvider):
         system=None,
         reasoning_effort=None,
         thinking=None,
+        tool_plan=None,
     ):
         self.calls = [*getattr(self, "calls", []), {"reasoning_effort": reasoning_effort, "thinking": thinking}]
         return LLMResponse(content="Full answer at once.", model="m", input_tokens=10, output_tokens=5)
@@ -196,6 +199,7 @@ class TestStreamVoiceTurn:
                 system=None,
                 reasoning_effort=None,
                 thinking=None,
+                tool_plan=None,
             ):
                 self.calls.append({"messages": list(messages)})
                 return LLMResponse(content="Gern auf Deutsch.", model="m", input_tokens=1, output_tokens=1)

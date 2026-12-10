@@ -31,6 +31,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unless they answer `y` to the prompt and parse the `API key: …` /
   `Password: …` line; without a terminal they get exit code 3 instead.
 
+#### `PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER`: the old key header for compatible endpoints
+
+- A gateway or proxy that reads only `X-Api-Key` rejects the bearer token the 2.x SDK sends. With the new setting
+  `true` (default `false`), the Anthropic-compatible endpoint's key is sent as `X-Api-Key: <key>` and no
+  `Authorization` header; a keyless endpoint gets the placeholder `none`, as before the upgrade. It never applies
+  to the built-in `anthropic` provider, whose key stays a bearer token. Beta requests, streaming, SDK retries and
+  failover use the same header.
+- The key goes only to the endpoint's own origin. Redirects are followed as before, but the HTTP layer strips
+  `Authorization` when a redirect leaves the origin and would copy `X-Api-Key` along, so Pincer drops the key on
+  every hop that is not the endpoint's origin (and it does not come back if a later hop returns to it).
+- The origin includes the scheme, on purpose (it fails safe): an `http` base URL whose endpoint redirects to `https`
+  on the same host is another origin, so the key is dropped on the `https` hop and the request is refused as
+  unauthenticated. Configure the `https` base URL.
+- Verified with a mock transport only: the deployment this was built for configures no Anthropic-compatible
+  endpoint, so no live request to a gateway was possible. Pass one live request to each compatible endpoint after
+  upgrading.
+
+#### `PINCER_PROMPT_CACHE_TTL`: Claude's cache lifetime, `5m` (default) or `1h`
+
+- New setting with the two lifetimes the Anthropic API takes. It sets the explicit cache breakpoints on the tools
+  and the system prompt. The default is `5m`, the API's own default kind (the breakpoints carry no `ttl`); `1h`
+  sends the 1-hour kind. The conversation's automatic breakpoint stays at 5 minutes, and OpenAI-wire endpoints are
+  unaffected.
+- Behaviour change against the 1-hour breakpoints of #357 (below): without the setting the prefix is now cached
+  for 5 minutes. Set `PINCER_PROMPT_CACHE_TTL=1h` to keep the previous behaviour.
+- Consequences of `5m`: a cache write costs 1.25x the input price instead of 2x (Sonnet 5.5: $2.50 against $4.00
+  per million tokens), so the first request of a conversation pays less to write its prefix (about $0.023 instead
+  of $0.037 for a 9,300-token prefix). The cached prefix expires after 5 minutes without a request (every request
+  that reads it renews it), so a conversation idle for longer writes the prefix again (about $0.023 at that
+  size) where `1h` would have read it ($0.001).
+- Break-even, arithmetic only (list prices, a 9,254-token prefix; not measured): `1h` costs $0.014 more per
+  conversation start and saves $0.022 for each resumption after a pause of more than 5 minutes (within the hour),
+  so `1h` is cheaper when a conversation resumes after such a pause more than about 0.6 times per start.
+- Any other value (`30m`, `1H`) stops startup with a message naming `5m` and `1h`. An empty environment variable
+  counts as unset, as for every setting, so it means `5m`: write `1h` to get the hour.
+- Cost records store writes by lifetime and price each at its own `[pricing]` rate; rows written from now on carry
+  5-minute writes unless `1h` is set.
+- Measured on `claude-sonnet-5-5` with the same two prompts: the first request of a conversation costs $0.131 at
+  `5m` and $0.208 at `1h` on the old code (full tool list) and $0.033 at `5m` and $0.046 at `1h` on the new code.
+  A 5-minute cache is read back only while the conversation continues within five minutes.
+
 #### Voice: email addresses said on a call are parsed and confirmed (#295)
 
 - German and English addresses are recognised from natural speech, letter by
@@ -170,6 +211,17 @@ Always on, without setting anything:
 
 ### Changed
 
+#### A registered caller on another user's call thread keeps the call's notes (#451)
+
+- When a registered user places a call on another user's thread
+  (`thread_id`), or calls in on it, the call's outcome, follow-up, email and
+  in-call `memory_note` notes now go to that caller's memory, so their own
+  recall finds the call. Before, they all went to the thread's owner.
+- The thread note (`thread:{id}`, the matter's rolling summary) still goes to
+  the thread's owner only. The caller does not recall it.
+- Unregistered callers are unchanged: on an owned thread their notes go to the
+  owner, marked `unverified caller`; otherwise to their own number.
+
 #### `pincer run` starts without a messaging channel
 
 - With no Telegram, WhatsApp, Discord, Signal, Slack, Teams or voice channel
@@ -181,6 +233,168 @@ Always on, without setting anything:
 - Web chat asks for tool approval with or without a messaging channel. Before,
   without Telegram, WhatsApp or Teams, tools that need approval ran without
   asking.
+
+#### Sonnet 5.5 on Anthropic declares every tool once and is given its picks by messages (deferred tools)
+
+- On the built-in `anthropic` provider with `claude-sonnet-5-5` (no other model, and no compatible endpoint unless
+  `PINCER_TOOL_CHANGES_PROVIDERS` names it), a conversation above `PINCER_TOOL_SELECTION_MAX` tools no longer sends a
+  growing tool list. Every registered tool is declared once, in registry order: the default tools and the memory MCP
+  server's tools normally, all others with `defer_loading`, which the API does not bill. The tools a turn picks reach
+  the model through a system-role `tool_addition` message placed after that turn's user message (beta
+  `inline-tools-2026-09-15`). The declared tools and the system prompt are identical for the whole conversation, so
+  an addition no longer re-writes the prompt cache or makes the API drop earlier thinking blocks.
+- The system prompt is built from the whole registry in this mode, so its tool hints cover every tool and a skill
+  loaded mid-turn does not rebuild it; the skill's tools are surfaced in the same turn. Scheduled and other headless
+  runs use the same mode. Voice calls are unchanged.
+- User and tool-result messages store the names of the tools surfaced with them (a turn's picks ride on its user
+  message, a skill load's on the last tool result of its step): new nullable JSON column `tool_additions` on
+  `pincer_session_messages` (migration 0039; the downgrade is runnable, it drops the column and the records, no
+  row). The additions are sent again in place on every later request and after a restart. A message cut from the
+  history takes its record with it and the next turn surfaces what is missing; a list built before this change is
+  surfaced whole by its first deferred turn (about 208 tokens per tool, once).
+- The conversation's list in the session metadata is unchanged and still drives OpenAI-wire requests and a failover
+  to them. Every other model and endpoint keeps the list as before.
+- An endpoint that rejects the beta never fails a message. A recognised rejection (an unknown beta,
+  `defer_loading` / `tool_addition` as extra inputs, "`tool_addition` blocks require anthropic-beta: <beta>", or the
+  schema's own 400 to a `tool_addition` message) switches deferred tools off for that endpoint until restart, logs
+  one WARNING that quotes what the endpoint said (at most 200 characters), and the same call is retried in list
+  mode, again for each further feature the endpoint rejects (a gateway that strips the `anthropic-beta` header
+  rejects the thinking-binding field, the addition and a stored compaction block one after the other: at most
+  three retries, one WARNING each, the message is answered). Our own 400s about deferred tools are bugs and never switch it off. The wordings are listed in
+  [docs/guides/mcp-guide.md](docs/guides/mcp-guide.md#tool-selection-tool-rag).
+- New setting `PINCER_TOOL_CHANGES_PROVIDERS` (default `anthropic`; `none` = no endpoint): the endpoints sent their
+  tools deferred. A compatible endpoint such as Foundry stays in list mode unless it is named here and also in
+  `PINCER_SERVER_COMPACTION_PROVIDERS`. A gateway that rejects the fields with a wording Pincer does not recognise
+  fails that message, so pass one live request after listing it.
+- A server compaction of a deferred conversation repeats the turn it summarizes, so the call is a cache read (it was
+  sent list-shaped before, which wrote the whole history to the cache again); the next turn surfaces the tools of the
+  replaced messages again, once.
+- Limits: a turn whose core set is empty is sent in list mode (the API wants a tool declared normally). Deferred
+  mode is decided by the primary provider alone, so a turn that fails over to an OpenAI-wire provider sends the
+  conversation's list with a system prompt that names tools that request lacks (issue #300), and a conversation
+  whose primary is OpenAI-wire and whose failover is Claude re-writes Claude's prompt cache on a tool addition; both
+  are bounded to the failed-over request.
+- Measured live on Anthropic direct, Sonnet 5.5, 234 tools: the first request costs $0.046 against $0.208 (22.3%, from unrounded
+  totals); the five-turn script $0.086 against $0.241 (35.7%); no thinking block was dropped; the tools and system prompt were
+  read from the cache on every request. Known limit: with adaptive thinking the addition of the previous turn is
+  written again by the next request (`thinking: between_tools` reads it back), which raises the second request from
+  $0.007 to $0.014; Pincer does not change the thinking setting for it. The compaction pair showed that the server's
+  block carries the names of the tools the compacted range surfaced (`tool_changes`) and that surfacing the same
+  names again after it is accepted by the API.
+- Not verified live: a gateway that rejects deferred tools (no Anthropic-compatible endpoint was configured; the
+  schema-style role and union-tag wordings are matched but unmeasured), and whether the second-request miss
+  depends on the model having thought in its previous reply (one run).
+
+#### Tool selection runs on every provider, with a cap of 50 and a headroom of 15
+
+- Selection used to apply only with an OpenAI-wire default or failover provider. It now applies whenever the
+  registry holds more than `PINCER_TOOL_SELECTION_MAX` tools and it can rank (the memory MCP server is connected)
+  or an OpenAI-wire provider can be reached, on Anthropic too: each conversation sends its own append-only tool list
+  (the default tools, every tool of the memory MCP server, tools already called, and the best ranked matches)
+  instead of every registered tool. A conversation's first turn sends `MAX - HEADROOM` tools; later turns append the
+  tools they need at the end, so the tools already sent stay a cached prefix.
+- Defaults change: `PINCER_TOOL_SELECTION_MAX` 127 to 50, `PINCER_TOOL_SELECTION_HEADROOM` 27 to 15 (35 tools on
+  a fresh conversation). 127 stays the upper bound on `MAX`, which keeps OpenAI's 128-tool limit out of reach on
+  any wire, including after a failover. Measured: the 20 always-included tools are 5,278 tokens and each surfaced
+  tool about 208 tokens ($0.0005 at the 5-minute write rate); the defaults 50 and 15 stay.
+- Without the memory MCP server connected nothing can be ranked, and a selector would only cut the registry in
+  registry order, so an Anthropic-only `pincer run` or `pincer serve` without it (not configured, or down at
+  startup) keeps sending every tool, as a list (no deferred mode: that needs the selector). This is decided on
+  every turn: a memory server that connects later turns selection on from then (the conversation's next request
+  re-writes its tools and system prompt cache once, because the tools sent and the prompt's tool hints change), and
+  once it has been seen connected a drop does not switch it off under a conversation; nothing reverses it. While it
+  waits, Pincer logs one INFO line saying that every tool is sent as a list. An OpenAI-wire provider in the failover chain still
+  gets the selector, as before.
+- To go back: `PINCER_TOOL_SELECTION_MAX=127` and `PINCER_TOOL_SELECTION_HEADROOM=27` restore the old sizes, but not
+  the old gating (a deployment with the memory MCP server and more than 127 tools still selects).
+  `PINCER_TOOL_SELECTION_ENABLED=false` turns selection off on every provider (every tool is sent, in list mode);
+  `PINCER_TOOL_CHANGES_PROVIDERS=none` keeps selection but sends no tool deferred.
+- A deployment that sets only `PINCER_TOOL_SELECTION_HEADROOM` to 50 or more (it was valid below 127) now fails at
+  startup with `tool_selection_headroom (N) must be below tool_selection_max (50)` and the fix (raise
+  `PINCER_TOOL_SELECTION_MAX` above it, or lower the headroom). A deployment that sets only `MAX` gets a headroom of 15, not 27.
+- Where selection applies, headless and scheduled runs get the trimmed list too (selected fresh on every run); an
+  `allowed_tools` subset at or under the cap still sends all of it. Voice calls keep their own tool filter and do
+  not use the selector.
+- A conversation stored before this change has no tool list on the Anthropic wire: its next turn selects a list
+  and stores it, which costs one prompt-cache write. A list that names tools that no longer exist drops them.
+- When the always-sent tools (default, memory, recently called) are more than a fresh list fills, they are all
+  sent and a warning says so (once per episode), naming the remedy: raise `MAX` or shorten
+  `PINCER_TOOL_SELECTION_DEFAULT`. When they exceed `MAX`, the cut is made from the tail (recent tools first, then
+  memory tools, then default tools) and a warning names what was dropped, once per distinct dropped set for the
+  life of the process (a set seen before warns again only after a restart); before, it warned on every turn.
+- On a turn where selection applies, orphaned tool calls and results are repaired in the history before the turn's
+  tools are chosen and the tools it surfaces are recorded, on every wire (the OpenAI wire too; the tool loop already
+  repaired before each request). A repair rewrites and saves the session and logs "Repaired orphaned tool pairs" at INFO,
+  so a message the repair removes never leaves a record of tools it surfaced.
+- Known limit: when the always-sent tools (default, memory, recently called) take the free slots of a fresh list
+  (above about 35 of them), a full list is selected afresh only on a turn whose top matches (as many as the head
+  leaves free slots for, at most the headroom) include a tool it lacks: registry order, the matches appended
+  earlier dropped; while those are unchanged the list is kept. A conversation in list mode (the OpenAI wire, a model other than Sonnet 5.5, or after a
+  fallback to list) then re-writes its tool block cache on that turn; deferred mode is not affected.
+- Known gap: once the memory MCP server has offered its ranking tool, selection counts it as able to rank for the
+  life of the process. If its index never syncs, an Anthropic-only deployment still trims in registry order.
+
+#### BREAKING: `openai` 3.x SDK: OS trust store, shorter error messages, `OPENAI_CUSTOM_HEADERS`
+
+- Pincer now runs on `openai` 3.65 (was 2.32), for Chat Completions, the Responses API, `/responses/compact`
+  and voice transcription. Its HTTP layer is `httpx2`, which no longer installs `httpx` (Pincer declares it
+  itself) and checks TLS certificates against the operating system's trust store, not `certifi`. A minimal
+  image needs `ca-certificates` (the project's `Dockerfile` installs it); behind a TLS-inspecting proxy or with
+  a private CA, install the CA in the system store or set `SSL_CERT_FILE` / `SSL_CERT_DIR`.
+- The SDK's error message now holds only the server's `error.message`, and a bare `Error code: 422` when the body
+  has none (a `detail`, a string `error`, plain text). Pincer adds the body (or its `code`) back to the error
+  text of an HTTP error, because the agent recognises a history that is too long from that text; without this
+  the history-shrink retry silently stopped for gateways that answer in those shapes. The body is cut at 500
+  characters. The error text reaches the logs and, as before, the signed-in caller of the web chat API (the `502`
+  detail and the stream's `error` event), never a messaging channel; Anthropic's own error text still carries the
+  whole body of an error, unbounded (unchanged).
+- The environment variable `OPENAI_CUSTOM_HEADERS` is now read by the SDK, and an `Authorization` line in it
+  replaced the key Pincer passed. Pincer sends its configured key (and for transcription too) whatever the
+  variable holds; its other headers are still sent. `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID` are read as before.
+- Chat Completions request bodies list `model` (and `stream`) first; the content is unchanged.
+- The SDK honours a `Retry-After` of up to two minutes (60 seconds before) and does not retry above that, so a
+  rate-limited request may wait longer inside the SDK before Pincer's own handling.
+- A transport exception that is not an `httpx2` error (an `OSError` from a custom transport, say) no longer
+  becomes `APIConnectionError`, so it is not turned into a failover; ordinary network failures are unchanged.
+- Known gap: OpenAI may report cache writes split by lifetime (30 minutes, 12 hours); Pincer still records every
+  write as a 5-minute write and prices it so.
+- Checked live with the smoke script on an Azure OpenAI `gpt-5.4-mini` deployment: complete, stream, tool round
+  trip, caching and the reasoning-effort levels pass.
+
+#### BREAKING: `anthropic` 2.x SDK: no temperature on Claude, keys sent as a bearer token
+
+- Pincer now runs on `anthropic` 2.17 (was 0.97). Its HTTP layer is `httpx2` and it
+  sends API version `2026-10-21`; no setting changes.
+- `PINCER_TEMPERATURE` no longer applies to Claude, on any model, for the built-in
+  `anthropic` provider and for an Anthropic-compatible endpoint alike: the new API
+  version answers 400 to a request that carries one. Callers that pass a temperature
+  (the history summary, voice) are unchanged; the Anthropic provider drops it. The
+  setting still applies to OpenAI-wire models, under the same per-model rules.
+  Summaries by `claude-haiku-4-5` were written at 0.3 and now use the model's default.
+  One exception, as before the upgrade: an Anthropic-compatible endpoint that serves a
+  model whose name is not a Claude name (DeepSeek, Kimi, a LiteLLM route) is still sent
+  the temperature, in the request body (the 2.x SDK has no keyword for it). A name that
+  contains `claude` on such an endpoint, a gateway's `claude-3-*` route included, is sent none. Known gap, the same
+  classification as before the upgrade: a Claude model served under a deployment name with no `claude` in it
+  (an Azure Foundry deployment called `prod-llm`) counts as non-Claude, gets the temperature in the request body and
+  is answered 400 by Opus 4.7+ and Sonnet 5+. `PINCER_TEMPERATURE` cannot be switched off (it takes 0 to 2): give the
+  deployment a name that contains `claude` (`PINCER_ANTHROPIC_COMPATIBLE_MODEL=claude-sonnet-5-5-prod`).
+- API keys go out as `Authorization: Bearer <key>`, not `X-Api-Key`. This covers
+  `PINCER_ANTHROPIC_API_KEY` and `PINCER_ANTHROPIC_COMPATIBLE_API_KEY` (an endpoint with no
+  key set gets the placeholder `none` as its bearer token). A compatible endpoint or gateway that reads
+  only `X-Api-Key` rejects Pincer's requests: set `PINCER_ANTHROPIC_COMPATIBLE_X_API_KEY_HEADER=true`
+  for it (below), and pass one live request to each Anthropic-compatible endpoint after upgrading.
+- The 2.x SDK reads the environment variable `ANTHROPIC_CUSTOM_HEADERS`; an `Authorization` line in it replaced
+  the key Pincer passed and an `X-Api-Key` line went out beside it (two credentials). Pincer sends its configured
+  key as the only credential whatever the variable holds; its other lines are still sent.
+- Requests that use an Anthropic beta (thinking binding, server compaction) no longer carry `?beta=true` in
+  the URL: the 2.x SDK sends the `anthropic-beta` header alone.
+- Pincer keeps the SDK's own OpenTelemetry tracing off, so enabling the `telemetry` extra
+  does not add SDK spans or a `traceparent` header to Anthropic requests (today's behaviour).
+  Turning it on is a later opt-in.
+- Checked live with the smoke script on `claude-sonnet-5-5`, `claude-haiku-4-5` and `claude-haiku-5-5` (Anthropic
+  direct): complete, stream, tool loops, thinking replay, caching and the effort levels pass. One check of the
+  script (`edited-history`) expects a 400 that the default `drop_block` binding turns into a dropped block.
 
 #### One definition of the session key format (#277)
 
@@ -561,15 +775,17 @@ from the variable name.
   `PINCER_TOOL_SELECTION_HEADROOM` (default 27, so 100 tools, not 127). Only
   when appending would pass the max is the list selected afresh.
 
-#### Claude caches tools and system prompt for an hour, the conversation for five minutes (#357)
+#### Claude caches the tools, the system prompt and the conversation (#357)
 
 - Anthropic requests with tools now mark the last tool and the end of the
-  system prompt with a 1-hour cache breakpoint, and turn on automatic caching
-  (5 minutes) for the conversation, so every tool-loop request and every next
-  turn reads the earlier prompt from the cache. Before, only the tools were
-  cached, for 5 minutes. Requests without tools (summaries, extractions) send
-  no breakpoint. `prompt_cache_tools = false` turns all three off.
-- 1-hour writes are priced at the model's `cache_write_1h` rate.
+  system prompt with a cache breakpoint (5 minutes; `PINCER_PROMPT_CACHE_TTL=1h`
+  makes it 1 hour, see above), and turn on automatic caching (5 minutes) for
+  the conversation, so every tool-loop request and every next turn reads the
+  earlier prompt from the cache. Before, only the tools were cached, for 5
+  minutes. Requests without tools (summaries, extractions) send no breakpoint.
+  `prompt_cache_tools = false` turns all three off.
+- 1-hour writes (with `PINCER_PROMPT_CACHE_TTL=1h`) are priced at the model's
+  `cache_write_1h` rate.
 - Each chat and web chat turn logs one INFO line with its requests' uncached
   input, cache reads, 5-minute and 1-hour cache writes, output and cost.
 - Web chat sends one streamed request per step, each with the turn's tools and
@@ -1341,6 +1557,22 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
+- **The agent can open a Google Doc made in an earlier conversation again (#490).**
+  - Tool selection could send `google__create_doc` without the tools that read,
+    edit or find a document, so a new conversation could not reopen one. The
+    agent then blamed OAuth scopes.
+  - A selected Docs or Drive tool now brings its companions: reading, editing,
+    Drive search, recent files and file metadata.
+  - A tool and its companions are sent together or not at all.
+  - The new `find_tools` tool lets the model ask for the tools a task needs.
+    They are sent from its next step on.
+    - It is always sent, whatever `PINCER_TOOL_SELECTION_DEFAULT` holds, and
+      the system prompt names it.
+    - A scheduled run searches only its `allowed_tools`.
+  - At debug level, each ranked turn logs the Google tools it left out.
+  - The Docs and Drive descriptions now name these intents.
+  - The Drive search hint now uses `get_doc_content`'s real parameter
+    (`document_id`).
 - **An MCP tool that reports an error is no longer treated as a success (#468).**
   When an external MCP server answered a tool call with an error result
   (`is_error`), the bridge audited the call as successful and gave the error
@@ -1425,17 +1657,18 @@ mounting a directory. Install the new `remote-skills` extra
   rename or merge moves it): the user who placed the call that opened it, the
   signed-in user of `POST /api/voice/threads`, or the first call with a known
   identity on an unowned thread (threads from before this release included).
-  Every note of a call goes to one user, in this order: the thread's owner (an
-  unknown number calling back on a thread included), the call's identity (the
-  user who placed it, else a registered caller, else a registered callee when
-  nobody is recorded as placing the call), for an outbound call the
-  initiator as tracked or `PINCER_DEFAULT_USER_ID`, and last the other party's
-  raw number, the key a live call recalls memory under. An unknown caller's
-  notes never fall to the default user. On a thread without an owner, a call
-  with no identity leaves the thread note with the person who has it. Notes of
-  an inbound call from an unregistered number are marked `unverified caller`, in
-  the text and as a tag, because a caller ID can be spoofed. The default-user
-  and guest fallbacks are logged when a note is stored.
+  The thread note goes to the thread's owner. The call's other notes go to one
+  user, in this order: the call's identity (the user who placed it, else a
+  registered caller, else a registered callee when nobody is recorded as
+  placing the call; see #451), the thread's owner (an unknown number calling
+  back on a thread included), for an outbound call the initiator as tracked or
+  `PINCER_DEFAULT_USER_ID`, and last the other party's raw number, the key a
+  live call recalls memory under. An unknown caller's notes never fall to the
+  default user. On a thread without an owner, the thread note follows the same
+  order, but a call with no identity leaves it with the person who has it.
+  Notes of an inbound call from an unregistered number are marked `unverified
+  caller`, in the text and as a tag, because a caller ID can be spoofed. The
+  default-user and guest fallbacks are logged when a note is stored.
 - **The thread link in a call report opens the thread (#438).** It pointed to
   `/voice/threads/{id}`, a page the web app does not have, so every link ended
   on "404 Page Not Found". It now points to `/telephony/threads/{id}`.

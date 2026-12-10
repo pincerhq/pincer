@@ -321,6 +321,8 @@ async def test_a_slower_save_finishing_after_a_later_one_does_not_duplicate_rows
         ("assistant", "updated_at", from_epoch_ms(1)),
         ("system", "channel_message_id", "m1"),
         ("assistant", "context", "[memories]"),
+        ("assistant", "tool_additions", ["t5"]),
+        ("system", "tool_additions", ["t5"]),
         ("bot", None, None),
     ],
 )
@@ -344,6 +346,67 @@ async def test_the_service_drops_a_field_the_role_cannot_have_instead_of_failing
     (row,) = await rows_of(url, "web:alice")
     assert row.tool_call_id is None
     assert "Not storing tool_call_id on a user message" in caplog.text
+
+
+async def test_the_service_drops_a_surfaced_tools_record_an_assistant_message_cannot_have(url, caplog):
+    await save(
+        url,
+        [
+            {
+                "role": "assistant",
+                "content": "hi",
+                "tool_additions": ["t5"],
+                "id": new_id(),
+                "created_at": from_epoch_ms(1),
+            }
+        ],
+    )
+
+    (row,) = await rows_of(url, "web:alice")
+    assert row.tool_additions is None
+    assert "Not storing tool_additions on a assistant message" in caplog.text
+
+
+# ── the tools a message surfaced (deferred tools, slice 7) ───────────
+
+
+async def test_the_tools_a_message_surfaced_survive_a_reload_and_an_old_row_has_none(url):
+    """A user message and a tool result carry the names of the tools surfaced with them; a row saved
+    before the column (no such key) loads with none. Never shown to people as history."""
+    call = ToolCall(id="c1", name="lookup", arguments={})
+    old = {"role": "user", "content": "from before", "id": new_id(), "created_at": from_epoch_ms(1)}
+    await save(url, [old])
+    manager = manager_on(url)
+    session = await manager.get_or_create("alice", "web")
+    assert session.messages[0].tool_additions == []  # precondition: the old row loads without a record
+    with_record = LLMMessage(role=MessageRole.USER, content="alpha", tool_additions=["t5", "t6"])
+    result = LLMMessage(role=MessageRole.TOOL_RESULT, content="ok", tool_call_id="c1", tool_additions=["t9"])
+    await manager.add_messages(session, [with_record, thinking_reply(1, tool=call), result, user("plain")])
+
+    again = await reload(url)
+    assert [(m.content, m.tool_additions) for m in again.messages if m.role != MessageRole.ASSISTANT] == [
+        ("from before", []),
+        ("alpha", ["t5", "t6"]),
+        ("ok", ["t9"]),
+        ("plain", []),
+    ]
+    page = await SessionService(url).history("web:alice", limit=10)
+    assert all("tool_additions" not in message for message in page)
+
+
+async def test_a_record_set_after_a_message_was_saved_rewrites_its_row(url):
+    """The turn's user message is saved before its tools are chosen: the record is set on the saved
+    message and the next save writes it."""
+    manager = manager_on(url)
+    session = await manager.get_or_create("alice", "web")
+    message = user("alpha")
+    await manager.add_message(session, message)
+    assert (await reload(url)).messages[0].tool_additions == []  # precondition: saved without a record
+
+    message.tool_additions = ["t5"]
+    await manager.save(session)
+
+    assert (await reload(url)).messages[0].tool_additions == ["t5"]
 
 
 # ── order, and the latest raw output ─────────────────────────────────
@@ -758,10 +821,23 @@ def migration_0035() -> Any:
     return module
 
 
-async def test_the_migration_holds_the_same_role_fields_as_the_model():
+def migration_0039() -> Any:
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "src/pincer/db/migrations/versions/0039_message_tool_additions.py"
+    spec = importlib.util.spec_from_file_location("migration_0039", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_the_migrations_hold_the_same_role_fields_as_the_model():
+    """0035 created the table with its frozen map; 0039 added a column, with its own frozen roles."""
     from pincer.models.sessions import ROLE_FIELDS
 
-    assert migration_0035().ROLE_FIELDS == ROLE_FIELDS
+    added = migration_0039()
+    assert {**migration_0035().ROLE_FIELDS, added.COLUMN: added.ROLES} == ROLE_FIELDS
 
 
 def test_migrated_histories_joined_by_time_keep_every_tool_pair():

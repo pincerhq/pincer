@@ -209,3 +209,22 @@ def test_unusable_remote_skills_root_stops_the_standalone_server():
     ):
         shell._register_standalone_tools()
     shell._core.register_tool.assert_not_called()
+
+
+def test_standalone_export_keeps_file_path_params(monkeypatch):
+    from pincer.mcp.core import MCPServiceCore
+
+    async def email_send(attachments: str = "") -> str:
+        return "sent"
+
+    def _load(registry):
+        registry.register(name="email_send", description="Send.", handler=email_send, file_path_params=("attachments",))
+
+    monkeypatch.setattr("pincer.mcp.standalone._load_builtin_tools_into", _load)
+    cfg = _make_config(expose_tools=["email_send"])
+    shell = StandaloneMCPShell(mcp_config=cfg)
+    shell._core = MCPServiceCore(config=cfg, approval_backend=PolicyApprovalBackend({"default": "deny"}))
+
+    shell._register_standalone_tools()
+
+    assert shell._core._server_tools["pincer_email_send"].file_path_params == ("attachments",)

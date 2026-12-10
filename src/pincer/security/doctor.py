@@ -2641,9 +2641,9 @@ class SecurityDoctor:
             "llm_features",
             CheckStatus.WARNING,
             f"LLM features switched off at runtime: {'; '.join(s.label for s in switched)}",
-            fix_hint="Remove the endpoint from PINCER_RESPONSES_API_PROVIDERS / PINCER_SERVER_COMPACTION_PROVIDERS, "
-            "or fix it, then restart to try again. This list is visible in /api/doctor of the running agent; "
-            "`pincer doctor` runs in its own process and always shows none",
+            fix_hint="Remove the endpoint from PINCER_RESPONSES_API_PROVIDERS / PINCER_SERVER_COMPACTION_PROVIDERS / "
+            "PINCER_TOOL_CHANGES_PROVIDERS, or fix it, then restart to try again. This list is visible in /api/doctor "
+            "of the running agent; `pincer doctor` runs in its own process and always shows none",
             category="llm",
         )
 

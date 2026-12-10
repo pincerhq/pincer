@@ -31,7 +31,7 @@ async def build_agent_from_settings() -> Agent:
     from pincer.config import get_settings_relaxed
     from pincer.config.pricing import load_price_table
     from pincer.core.compaction import build_compactor
-    from pincer.llm.router import LLMRouter
+    from pincer.llm.router import LLMRouter, openai_wire_reachable
 
     settings = get_settings_relaxed()
 
@@ -57,10 +57,13 @@ async def build_agent_from_settings() -> Agent:
         approval_callback=request_web_approval,
         compactor=build_compactor(settings, router, cost_tracker, session_mgr, None),
     )
-    if settings.tool_selection_enabled:
+    if settings.tool_selection_enabled and openai_wire_reachable(settings):
         from pincer.tools.selection import ToolSelector
 
-        # No MCP here: no ranking, but default and recent tools lead if the registry
-        # ever outgrows tool_selection_max, instead of the first 128 in registry order.
-        agent.tool_selector = ToolSelector(None, settings)
+        # No MCP here: no ranking and no memory tools, so selection only keeps the default and recent
+        # tools first when the registry outgrows the cap, instead of the first 128 in registry order.
+        # Without an OpenAI-wire provider nothing forces a trim, and the agent sends every tool.
+        # Companions keep a Google Docs tool with the ones that find and read a document (issue #490); find_tools
+        # is not registered, since with no index it could find nothing. Built only where a wire caps the tools.
+        agent.tool_selector = ToolSelector(None, settings, unranked_ok=True, companions=tools.companions)
     return agent

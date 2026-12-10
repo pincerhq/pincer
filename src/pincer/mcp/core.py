@@ -64,6 +64,8 @@ class ServerToolDef:
     schema: dict[str, Any]
     approval_required: bool
     description: str = ""
+    file_path_params: tuple[str, ...] = ()
+    """Parameters holding local file paths; approval prompts show them resolved (see ``ToolDef``)."""
 
 
 # ── Core class ─────────────────────────────────────────────────────────────────
@@ -153,6 +155,7 @@ class MCPServiceCore:
         schema: dict[str, Any],
         approval_required: bool = True,
         description: str = "",
+        file_path_params: tuple[str, ...] = (),
     ) -> None:
         """Register a tool for MCP server-side exposure."""
         self._server_tools[name] = ServerToolDef(
@@ -161,6 +164,7 @@ class MCPServiceCore:
             schema=schema,
             approval_required=approval_required,
             description=description,
+            file_path_params=file_path_params,
         )
         logger.debug("MCPServiceCore: registered server tool '%s'", name)
 
@@ -249,6 +253,7 @@ class MCPServiceCore:
                 handler=tool_def.handler,
                 parameters=tool_def.schema,
                 require_approval=tool_def.approval_required,
+                file_path_params=tool_def.file_path_params,
             )
 
         # Build approval callback that delegates to the ApprovalBackend

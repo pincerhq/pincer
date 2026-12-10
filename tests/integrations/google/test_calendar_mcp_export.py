@@ -200,44 +200,109 @@ async def _served(server: MCPServer) -> tuple[set[str], str]:
     return names, text
 
 
-async def test_mcp_serve_serves_pincer_calendar_today(fake, google_token, no_network, monkeypatch) -> None:
-    """`pincer mcp serve` (StandaloneMCPShell → MCPServiceCore) with the server enabled."""
+def _mcp_server_of(shell) -> MCPServer | None:
+    """The MCPServer a shell's core is serving, once it has started."""
+    server = shell.core._server if shell.core is not None else None
+    return server._mcp_server if server is not None else None
+
+
+@contextlib.asynccontextmanager
+async def _mcp_serve(server_cfg: MCPServerExportConfig):
+    """`pincer mcp serve` (StandaloneMCPShell → MCPServiceCore) running in the background; yields its MCPServer."""
     from pincer.mcp.config import MCPConfig
     from pincer.mcp.standalone import StandaloneMCPShell
 
-    monkeypatch.setattr("pincer.mcp.standalone._load_builtin_tools_into", lambda _registry: None)
-    _seed_today(fake)
-    shell = StandaloneMCPShell(mcp_config=MCPConfig(server=MCPServerExportConfig(enabled=True)))
+    shell = StandaloneMCPShell(mcp_config=MCPConfig(server=server_cfg))
     task = asyncio.create_task(shell.run())
     try:
         for _ in range(200):
-            if shell.core is not None and shell.core._server is not None and shell.core._server._mcp_server is not None:
+            if _mcp_server_of(shell) is not None:
                 break
             await asyncio.sleep(0.01)
-        names, text = await _served(shell.core._server._mcp_server)
+        yield _mcp_server_of(shell)
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+@contextlib.asynccontextmanager
+async def _embedded_serve(registry: ToolRegistry, server_cfg: MCPServerExportConfig):
+    """EmbeddedMCPShell (→ MCPServiceCore) over *registry*, started; yields its MCPServer."""
+    from pincer.mcp.config import MCPConfig
+
+    shell = EmbeddedMCPShell(agent=_agent(registry), mcp_config=MCPConfig(server=server_cfg))
+    await shell.start()
+    try:
+        yield _mcp_server_of(shell)
+    finally:
+        await shell.stop()
+
+
+async def test_mcp_serve_serves_pincer_calendar_today(fake, google_token, no_network, monkeypatch) -> None:
+    """`pincer mcp serve` with the server enabled."""
+    monkeypatch.setattr("pincer.mcp.standalone._load_builtin_tools_into", lambda _registry: None)
+    _seed_today(fake)
+    async with _mcp_serve(MCPServerExportConfig(enabled=True)) as server:
+        names, text = await _served(server)
     assert "pincer_calendar_today" in names
     assert "Lunch with Ana" in text
     assert "Tomorrow's call" not in text
     assert EDIT_HINT not in text
 
 
-async def test_embedded_server_enabled_serves_pincer_calendar_today(registry, fake, no_network) -> None:
-    from pincer.mcp.config import MCPConfig
-
+@pytest.mark.parametrize("alias", ["calendar_today", "pincer_calendar_today"])
+async def test_embedded_server_enabled_serves_pincer_calendar_today(registry, fake, no_network, alias) -> None:
     _seed_today(fake)
-    shell = EmbeddedMCPShell(agent=_agent(registry), mcp_config=MCPConfig(server=MCPServerExportConfig(enabled=True)))
-    await shell.start()
-    try:
-        names, text = await _served(shell.core._server._mcp_server)
-    finally:
-        await shell.stop()
+    async with _embedded_serve(registry, MCPServerExportConfig(enabled=True, expose_tools=[alias])) as server:
+        names, text = await _served(server)
     assert "pincer_calendar_today" in names
     assert "Lunch with Ana" in text
     assert EDIT_HINT not in text
+
+
+async def test_mcp_serve_serves_its_configured_exports(fake, google_token, no_network, monkeypatch, caplog) -> None:
+    """The core keys tools by MCP name (`pincer_load_skill`); the bare config name must still resolve (#323)."""
+
+    async def load_skill(name: str) -> str:
+        return f"skill:{name}"
+
+    def _load(registry: ToolRegistry) -> None:
+        registry.register(name="load_skill", description="Load a skill.", handler=load_skill)
+
+    monkeypatch.setattr("pincer.mcp.standalone._load_builtin_tools_into", _load)
+    with caplog.at_level(logging.DEBUG, logger="pincer.mcp"):
+        async with _mcp_serve(MCPServerExportConfig(enabled=True, expose_tools=["load_skill"])) as server:
+            names = {t.name for t in await server.list_tools()}
+            text = served_text(await server.call_tool("pincer_load_skill", {"name": "tidy"}))
+    assert "pincer_load_skill" in names
+    assert text == "skill:tidy"
+    assert not [r for r in caplog.records if "not in registry" in r.getMessage()]
+
+
+async def test_embedded_server_enabled_serves_calendar_exports_without_the_edit_hint(
+    registry, fake, no_network, caplog
+) -> None:
+    """A core-based server (EmbeddedMCPShell, enabled=True) serves the configured Workspace
+    calendar tools, and their results carry no hint naming a tool the client lacks (#323)."""
+    _seed_today(fake)
+    exports = ["calendar_today", "google__list_events", "google__search_events", "google__get_event"]
+    with caplog.at_level(logging.DEBUG, logger="pincer.mcp"):
+        async with _embedded_serve(registry, MCPServerExportConfig(enabled=True, expose_tools=exports)) as server:
+            names = {t.name for t in await server.list_tools()}
+            texts = {
+                "list": await _call(
+                    server, "pincer_google__list_events", time_min=datetime.now(KYIV).date().isoformat()
+                ),
+                "search": await _call(server, "pincer_google__search_events", query="Lunch"),
+                "get": await _call(server, "pincer_google__get_event", event_id="evt1"),
+                "alias": await _call(server, "pincer_calendar_today"),
+            }
+    assert {f"pincer_{name}" for name in exports} <= names
+    assert not [r for r in caplog.records if "not in registry" in r.getMessage()]
+    for name, text in texts.items():
+        assert "Lunch with Ana" in text, (name, text)
+        assert EDIT_HINT not in text and "google__update_event" not in text, (name, text)
 
 
 async def test_pincer_run_export_strips_the_edit_hint(registry, fake) -> None:

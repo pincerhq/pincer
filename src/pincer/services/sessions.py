@@ -252,9 +252,9 @@ def _as_row(image: StoredImage, *, created_at: float) -> SessionImage:
 
 
 #: The fields of `ROLE_FIELDS` a save writes (`channel_message_id` and `updated_at` belong to an edit)
-_SAVED_ROLE_FIELDS = ("tool_call_id", "tool_calls", "raw", "wire", "context")
+_SAVED_ROLE_FIELDS = ("tool_call_id", "tool_calls", "raw", "wire", "context", "tool_additions")
 #: Of those, the ones that are JSON rather than text
-_JSON_FIELDS = frozenset({"tool_calls", "raw"})
+_JSON_FIELDS = frozenset({"tool_calls", "raw", "tool_additions"})
 
 
 def _message_row(message: dict[str, Any]) -> dict[str, Any]:
@@ -326,7 +326,7 @@ def _message_dict(row: SessionMessage) -> dict[str, Any]:
         message["tool_call_id"] = row.tool_call_id
     if row.is_error:
         message["is_error"] = True
-    for name in ("tool_calls", "images", "context", "raw", "wire"):
+    for name in ("tool_calls", "images", "context", "tool_additions", "raw", "wire"):
         if value := getattr(row, name):
             message[name] = value
     return message | {"id": row.id, "created_at": row.created_at}

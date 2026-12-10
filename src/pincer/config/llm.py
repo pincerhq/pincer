@@ -11,6 +11,8 @@ from pincer.utils.csv_list import split_csv
 # "" = not set: nothing is sent and the model runs on its own default.
 ReasoningEffort = Literal["", "low", "medium", "high", "xhigh", "max"]
 ThinkingMode = Literal["", "adaptive", "disabled"]
+# The two lifetimes the Anthropic API takes for a cache breakpoint
+PromptCacheTTL = Literal["5m", "1h"]
 
 
 # The voice and summary overrides. "" inherits the global setting; "default" sends nothing, so the
@@ -134,10 +136,17 @@ class LLMSettings(BaseModel):
     )
     anthropic_compatible_base_url: str = Field(default="", description="Anthropic-wire compatible endpoint base URL")
     anthropic_compatible_api_key: SecretStr = Field(
-        default=SecretStr(""), description="Anthropic-wire compatible endpoint API key (optional)"
+        default=SecretStr(""),
+        description="Anthropic-wire compatible endpoint API key (optional), sent as `Authorization: Bearer`",
     )
     anthropic_compatible_model: str = Field(
         default="", description="Model for the Anthropic-wire compatible endpoint (defaults to default_model)"
+    )
+    anthropic_compatible_x_api_key_header: bool = Field(
+        default=False,
+        description="Send the compatible endpoint's key as `X-Api-Key` instead of `Authorization: Bearer`, for a "
+        "gateway that reads only the old header. The key is sent only to the endpoint's own origin: a redirect to "
+        "another origin does not carry it. Never applies to the built-in 'anthropic' provider",
     )
 
     server_compaction_providers: Annotated[list[str] | None, NoDecode] = Field(
@@ -146,6 +155,14 @@ class LLMSettings(BaseModel):
         "now, server-side compaction later), comma-separated names. Unset = 'anthropic' and the configured "
         "Anthropic-compatible name; 'none' (or an empty list in pincer.toml) = no endpoint, for a proxy that "
         "rejects the betas (issue #358)",
+    )
+    tool_changes_providers: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["anthropic"],
+        description="Anthropic-wire providers sent their tools deferred when the model takes mid-conversation tool "
+        "changes (comma-separated names): every registered tool is declared once and a conversation's picks arrive "
+        "as messages. An endpoint listed here must also take Anthropic's betas (`server_compaction_providers`). One "
+        "that rejects the beta falls back to the conversation's tool list by itself. Every other compatible "
+        "endpoint, Foundry included, gets the list. 'none' (or an empty list in pincer.toml) = no endpoint",
     )
     strict_thinking_binding: bool = Field(
         default=False,
@@ -160,7 +177,7 @@ class LLMSettings(BaseModel):
             return split_csv(v)
         return v
 
-    @field_validator("responses_api_providers", "server_compaction_providers", mode="before")
+    @field_validator("responses_api_providers", "server_compaction_providers", "tool_changes_providers", mode="before")
     @classmethod
     def parse_provider_lists(cls, v: str | list[str] | None) -> list[str] | None:
         """Comma-separated names. An empty environment variable is ignored by the settings loader,
@@ -177,10 +194,23 @@ class LLMSettings(BaseModel):
     prompt_cache_tools: bool = Field(
         default=True,
         description="Anthropic prompt caching on requests with tools: the tools and the system prompt for "
-        "1 hour, the conversation automatically for 5 minutes (issue #357). False sends no cache breakpoint.",
+        "`prompt_cache_ttl` (5 minutes by default), the conversation automatically for 5 minutes (issue #357). "
+        "False sends no cache breakpoint.",
+    )
+    prompt_cache_ttl: PromptCacheTTL = Field(
+        default="5m",
+        description="Lifetime of the Anthropic cache breakpoints on the tools and the system prompt: '5m' (the "
+        "default; writes cost 1.25x the input price) or '1h' (2x, the prefix stays cached through an hour of "
+        "silence). The conversation's automatic breakpoint is always 5 minutes. No effect on OpenAI-wire endpoints",
     )
     max_tokens: int = Field(default=8192, ge=1, le=128000)
-    temperature: float = Field(default=0.5, ge=0.0, le=2.0)
+    temperature: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=2.0,
+        description="Sampling temperature for OpenAI-wire models that take one. Never sent to Claude: the Anthropic "
+        "API rejects it on every model",
+    )
     reasoning_effort: ReasoningEffort = Field(
         default="",
         description="Effort for every request ('' = the model's default). Translated per model: stepped down "

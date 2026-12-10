@@ -25,7 +25,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
-from pincer.mcp.config import DEFAULT_SAMPLING_MODEL
+from pincer.mcp.config import DEFAULT_SAMPLING_MODEL, mcp_tool_name
 from pincer.mcp.sampling import (
     SAMPLING_MODEL_UNPRICED,
     SAMPLING_PROVIDER,
@@ -256,7 +256,7 @@ class StandaloneMCPShell:
             if tool_def is None:
                 continue
 
-            mcp_name = tool_name if tool_name.startswith("pincer_") else f"pincer_{tool_name}"
+            mcp_name = mcp_tool_name(tool_name)
 
             self._core.register_tool(
                 name=mcp_name,
@@ -264,6 +264,7 @@ class StandaloneMCPShell:
                 schema=tool_def.parameters,
                 approval_required=temp_registry.declares_approval(tool_name),
                 description=tool_def.description,
+                file_path_params=tool_def.file_path_params,
             )
             logger.debug("Standalone: registered tool '%s'", mcp_name)
 

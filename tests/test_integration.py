@@ -311,7 +311,7 @@ async def test_transcribe_voice_success() -> None:
     mock_transcription = MagicMock()
     mock_transcription.text = "Hello, this is a test transcription"
 
-    with patch("openai.AsyncOpenAI") as mock_client:
+    with patch("pincer.llm.openai_common.AsyncOpenAI") as mock_client:
         instance = AsyncMock()
         instance.audio.transcriptions.create = AsyncMock(return_value=mock_transcription)
         instance.close = AsyncMock()

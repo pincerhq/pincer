@@ -2341,16 +2341,22 @@ def test_llm_reasoning_checks_never_fail_the_deploy_gate():
 
 
 def test_llm_reasoning_checks_make_no_network_call(monkeypatch):
-    """No API call: any HTTP request through httpx (both SDKs use it) raises here."""
+    """No API call: any HTTP request through httpx or httpx2 (the SDKs of both wires use httpx2) raises here."""
     import httpx
+    import httpx2
 
     def no_network(*_args, **_kwargs):
         raise AssertionError("the doctor made a network call")
 
     monkeypatch.setattr(httpx.Client, "send", no_network)
     monkeypatch.setattr(httpx.AsyncClient, "send", no_network)
+    monkeypatch.setattr(httpx2.Client, "send", no_network)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", no_network)
     with pytest.raises(AssertionError, match="network call"):  # the guard is live
         httpx.Client().get("https://example.invalid")
+    # control: the SDKs send through httpx2, which the httpx patches do not reach
+    with pytest.raises(AssertionError, match="network call"):
+        httpx2.Client().get("https://example.invalid")
     # Voice and summary on another provider than the default: the voice plan builds that leaf
     cfg = _llm_cfg(
         openai_api_key="sk-test",
@@ -2476,18 +2482,19 @@ def test_llm_features_lists_what_endpoints_lost_at_runtime():
     SWITCHES.switch_off("azure", Feature.RESPONSES_COMPACT, 404)
     SWITCHES.switch_off("foundry", Feature.SERVER_COMPACTION, 400)
     SWITCHES.switch_off("foundry", Feature.DROP_BLOCK, 400)
+    SWITCHES.switch_off("foundry", Feature.TOOL_CHANGES, 400)
     result = SecurityDoctor()._check_llm_features()
 
     assert result.status is CheckStatus.WARNING
     assert result.message == (
         "LLM features switched off at runtime: azure: /responses/compact (HTTP 404) -> summary model; "
         "foundry: drop_block (HTTP 400) -> off; foundry: server compaction (HTTP 400) -> summary model; "
-        "openai: Responses API (HTTP 404) -> Chat Completions"
+        "foundry: tool changes (HTTP 400) -> list mode; openai: Responses API (HTTP 404) -> Chat Completions"
     )
     assert result.fix_hint == (
-        "Remove the endpoint from PINCER_RESPONSES_API_PROVIDERS / PINCER_SERVER_COMPACTION_PROVIDERS, or fix it, "
-        "then restart to try again. This list is visible in /api/doctor of the running agent; `pincer doctor` "
-        "runs in its own process and always shows none"
+        "Remove the endpoint from PINCER_RESPONSES_API_PROVIDERS / PINCER_SERVER_COMPACTION_PROVIDERS / "
+        "PINCER_TOOL_CHANGES_PROVIDERS, or fix it, then restart to try again. This list is visible in /api/doctor "
+        "of the running agent; `pincer doctor` runs in its own process and always shows none"
     )
 
 

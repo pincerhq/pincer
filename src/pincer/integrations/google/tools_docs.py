@@ -244,7 +244,10 @@ def register_docs_tools(registry: ToolRegistry, factory: GoogleServiceFactory) -
 
     registry.register(
         name="google__get_doc_content",
-        description="Get the full text content of a Google Document.",
+        description=(
+            "Read the full text of an existing Google Document: open, view or continue working on a doc, "
+            "including one created earlier. Find its ID with google__search_drive_files if unknown."
+        ),
         handler=_h(google__get_doc_content),
         parameters={
             "type": "object",
@@ -257,7 +260,10 @@ def register_docs_tools(registry: ToolRegistry, factory: GoogleServiceFactory) -
     )
     registry.register(
         name="google__get_doc_structure",
-        description="Get the structural outline of a Google Document (headings, paragraph count, tables).",
+        description=(
+            "Get the structural outline of an existing Google Document (headings, paragraph count, tables), "
+            "e.g. to see how a doc created earlier is organised before editing it."
+        ),
         handler=_h(google__get_doc_structure),
         parameters={
             "type": "object",
@@ -308,7 +314,7 @@ def register_docs_tools(registry: ToolRegistry, factory: GoogleServiceFactory) -
     )
     registry.register(
         name="google__replace_text",
-        description="Find and replace all occurrences of text in a Google Document.",
+        description="Edit an existing Google Document: find and replace all occurrences of text.",
         handler=_h(google__replace_text),
         parameters={
             "type": "object",

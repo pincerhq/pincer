@@ -92,6 +92,15 @@ _STATIC_CLIENT_KEY_TYPES: dict[str, Any] = {
 }
 
 
+#: Prefix every exported Pincer tool carries for MCP clients.
+MCP_TOOL_PREFIX = "pincer_"
+
+
+def mcp_tool_name(tool_name: str) -> str:
+    """The name MCP clients see for the Pincer tool *tool_name*: prefixed with ``pincer_``, once."""
+    return tool_name if tool_name.startswith(MCP_TOOL_PREFIX) else f"{MCP_TOOL_PREFIX}{tool_name}"
+
+
 def missing_export_log_level(tool_name: str) -> int:
     """How loudly to report an ``expose_tools`` entry missing from the registry: a default the
     install simply lacks (no Google, no email) is DEBUG; a tool someone opted into is a WARNING."""

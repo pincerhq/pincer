@@ -372,7 +372,18 @@ TRANSCRIPT_ROLES = ("user", "assistant")
 _INSERT_BATCH = 500
 
 #: The columns a save writes to a message row; `channel_message_id` and `updated_at` belong to `edit`.
-_SAVED_COLUMNS = ("role", "content", "tool_call_id", "is_error", "tool_calls", "images", "context", "raw", "wire")
+_SAVED_COLUMNS = (
+    "role",
+    "content",
+    "tool_call_id",
+    "is_error",
+    "tool_calls",
+    "images",
+    "context",
+    "tool_additions",
+    "raw",
+    "wire",
+)
 
 
 class SessionMessageRepository(BaseRepository[SessionMessage, str]):

@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anthropic_sse as sse
-import httpx
+import httpx2
 import pytest
 from openai_wire import (
     OPENAI_SLEEP,
@@ -578,19 +578,19 @@ async def test_a_rate_limited_primary_fails_over_at_once(settings, method):
     sleep.assert_not_awaited()
 
 
-async def _rate_limited_openai(settings) -> tuple[BaseLLMProvider, list[httpx.Request]]:
+async def _rate_limited_openai(settings) -> tuple[BaseLLMProvider, list[httpx2.Request]]:
     """An OpenAI provider on the real SDK whose every request is answered 429 (asking for no wait),
     and the requests it sent."""
     from pydantic import SecretStr
 
     from pincer.llm.openai_common import OpenAICompatibleProvider
 
-    sent: list[httpx.Request] = []
+    sent: list[httpx2.Request] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx2.Request) -> httpx2.Response:
         sent.append(request)
         error = {"error": {"type": "rate_limit_exceeded", "message": "scripted 429"}}
-        return httpx.Response(429, json=error, headers={"retry-after-ms": "1", "retry-after": "0"})
+        return httpx2.Response(429, json=error, headers={"retry-after-ms": "1", "retry-after": "0"})
 
     provider = OpenAICompatibleProvider(
         settings.model_copy(update={"openai_api_key": SecretStr("sk-test"), "openai_model": "gpt-5-mini"}), "openai"
@@ -881,7 +881,7 @@ async def test_a_primary_that_failed_for_good_is_not_tried_again(settings, metho
 
 @pytest.mark.parametrize("method", ["stream_turn", "complete"])
 @pytest.mark.parametrize(
-    "failure", [httpx.ReadTimeout("scripted timeout"), httpx.ConnectError("scripted lost connection")]
+    "failure", [httpx2.ReadTimeout("scripted timeout"), httpx2.ConnectError("scripted lost connection")]
 )
 async def test_a_primary_that_timed_out_or_lost_its_connection_is_not_tried_again(settings, method, failure):
     """Q24a: a timeout or a lost connection is not transient: on a call, asking again would only
@@ -964,7 +964,7 @@ def test_transient_status_matches_the_sdks_retry_set(status, transient):
     assert transient_status(status) is transient
 
 
-async def _openai_answering(settings, statuses: list[int], text: str) -> tuple[BaseLLMProvider, list[httpx.Request]]:
+async def _openai_answering(settings, statuses: list[int], text: str) -> tuple[BaseLLMProvider, list[httpx2.Request]]:
     """An OpenAI provider on the real SDK answering each status in `statuses` in turn, then `text`
     (as a stream or a completion, whichever was asked), and the requests it sent."""
     from pydantic import SecretStr
@@ -972,12 +972,12 @@ async def _openai_answering(settings, statuses: list[int], text: str) -> tuple[B
     from pincer.llm.openai_common import OpenAICompatibleProvider
 
     pending = list(statuses)
-    sent: list[httpx.Request] = []
+    sent: list[httpx2.Request] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx2.Request) -> httpx2.Response:
         sent.append(request)
         if pending:
-            return httpx.Response(pending.pop(0), json={"error": {"type": "server_error", "message": "scripted"}})
+            return httpx2.Response(pending.pop(0), json={"error": {"type": "server_error", "message": "scripted"}})
         message = {"role": "assistant", "content": text}
         if json.loads(request.content).get("stream"):
             chunk = {
@@ -988,7 +988,7 @@ async def _openai_answering(settings, statuses: list[int], text: str) -> tuple[B
                 "choices": [{"index": 0, "delta": message, "finish_reason": "stop"}],
             }
             body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
         completion = {
             "id": "c1",
             "object": "chat.completion",
@@ -997,7 +997,7 @@ async def _openai_answering(settings, statuses: list[int], text: str) -> tuple[B
             "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }
-        return httpx.Response(200, json=completion)
+        return httpx2.Response(200, json=completion)
 
     provider = OpenAICompatibleProvider(
         settings.model_copy(

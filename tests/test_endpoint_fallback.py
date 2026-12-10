@@ -11,7 +11,7 @@ import json
 import logging
 
 import anthropic
-import httpx
+import httpx2
 import openai
 import pytest
 from anthropic_sse import Reject, ScriptedAnthropic, text
@@ -24,6 +24,9 @@ from pincer.llm.capabilities import SWITCHES, Feature, endpoint_capabilities, re
 from pincer.llm.model_params import ReasoningWire
 
 _BASE = "https://api.example.test/v1"
+_TOOL_CHANGES = "inline-tools-2026-09-15"
+# The 400 for a `tool_addition` block sent without its beta header (measured live, Anthropic direct)
+_BETA_REQUIRED = "messages.1.content.0: `tool_addition` blocks require anthropic-beta: {}"
 _PREFIX_CHECK = (
     "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different "
     'conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block".'
@@ -40,15 +43,15 @@ _AZURE_NO_DEPLOYMENT = {
 
 
 def _openai(status: int, path: str, body: object = None) -> openai.APIStatusError:
-    request = httpx.Request("POST", f"{_BASE}{path}")
-    return openai.APIStatusError(f"{status}", response=httpx.Response(status, request=request), body=body)
+    request = httpx2.Request("POST", f"{_BASE}{path}")
+    return openai.APIStatusError(f"{status}", response=httpx2.Response(status, request=request), body=body)
 
 
 def _anthropic(status: int, message: str, error_type: str = "invalid_request_error") -> anthropic.APIStatusError:
-    request = httpx.Request("POST", "https://api.example.test/v1/messages")
+    request = httpx2.Request("POST", "https://api.example.test/v1/messages")
     body = {"type": "error", "error": {"type": error_type, "message": message}}
     cls = anthropic.BadRequestError if status == 400 else anthropic.APIStatusError
-    return cls(f"Error code: {status} - {body}", response=httpx.Response(status, request=request), body=body)
+    return cls(f"Error code: {status} - {body}", response=httpx2.Response(status, request=request), body=body)
 
 
 def _beta(*names: str) -> str:
@@ -109,6 +112,130 @@ _ROWS: list[tuple[str, BaseException, frozenset[Feature]]] = [
         frozenset({Feature.SERVER_COMPACTION}),
     ),
     ("another extra input", _anthropic(400, "foo: Extra inputs are not permitted"), _NOTHING),
+    ("beta header: tool changes", _anthropic(400, _beta(_TOOL_CHANGES)), frozenset({Feature.TOOL_CHANGES})),
+    (
+        "beta header: tool changes beside binding",
+        _anthropic(400, _beta(_TOOL_CHANGES, "thinking-binding-controls-2026-08-01")),
+        frozenset({Feature.TOOL_CHANGES, Feature.DROP_BLOCK}),
+    ),
+    (
+        "beta header: tool changes beside an unknown beta",
+        _anthropic(400, _beta("invalid-beta-name", _TOOL_CHANGES)),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "defer_loading field",
+        _anthropic(400, "tools.3.defer_loading: Extra inputs are not permitted"),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "tool_addition field",
+        _anthropic(400, "messages.1.content.0.tool_addition: Extra inputs are not permitted"),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    # The beta header stripped on the way (a gateway): the wording measured live on Anthropic direct
+    (
+        "tool_addition without the inline-tools beta header",
+        _anthropic(400, _BETA_REQUIRED.format(_TOOL_CHANGES)),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "the same wording naming another beta",
+        _anthropic(400, _BETA_REQUIRED.format("some-other-beta-2099-01-01")),
+        _NOTHING,
+    ),
+    (
+        "the same wording on a 500",
+        _anthropic(500, _BETA_REQUIRED.format(_TOOL_CHANGES), "api_error"),
+        _NOTHING,
+    ),
+    (
+        "the same wording on a 429",
+        _anthropic(429, _BETA_REQUIRED.format(_TOOL_CHANGES), "rate_limit_error"),
+        _NOTHING,
+    ),
+    # An endpoint without the beta reads our `tool_addition` message as a plain one (pydantic-style 400s: the
+    # wording is the schema's own, not yet measured live on a gateway)
+    (
+        "the system role of an addition message",
+        _anthropic(400, "messages.1.role: Input should be 'user' or 'assistant'"),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "the tool_addition block's union tag",
+        _anthropic(
+            400,
+            "messages.1.content.0: Input tag 'tool_addition' found using 'type' does not match any of the expected "
+            "tags: 'text', 'image', 'tool_use', 'tool_result'",
+        ),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "another expected role",
+        _anthropic(400, "messages.1.role: Input should be 'user'"),
+        _NOTHING,
+    ),
+    (
+        "the role text without the messages path",
+        _anthropic(400, "role: Input should be 'user' or 'assistant'"),
+        _NOTHING,
+    ),
+    (
+        "the role text on a 500",
+        _anthropic(500, "messages.1.role: Input should be 'user' or 'assistant'", "api_error"),
+        _NOTHING,
+    ),
+    (
+        "the role text on a 429",
+        _anthropic(429, "messages.1.role: Input should be 'user' or 'assistant'", "rate_limit_error"),
+        _NOTHING,
+    ),
+    (
+        "another union tag",
+        _anthropic(400, "messages.1.content.0: Input tag 'foo' found using 'type' does not match any of the tags"),
+        _NOTHING,
+    ),
+    (
+        "the union tag on a 500",
+        _anthropic(500, "messages.1.content.0: Input tag 'tool_addition' found using 'type'", "api_error"),
+        _NOTHING,
+    ),
+    (
+        "tool_addition not supported on this model",
+        _anthropic(400, "messages.1.content.0: tool_addition/tool_removal is not supported on this model"),
+        _NOTHING,
+    ),
+    # Our own mistakes, never an endpoint's missing feature: switching the feature off would hide a bug
+    (
+        "an addition naming an undeclared tool",
+        _anthropic(400, "tool_addition/tool_removal references unknown tool 'slack__gone'"),
+        _NOTHING,
+    ),
+    (
+        "a breakpoint on a deferred tool",
+        _anthropic(
+            400,
+            "Tool 'set_preferred_language' cannot have both defer_loading=true and cache_control set. "
+            "Tools with defer_loading cannot use prompt caching.",
+        ),
+        _NOTHING,
+    ),
+    (
+        "the word defer_loading in another 400",
+        _anthropic(400, "tools.0.defer_loading: Input should be a boolean"),
+        _NOTHING,
+    ),
+    (
+        "a tool_addition without the extra-input text",
+        _anthropic(400, "messages.1.content.0.tool_addition: invalid"),
+        _NOTHING,
+    ),
+    (
+        "tool changes field on a 500",
+        _anthropic(500, "tools.3.defer_loading: Extra inputs are not permitted", "api_error"),
+        _NOTHING,
+    ),
+    ("tool changes beta on a 429", _anthropic(429, _beta(_TOOL_CHANGES), "rate_limit_error"), _NOTHING),
     ("the prefix-check 400 names block_binding", _anthropic(400, _PREFIX_CHECK), _NOTHING),
     ("compaction_nothing_to_summarize", _anthropic(400, "compaction_nothing_to_summarize"), _NOTHING),
     ("an unrelated 400", _anthropic(400, "max_tokens: must be greater than 0"), _NOTHING),
@@ -383,15 +510,25 @@ async def test_another_error_on_responses_compact_flips_nothing(openai_settings,
 # ── Anthropic-wire endpoints: a rejected beta ────────────────────────────────
 
 _HAIKU = "claude-haiku-5-5"
-_BINDING_LOG = (
-    "Endpoint anthropic rejected the thinking-binding beta (HTTP 400): drop_block is off for it from now on "
-    "(until restart)"
-)
-_COMPACTION_LOG = (
-    "Endpoint anthropic rejected the compaction beta (HTTP 400): server compaction is off for it, so its "
-    "conversations are compacted by the summary model and stored compaction blocks are sent as text, from now "
-    "on (until restart)"
-)
+_UNKNOWN_BINDING = "Unexpected value(s) `thinking-binding-controls-2026-08-01` for the `anthropic-beta` header"
+_UNKNOWN_COMPACTION = "Unexpected value(s) `compact-2026-09-04` for the `anthropic-beta` header"
+
+
+def _binding_log(said: str) -> str:
+    return (
+        "Endpoint anthropic rejected the thinking-binding beta (HTTP 400): drop_block is off for it from now on "
+        f'(until restart); the endpoint said: "{said}"'
+    )
+
+
+def _compaction_log(said: str) -> str:
+    return (
+        "Endpoint anthropic rejected the compaction beta (HTTP 400): server compaction is off for it, so its "
+        "conversations are compacted by the summary model and stored compaction blocks are sent as text, from now "
+        f'on (until restart); the endpoint said: "{said}"'
+    )
+
+
 _BETA_HEADER = "anthropic-beta"
 
 
@@ -415,7 +552,7 @@ async def test_a_rejected_binding_beta_is_retried_without_it_and_remembered(sett
     assert "block_binding" not in json.dumps(retry.get("thinking")) and _BETA_HEADER not in llm.headers[1]
     assert "block_binding" not in json.dumps(second.get("thinking")) and _BETA_HEADER not in llm.headers[2]
     assert not endpoint_capabilities(settings, "anthropic").drop_block
-    assert [r.getMessage() for r in caplog.records] == [_BINDING_LOG]
+    assert [r.getMessage() for r in caplog.records] == [_binding_log(_UNKNOWN_BINDING)]
 
 
 @pytest.mark.parametrize(
@@ -462,7 +599,7 @@ async def test_a_rejected_compaction_beta_sends_the_stored_block_as_text_from_th
     for request, headers in ((retry, llm.headers[1]), (second, llm.headers[2])):
         assert request["messages"][0] == {"role": "user", "content": [text_block]}
         assert "compact-2026-09-04" not in headers.get(_BETA_HEADER, "")
-    assert [r.getMessage() for r in caplog.records] == [_COMPACTION_LOG]
+    assert [r.getMessage() for r in caplog.records] == [_compaction_log(_UNKNOWN_COMPACTION)]
 
 
 async def test_a_400_on_the_compaction_call_makes_the_summary_model_compact_at_once(
@@ -503,7 +640,7 @@ async def test_a_400_on_the_compaction_call_makes_the_summary_model_compact_at_o
 
     assert len(llm.requests) == 1 and summarizer.calls == 1
     assert session.messages[0].content == "[Previous conversation summary]\nSUMMARY-OF-THE-TALK"
-    assert _switch_logs(caplog) == [_COMPACTION_LOG]
+    assert _switch_logs(caplog) == [_compaction_log("compaction: Extra inputs are not permitted")]
 
 
 # ── what is remembered ───────────────────────────────────────────────────────

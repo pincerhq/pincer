@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
+import httpx2
 import pytest
 from anthropic_sse import ScriptedAnthropic, text
 from openai_wire import serve_openai
@@ -183,10 +184,10 @@ class _ScriptedOpenAI:
         )
         serve_openai(self.provider, self._handle)
 
-    def _handle(self, request: httpx.Request) -> httpx.Response:
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(json.loads(request.content))
         message = {"role": "assistant", "content": self._replies.pop(0)}
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "id": "chatcmpl-1",

@@ -18,7 +18,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -53,6 +53,7 @@ from pincer.llm.base import (
     LLMResponse,
     MessageRole,
     ToolCall,
+    ToolPlan,
     ToolResult,
     prompt_cache_session,
 )
@@ -67,6 +68,10 @@ from pincer.memory.base import (
 from pincer.memory.profile import get_preferred_language
 from pincer.services.onboarding import FailedReadsRule
 from pincer.tools.approval import asks_for_consent, consent_flags_set
+from pincer.tools.builtin.find_tools import HINT as FIND_TOOLS_HINT
+from pincer.tools.builtin.find_tools import POOL_CONTEXT_KEY as FIND_TOOLS_POOL_KEY
+from pincer.tools.builtin.find_tools import TOOL_NAME as FIND_TOOLS
+from pincer.tools.builtin.find_tools import found_tools
 from pincer.tools.builtin.language_pref import TOOL_NAME as LANGUAGE_TOOL_NAME
 from pincer.tools.path_sandbox import SandboxDenied
 from pincer.utils.shield import shielded
@@ -84,7 +89,7 @@ ApprovalCallback = Callable[[str, dict[str, Any], str, str], Awaitable[bool | Ap
 ToolEventCallback = Callable[[str, str, dict[str, Any], str, str], Awaitable[None]]
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
 
     from pincer.config import Settings
     from pincer.config.llm import ReasoningEffort, ThinkingMode
@@ -554,6 +559,15 @@ def _loaded_skill(tool_call: ToolCall, result: ToolResult) -> str | None:
     return result.content
 
 
+def _note_reselection(tool_call: ToolCall, result: ToolResult, skills: list[str], found: list[str]) -> None:
+    """Note what a successful tool call asks the turn's tools to be selected again for: a skill's text it
+    loaded (into `skills`), or the tools find_tools reported (into `found`), sent from the next step on."""
+    if (skill := _loaded_skill(tool_call, result)) is not None:
+        skills.append(skill)
+    elif tool_call.name == FIND_TOOLS:
+        found.extend(found_tools(result.content))
+
+
 def _placed_call_sid(tool_name: str, result: ToolResult) -> str:
     """The SID of the call this tool result placed, or "" when none was."""
     if tool_name not in _DIALING_TOOLS or result.is_error:
@@ -563,6 +577,80 @@ def _placed_call_sid(tool_name: str, result: ToolResult) -> str:
 
 def _schema_names(schemas: list[dict[str, Any]] | None) -> list[str]:
     return [s["name"] for s in schemas or []]
+
+
+def _unsurfaced(names: Iterable[str], core: Collection[str], history: Iterable[LLMMessage]) -> list[str]:
+    """The tools of `names` (a turn's selected list, in its order) that the model has not been given by a
+    message of `history`: not core (those are declared normally) and not in the record of any message in it.
+
+    The record of a turn is exactly this, so it heals itself: a message that leaves the history (a shrink, a
+    pair repair, a cut, a compaction window taking the place of old messages) takes its record with it, and
+    the next turn surfaces what is missing; a list built before the records existed (on the OpenAI wire) is
+    surfaced whole by its first turn; a tool that a reselection dropped and ranked again is surfaced once."""
+    surfaced = {name for message in history for name in message.tool_additions}
+    return [name for name in dict.fromkeys(names) if name not in core and name not in surfaced]
+
+
+def _record_surfaced(
+    core: Collection[str], names: Iterable[str], carrier: LLMMessage, history: Iterable[LLMMessage]
+) -> None:
+    """Add to the record of `carrier` the tools of `names` that the model has not been given (`_unsurfaced`
+    against `history`, `carrier` and in-flight results included). The record only grows: what `carrier` already
+    surfaced stays. It is written for a turn's user message, for the last tool result of a step that loaded a
+    skill (the provider renders it as one addition after the step's merged tool results, so the tools reach the
+    model on the very next request while `tools` and the system prompt stay as they were) and again for the
+    request retried after a cut. The record is saved with the next save, in the same write as the kept list."""
+    carrier.tool_additions = [*carrier.tool_additions, *_unsurfaced(names, core, history)]
+
+
+def _adopt_reselection(
+    reselected: list[dict[str, Any]],
+    current: list[dict[str, Any]] | None,
+    plan: ToolPlan | None,
+    carrier: LLMMessage,
+    history: list[LLMMessage],
+) -> tuple[list[dict[str, Any]] | None, bool]:
+    """What a turn does with the tools a skill load made it select again: the list to send from now on, and
+    whether the caller must rebuild its system prompt (its hints follow the tools sent).
+
+    A list that did not change is kept. Declared deferred (`plan`) the prompt stays and the skill's tools arrive in
+    an addition recorded on `carrier`, the last tool result of the step (`_record_surfaced`). The next request
+    still sends the turn's thinking, and the API drops what no longer fits it (drop_block)."""
+    if not reselected or _schema_names(reselected) == _schema_names(current):
+        return current, False
+    if plan is None:
+        return reselected, True
+    _record_surfaced(plan.core, _schema_names(reselected), carrier, history)
+    return reselected, False
+
+
+def _resurface_after_recovery(
+    plan: ToolPlan | None,
+    tools: list[dict[str, Any]] | None,
+    carrier: LLMMessage,
+    view: list[LLMMessage],
+) -> None:
+    """Before a request is retried on the history `view` a recovery made (a cut, a pair repair): the messages
+    it dropped took their records with them, and the retry would declare tools no message surfaces. Add to the
+    record of `carrier` (the turn's user message, which the recovery never drops) what `view` lacks; what the
+    carrier already holds stays. No plan, nothing deferred, nothing to do."""
+    if plan is not None:
+        _record_surfaced(plan.core, _schema_names(tools), carrier, view)
+
+
+def _reselect_pool(plan: ToolPlan | None, registry: ToolRegistry) -> list[dict[str, Any]]:
+    """The tools a skill load selects among: the registry the turn declared (`plan`) when its tools are deferred,
+    else the registry as it is now. A tool that registered since the turn began (a server that finished
+    connecting) is not declared in this turn's requests, so a record that surfaced it would name a tool the
+    model was never given; the next turn declares it and surfaces it when it is ranked."""
+    return plan.registry if plan is not None else registry.get_schemas()
+
+
+def _prompt_tools(plan: ToolPlan | None, tools: list[dict[str, Any]] | None) -> list[str]:
+    """The tools the system prompt advertises: every registered tool when the turn declares its tools deferred
+    (the model is given them all, and the prompt must not change as a conversation picks more), else the
+    ones sent."""
+    return _schema_names(plan.registry if plan is not None else tools)
 
 
 def _refuse_truncated_output(response: LLMResponse, max_tokens: int) -> None:
@@ -891,6 +979,8 @@ class _Turn:
     timezone: str
     call_timezone: str = ""
     session_key: str = ""
+    # The tools the turn may send (a scheduled run's allowed tools), for find_tools; None: any registered tool
+    tool_pool: tuple[str, ...] | None = None
 
 
 class Agent:
@@ -1066,12 +1156,16 @@ class Agent:
         *,
         reasoning_effort: ReasoningEffort | None = None,
         thinking: ThinkingMode | None = None,
+        tool_plan: ToolPlan | None = None,
     ) -> None:
         """Remember what the request `response` answers sent and how: the turn's last one decides
-        compaction, and a server compaction repeats it."""
+        compaction, and a server compaction repeats it (its tool plan too, when the turn declared its tools
+        deferred)."""
         _log_thinking_dropped(session.session_id, response)
         overhead = len(system or "") + (len(json.dumps(tools)) if tools else 0)
-        request = SentRequest(response.provider, response.request_model, system, tools, reasoning_effort, thinking)
+        request = SentRequest(
+            response.provider, response.request_model, system, tools, reasoning_effort, thinking, tool_plan
+        )
         session.last_request = LastRequest.measure(
             response.usage.prompt_tokens, session.messages, overhead, request=request
         )
@@ -1235,12 +1329,21 @@ class Agent:
         from pincer.voice.in_call_tools import current_gate
 
         call_gate = current_gate()
+        tool_plan: ToolPlan | None = None
+        selects = False  # the turn's one answer to `_selection_applies`, given where the tools are selected
         if not self._tools.has_tools:
             tool_schemas = None
         elif call_gate is not None:
             tool_schemas = call_gate.filter_schemas(self._tools.get_schemas()) or None
         else:
-            tool_schemas = await self._turn_tools(session, self._tools.get_schemas(), text)
+            registry = self._tools.get_schemas()
+            selects = self._selection_applies(registry)
+            if selects:
+                # Before the record is written: a message the loop's repair removes takes its record with it,
+                # and the tools it surfaced would count as given (the loop repairs again, with nothing left to do)
+                await self._repair_tool_pairs(session)
+            tool_schemas = await self._turn_tools(session, registry, text, selects=selects)
+            tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages, selects)
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -1254,8 +1357,10 @@ class Agent:
 
         # The hints follow the tools this turn sends, in a call too: a prompt
         # that advertises a tool the model was not given gets the nearest
-        # offered tool called in its place (issue #300).
-        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+        # offered tool called in its place (issue #300). Declared deferred, every tool is given (the picks
+        # arrive in addition messages) and the prompt is built from the whole registry, the same for the
+        # whole conversation.
+        system_prompt = await build_prompt(_prompt_tools(tool_plan, tool_schemas), language)
 
         total_cost = 0.0
         turn_usage = TokenUsage()
@@ -1280,22 +1385,26 @@ class Agent:
                 break
 
             # Proactive sanitization: fix orphaned pairs before they reach the API
-            await self._repair_tool_pairs(session)
+            if await self._repair_tool_pairs(session):
+                # A message it removed (a step's last result, say) took its record with it
+                _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
 
             try:
                 response: LLMResponse = await self._llm.complete(
                     messages=recovery.view(session),
                     tools=tool_schemas,
                     system=system_prompt,
+                    tool_plan=tool_plan,
                 )
                 last_response = response
                 recovery.settled(session)
-                self._note_request(session, response, system_prompt, tool_schemas)
+                self._note_request(session, response, system_prompt, tool_schemas, tool_plan=tool_plan)
                 # The image stays in the history for good (see `_image_contents`): dropping
                 # it would change the history under the turn's thinking blocks.
             except LLMError as e:
                 outcome = await self._recover_from_rejected_history(session, e, recovery)
                 if outcome is _PairRecovery.RETRY:
+                    _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
                     continue
                 if _asks_for_resend(outcome, call_sids):
                     final_text = _SESSION_CLEARED_TEXT
@@ -1345,6 +1454,7 @@ class Agent:
                 # Execute each tool
                 iteration_had_error = False
                 skills_loaded: list[str] = []
+                found: list[str] = []  # tools find_tools reported this step
                 ran_new_call = False
                 for tool_call in response.tool_calls:
                     tool_calls_count += 1
@@ -1379,8 +1489,8 @@ class Agent:
 
                     if result.is_error:
                         iteration_had_error = True
-                    elif (skill := _loaded_skill(tool_call, result)) is not None:
-                        skills_loaded.append(skill)
+                    else:
+                        _note_reselection(tool_call, result, skills_loaded, found)
 
                 # A batch that also ran a new call goes back to the model, which
                 # has not seen that result yet.
@@ -1388,14 +1498,20 @@ class Agent:
                     final_text = repeats.no_progress_line()
                     break
 
-                if skills_loaded and call_gate is None:
-                    reselected = await self._reselect_after_skills(
-                        self._tools.get_schemas(), text, session.messages, skills_loaded, session
+                if (skills_loaded or found) and call_gate is None:
+                    reselected = await self._reselect_mid_turn(
+                        _reselect_pool(tool_plan, self._tools),
+                        text,
+                        session.messages,
+                        skills_loaded,
+                        session,
+                        selects=selects,
+                        found=found,
                     )
-                    if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
-                        # New tools or system prompt: the next request still sends the turn's thinking,
-                        # and the API drops what no longer fits it (drop_block)
-                        tool_schemas = reselected
+                    tool_schemas, rebuild_prompt = _adopt_reselection(
+                        reselected, tool_schemas, tool_plan, result_msg, session.messages
+                    )
+                    if rebuild_prompt:
                         # Read again: the turn may have changed it (set_preferred_language)
                         language = await self._preferred_language(user_id, read=read_language)
                         system_prompt = await build_prompt(_schema_names(tool_schemas), language)
@@ -1492,12 +1608,21 @@ class Agent:
         candidates = self._tools.get_schemas() if self._tools.has_tools else None
         if candidates is not None and allowed_tools is not None:
             candidates = [s for s in candidates if s.get("name") in allowed_tools] or None
-        tool_schemas = await self._select_tools(candidates, prompt) if candidates is not None else None
-        turn = await self._begin_turn(user_id)
+        selects = candidates is not None and self._selection_applies(candidates)
+        tool_schemas = (await self._select_tools(candidates, prompt)) if candidates is not None else None
+        # Declared deferred like a chat turn (the allowed subset is the registry), the record on the one user message
+        tool_plan = (
+            self._record_and_plan(candidates, tool_schemas, messages[0], messages, selects)
+            if candidates is not None and tool_schemas is not None
+            else None
+        )
+        # A run limited to allowed_tools: find_tools reports only those, the ones it can send
+        pool = tuple(_schema_names(candidates)) if candidates is not None and allowed_tools is not None else None
+        turn = await self._begin_turn(user_id, tool_pool=pool)
         # No session, so no cache to keep: the time stays in this run's own prompt
         time_block = current_time_block(self._settings, turn.timezone)
         system_prompt = await self._build_system_prompt(
-            user_id, extra_system=time_block, tool_names=_schema_names(tool_schemas)
+            user_id, extra_system=time_block, tool_names=_prompt_tools(tool_plan, tool_schemas)
         )
 
         final_text = ""
@@ -1514,6 +1639,7 @@ class Agent:
                     messages=messages,
                     tools=tool_schemas,
                     system=system_prompt,
+                    tool_plan=tool_plan,
                 )
                 last_response = response
             except LLMError:
@@ -1534,6 +1660,7 @@ class Agent:
 
                 iteration_had_error = False
                 skills_loaded: list[str] = []
+                found: list[str] = []  # tools find_tools reported this step
                 for tool_call in response.tool_calls:
                     result = (
                         _consent_refused(tool_call)
@@ -1551,20 +1678,20 @@ class Agent:
                     )
                     if result.is_error:
                         iteration_had_error = True
-                    elif (skill := _loaded_skill(tool_call, result)) is not None:
-                        skills_loaded.append(skill)
+                    else:
+                        _note_reselection(tool_call, result, skills_loaded, found)
 
-                if skills_loaded and candidates is not None:
+                if (skills_loaded or found) and candidates is not None:
                     # From the allowed_tools subset only, like the first selection.
-                    reselected = await self._reselect_after_skills(candidates, prompt, messages, skills_loaded)
-                    if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
-                        # New tools or system prompt: the next request still sends the run's thinking,
-                        # and the API drops what no longer fits it (drop_block)
-                        tool_schemas = reselected
+                    reselected = await self._reselect_mid_turn(
+                        candidates, prompt, messages, skills_loaded, selects=selects, found=found
+                    )
+                    tool_schemas, rebuild_prompt = _adopt_reselection(
+                        reselected, tool_schemas, tool_plan, messages[-1], messages
+                    )
+                    if rebuild_prompt:
                         system_prompt = await self._build_system_prompt(
-                            user_id,
-                            extra_system=time_block,
-                            tool_names=_schema_names(tool_schemas),
+                            user_id, extra_system=time_block, tool_names=_schema_names(tool_schemas)
                         )
 
                 if iteration_had_error:
@@ -1744,9 +1871,18 @@ class Agent:
         await self._open_turn(session, user_msg)
 
         extra_system = ONBOARDING_FOLLOWUP_INSTRUCTION if onboarding.followup else None
-        tool_schemas = (
-            await self._turn_tools(session, self._tools.get_schemas(), text) if self._tools.has_tools else None
-        )
+        tool_schemas: list[dict[str, Any]] | None = None
+        tool_plan: ToolPlan | None = None
+        selects = False  # the turn's one answer to `_selection_applies`, given where the tools are selected
+        if self._tools.has_tools:
+            registry = self._tools.get_schemas()
+            selects = self._selection_applies(registry)
+            if selects:
+                # Before the record is written: a message the loop's repair removes takes its record with it,
+                # and the tools it surfaced would count as given (the loop repairs again, with nothing left to do)
+                await self._repair_tool_pairs(session)
+            tool_schemas = await self._turn_tools(session, registry, text, selects=selects)
+            tool_plan = self._record_and_plan(registry, tool_schemas, user_msg, session.messages, selects)
         logger.debug(
             "Tools available (%d): %s",
             len(tool_schemas or []),
@@ -1758,7 +1894,7 @@ class Agent:
                 user_id, extra_system=extra_system, tool_names=tool_names, language=language
             )
 
-        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+        system_prompt = await build_prompt(_prompt_tools(tool_plan, tool_schemas), language)
         consecutive_errors = 0
         circuit_broken = False
         recovery = _Recovery()
@@ -1782,14 +1918,19 @@ class Agent:
                     break
 
                 # Proactive sanitization: fix orphaned pairs before they reach the API
-                await self._repair_tool_pairs(session)
+                if await self._repair_tool_pairs(session):
+                    # A message it removed (a step's last result, say) took its record with it
+                    _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
 
                 step_text = ""
                 separator = _step_separator(full_text)
                 step: LLMResponse | None = None
                 try:
                     async for event in self._llm.stream_turn(
-                        messages=recovery.view(session), tools=tool_schemas, system=system_prompt
+                        messages=recovery.view(session),
+                        tools=tool_schemas,
+                        system=system_prompt,
+                        tool_plan=tool_plan,
                     ):
                         if event.response is not None:
                             step = event.response
@@ -1804,6 +1945,7 @@ class Agent:
                     if isinstance(e, LLMError) and not step_text:
                         outcome = await self._recover_from_rejected_history(session, e, recovery)
                         if outcome is _PairRecovery.RETRY:
+                            _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
                             continue
                         if _asks_for_resend(outcome, call_sids):
                             yield StreamChunk(StreamEventType.DONE, _SESSION_CLEARED_TEXT, cost_usd=total_cost)
@@ -1827,7 +1969,7 @@ class Agent:
                     break
                 response = step
                 recovery.settled(session)
-                self._note_request(session, response, system_prompt, tool_schemas)
+                self._note_request(session, response, system_prompt, tool_schemas, tool_plan=tool_plan)
                 total_cost += await self._record_cost(response, session.session_id)
                 turn_usage += response.usage
                 turn_requests += 1
@@ -1854,6 +1996,7 @@ class Agent:
 
                 iteration_had_error = False
                 skills_loaded: list[str] = []
+                found: list[str] = []  # tools find_tools reported this step
                 for tool_call in response.tool_calls:
                     yield StreamChunk(StreamEventType.TOOL_START, f"Using {tool_call.name}...")
                     result = await self._execute_tool(
@@ -1871,16 +2014,22 @@ class Agent:
                     yield StreamChunk(StreamEventType.TOOL_DONE, tool_call.name, sid)
                     if result.is_error:
                         iteration_had_error = True
-                    elif (skill := _loaded_skill(tool_call, result)) is not None:
-                        skills_loaded.append(skill)
-                if skills_loaded:
-                    reselected = await self._reselect_after_skills(
-                        self._tools.get_schemas(), text, session.messages, skills_loaded, session
+                    else:
+                        _note_reselection(tool_call, result, skills_loaded, found)
+                if skills_loaded or found:
+                    reselected = await self._reselect_mid_turn(
+                        _reselect_pool(tool_plan, self._tools),
+                        text,
+                        session.messages,
+                        skills_loaded,
+                        session,
+                        selects=selects,
+                        found=found,
                     )
-                    if reselected and _schema_names(reselected) != _schema_names(tool_schemas):
-                        # New tools or system prompt: the next request still sends the turn's thinking,
-                        # and the API drops what no longer fits it (drop_block)
-                        tool_schemas = reselected
+                    tool_schemas, rebuild_prompt = _adopt_reselection(
+                        reselected, tool_schemas, tool_plan, result_msg, session.messages
+                    )
+                    if rebuild_prompt:
                         # Read again: the turn may have changed it (set_preferred_language)
                         language = await self._preferred_language(user_id, read=memory)
                         system_prompt = await build_prompt(_schema_names(tool_schemas), language)
@@ -2366,53 +2515,107 @@ class Agent:
         *,
         query: str | None = None,
         kept: list[str] | None = None,
+        found: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         """Trim a chat turn's tools to tool_selection_max via the tool selector (see tools/selection.py).
 
         ``history`` (the session's messages, or run_headless' own) supplies the
         recently called tools. Ranks on ``query`` when given, else on ``text``
         plus the assistant message it answers (see ``_selection_query``).
+        ``found`` (what find_tools reported) is sent like recent tools, ahead of them.
         """
         if self.tool_selector is None or not schemas:
             return schemas
-        recent = [tc.name for msg in (history or [])[-_RECENT_TOOL_MESSAGES:] for tc in msg.tool_calls]
+        called = [tc.name for msg in (history or [])[-_RECENT_TOOL_MESSAGES:] for tc in msg.tool_calls]
+        recent = [*found, *reversed(called)]
         if query is None:
             query = _selection_query(text, history)
         if kept is None:
-            return await self.tool_selector.select(schemas, query, reversed(recent))
-        return await self.tool_selector.select(schemas, query, reversed(recent), kept=kept)
+            return await self.tool_selector.select(schemas, query, recent)
+        return await self.tool_selector.select(schemas, query, recent, kept=kept)
+
+    def _selection_applies(self, schemas: list[dict[str, Any]]) -> bool:
+        """Whether the selector trims these schemas, asked once per turn: whether the memory server can rank can
+        change while the turn awaits its ranking, and the tools sent and the record of what was surfaced must agree."""
+        return self.tool_selector is not None and self.tool_selector.applies(schemas)
 
     async def _turn_tools(
-        self, session: Session, schemas: list[dict[str, Any]], text: str, *, query: str | None = None
+        self,
+        session: Session,
+        schemas: list[dict[str, Any]],
+        text: str,
+        *,
+        query: str | None = None,
+        selects: bool | None = None,
+        found: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         """The tools a conversation's turn sends: with selection on, its kept list (session metadata)
-        with this turn's new tools appended, so the tools sent before stay a cached prefix (#357, Q21)."""
-        if self.tool_selector is None or not self.tool_selector.applies(schemas):
-            return await self._select_tools(schemas, text, session.messages, query=query)
+        with this turn's new tools appended, so the tools sent before stay a cached prefix (#357, Q21).
+        `selects` is the turn's own answer to `_selection_applies`, read again when not given."""
+        if selects is None:
+            selects = self._selection_applies(schemas)
+        if not selects:
+            return await self._select_tools(schemas, text, session.messages, query=query, found=found)
         kept = json.loads(session.metadata.get(TOOL_LIST_KEY, "[]"))
-        selected = await self._select_tools(schemas, text, session.messages, query=query, kept=kept)
+        selected = await self._select_tools(schemas, text, session.messages, query=query, kept=kept, found=found)
         session.metadata[TOOL_LIST_KEY] = json.dumps(_schema_names(selected))
         return selected
 
-    async def _reselect_after_skills(
+    def _record_and_plan(
+        self,
+        registry: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        carrier: LLMMessage,
+        history: list[LLMMessage],
+        selects: bool,
+    ) -> ToolPlan | None:
+        """Record the tools this turn picked on `carrier` (its user message), and say whether the turn declares
+        its tools deferred: with a `ToolPlan` (the whole registry and the core set) when the provider takes
+        them deferred (``defers_tools``) and some tool is declared normally (the core set is not empty), else None
+        and the turn sends `tools`, its list, as before.
+
+        Whenever the selector applies the record is written, on every wire, so a conversation that fails over
+        keeps it (see `_unsurfaced`); a wire that does not defer ignores it. `history` is the messages the
+        model has been given, `carrier` (a new message, with no record yet) among them. Nothing applies at or
+        under the cap, or without a selector. `selects` is the turn's one answer to `_selection_applies`."""
+        selector = self.tool_selector
+        if selector is None or not selects:
+            return None
+        core = selector.core(registry)
+        _record_surfaced(core, _schema_names(tools), carrier, history)
+        if not core:
+            # Every tool would be deferred, and the API wants one declared normally: the request is the
+            # conversation's list, as on a wire that does not defer
+            return None
+        return ToolPlan(registry, frozenset(core)) if self._llm.defers_tools() else None
+
+    async def _reselect_mid_turn(
         self,
         candidates: list[dict[str, Any]],
         text: str,
         history: list[LLMMessage],
         skills: list[str],
         session: Session | None = None,
+        *,
+        selects: bool,
+        found: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
-        """Select a turn's tools again from ``candidates`` once skills loaded mid-turn, ranking on their text first.
+        """Select a turn's tools again from ``candidates`` once skills loaded mid-turn (or find_tools reported
+        ``found``, which are sent like recent tools), ranking on their text first.
+        `selects` is the turn's own answer to `_selection_applies`, not asked again: a turn that started without
+        selection (the memory server could not rank) keeps its tools whole when the server connects in the middle.
 
         A skill usually needs tools the user's message didn't rank (e.g. a
         google__ tool). Tools already called this turn stay, as recent tools.
         Callers rebuild the system prompt when the set changes, so its tool
         hints keep following the tools sent.
         """
+        if not selects:
+            return candidates
         query = "\n".join([*(s[:_SELECTION_EXTRA_CHARS] for s in skills), text])
         if session is not None:  # a conversation's: appended to its tool list
-            return await self._turn_tools(session, candidates, text, query=query)
-        return await self._select_tools(candidates, text, history, query=query)
+            return await self._turn_tools(session, candidates, text, query=query, selects=True, found=found)
+        return await self._select_tools(candidates, text, history, query=query, found=found)
 
     async def _user_timezone(self, user_id: str) -> str:
         """This user's configured timezone, or "" to fall back to settings.
@@ -2429,9 +2632,14 @@ class Agent:
             logger.debug("Timezone lookup failed for %s", user_id, exc_info=True)
             return ""
 
-    async def _begin_turn(self, user_id: str, session_key: str = "") -> _Turn:
+    async def _begin_turn(self, user_id: str, session_key: str = "", tool_pool: tuple[str, ...] | None = None) -> _Turn:
         """Mint this turn's ID and resolve the user's zone once for all its tool calls."""
-        return _Turn(turn_id=new_id(), timezone=await self._user_timezone(user_id), session_key=session_key)
+        return _Turn(
+            turn_id=new_id(),
+            timezone=await self._user_timezone(user_id),
+            session_key=session_key,
+            tool_pool=tool_pool,
+        )
 
     async def _build_system_prompt(
         self,
@@ -2473,6 +2681,9 @@ class Agent:
 
         if LANGUAGE_TOOL_NAME in tool_names:
             base_prompt += "\n\n" + LANGUAGE_TOOL_HINT
+
+        if FIND_TOOLS in tool_names:
+            base_prompt += "\n\n" + FIND_TOOLS_HINT
 
         # Google Workspace tool chain hints when the tools they name are sent
         if _GOOGLE_HINT_TOOLS.intersection(tool_names):
@@ -3073,6 +3284,8 @@ class Agent:
                         "tool_call_id": tool_call.id,
                         # The chat session a placed call reports back into.
                         **({"session_key": turn.session_key} if turn.session_key else {}),
+                        # What find_tools may report: only tools this turn can send
+                        **({FIND_TOOLS_POOL_KEY: turn.tool_pool} if turn.tool_pool is not None else {}),
                     },
                 )
                 if tool_call.name == _CALL_TOOL:

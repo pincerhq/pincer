@@ -612,10 +612,14 @@ class _Selector(ToolSelector):
         self.keeps = list(keeps)
         self.calls = 0
 
-    async def select(self, schemas, query, recent_tool_names=()):
+    def applies(self, schemas):
+        return True  # it trims whatever the registry holds
+
+    async def select(self, schemas, query, recent_tool_names=(), kept=()):
         self.calls += 1
         keep = self.keeps[min(self.calls, len(self.keeps)) - 1]
-        return [s for s in schemas if s["name"] in keep]
+        tools = [s for s in schemas if s["name"] in keep]
+        return tools
 
 
 def _skill_tools() -> _Tools:
