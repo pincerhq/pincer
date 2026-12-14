@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from anthropic_sse import ScriptedAnthropic, compaction, text
+from anthropic_sse import Reject, ScriptedAnthropic, compaction, text
 from sqlmodel import select
 from support import stored_history
 from test_photos_stay import jpeg
@@ -29,7 +29,8 @@ from pincer.core.compaction import (
 from pincer.core.session import SessionManager
 from pincer.db.engine import get_database_url
 from pincer.db.session import session_scope
-from pincer.llm.base import BaseLLMProvider, ImageContent, LLMMessage, MessageRole
+from pincer.llm.base import BaseLLMProvider, ImageContent, LLMMessage, MessageRole, ToolPlan
+from pincer.llm.capabilities import SWITCHES, TOOL_CHANGES_BETA, Feature
 from pincer.models.costs import CostLog
 from pincer.tools.registry import ToolRegistry
 
@@ -877,3 +878,167 @@ async def test_a_compaction_block_at_the_head_still_goes_back_as_the_api_returne
         "content": [{"type": "compaction", "content": "HEAD-SUMMARY", "signature": "SIG-head"}],
     }
     assert _blocks(request) == [(0, 0)]
+
+
+# What the server now puts on a compaction block in list mode too: `[]` when the compacted range changed no tool
+_TOOL_CHANGES_BLOCK = {**compaction("TOOLS-SUMMARY", "SIG-tools"), "tool_changes": []}
+_TOOL_CHANGES_REJECTED = (
+    "messages.0.content.0.tool_changes: a `compaction` block's `tool_changes` requires anthropic-beta: "
+    + TOOL_CHANGES_BETA
+)
+
+
+# A deferred-mode plan: two core tools declared normally, the rest deferred, and a conversation's list
+_NAMES = [f"t{i}" for i in range(8)]
+_REGISTRY = [{"name": n, "description": f"{n} tool", "input_schema": {"type": "object"}} for n in _NAMES]
+_PLAN = ToolPlan(registry=_REGISTRY, core=frozenset({"t0", "t1"}))
+_KEPT = [t for t in _REGISTRY if t["name"] in {"t0", "t1", "t5"}]
+
+
+def _stored_tool_changes_block(wire: str) -> LLMMessage:
+    return LLMMessage(
+        role=MessageRole.SYSTEM,
+        content="[Previous conversation summary]\nTOOLS-SUMMARY",
+        raw=[dict(_TOOL_CHANGES_BLOCK)],
+        wire=wire,
+    )
+
+
+async def test_a_block_with_tool_changes_goes_back_unchanged_with_the_inline_tools_beta_in_list_mode(
+    settings, session_manager, cost_tracker, registry
+):
+    """Haiku 5.5 is not in deferred mode, yet the block the server returned carries `tool_changes`: the request
+    replays it verbatim and carries the inline-tools beta, which the API wants for the field (a 400 without it)."""
+    settings.default_model = _HAIKU
+    await _history(
+        session_manager,
+        _stored_tool_changes_block(f"anthropic:{_HAIKU}"),
+        LLMMessage(role=MessageRole.ASSISTANT, content="kept answer"),
+    )
+
+    async with ScriptedAnthropic(settings, [_reply("Reply", 1, thought=False)]) as llm:
+        await Agent(settings, llm.provider, session_manager, cost_tracker, registry).handle_message(
+            "user1", "test", "next", memory=False
+        )
+
+    request = llm.requests[0]
+    assert request["messages"][0] == {"role": "assistant", "content": [_TOOL_CHANGES_BLOCK]}
+    assert "tool_addition" not in json.dumps(request["messages"])  # still list mode
+    assert "tools" in request
+    betas = llm.headers[0]["anthropic-beta"].split(",")
+    assert betas.count(TOOL_CHANGES_BETA) == 1
+    assert "compact-2026-09-04" in betas
+
+
+async def test_a_block_with_tool_changes_in_deferred_mode_carries_the_beta_once(settings):
+    """Sonnet 5.5 with a tool plan is in deferred mode, which adds the inline-tools beta itself: the block's own
+    need for it must not send the name twice."""
+    sonnet = "claude-sonnet-5-5"
+    history = [
+        _stored_tool_changes_block(f"anthropic:{sonnet}"),
+        LLMMessage(role=MessageRole.ASSISTANT, content="kept answer"),
+        LLMMessage(role=MessageRole.USER, content="next", tool_additions=["t5"]),
+    ]
+    async with ScriptedAnthropic(settings, [_reply("Reply", 1, thought=False)]) as llm:
+        await llm.provider.complete(history, tools=_KEPT, model=sonnet, system="sys", tool_plan=_PLAN)
+
+    request = llm.requests[0]
+    assert any(t.get("defer_loading") for t in request["tools"])  # precondition: deferred mode
+    assert "tool_addition" in json.dumps(request["messages"])  # precondition: the surfaced tool follows as an addition
+    assert request["messages"][0] == {"role": "assistant", "content": [_TOOL_CHANGES_BLOCK]}
+    assert llm.headers[0]["anthropic-beta"].split(",").count(TOOL_CHANGES_BETA) == 1
+
+
+async def test_a_block_with_tool_changes_goes_as_text_after_the_endpoint_rejects_the_beta(
+    settings, session_manager, cost_tracker, registry
+):
+    """A gateway that strips the header answers the deployment's 400: the feature goes off, the turn is sent
+    again at once with the summary as text (the signed block can't be edited), and later turns stay that way."""
+    settings.default_model = _HAIKU
+    await _history(
+        session_manager,
+        _stored_tool_changes_block(f"anthropic:{_HAIKU}"),
+        LLMMessage(role=MessageRole.ASSISTANT, content="kept answer"),
+    )
+
+    script = [Reject(400, _TOOL_CHANGES_REJECTED), _reply("Reply", 1, thought=False)]
+    async with ScriptedAnthropic(settings, script) as llm:
+        response = await Agent(settings, llm.provider, session_manager, cost_tracker, registry).handle_message(
+            "user1", "test", "next", memory=False
+        )
+
+    assert response.text == "Reply"
+    assert SWITCHES.is_off("anthropic", Feature.TOOL_CHANGES)
+    retried = llm.requests[1]
+    assert _blocks(retried) == []
+    assert retried["messages"][0]["content"][0] == {
+        "type": "text",
+        "text": "[Previous conversation summary]\nTOOLS-SUMMARY",
+    }
+    assert TOOL_CHANGES_BETA not in llm.headers[1].get("anthropic-beta", "")
+
+
+async def test_a_block_without_tool_changes_carries_no_inline_tools_beta(
+    settings, session_manager, cost_tracker, registry
+):
+    settings.default_model = _HAIKU
+    await _history(
+        session_manager,
+        _stored_block("PLAIN-SUMMARY", "SIG-plain", f"anthropic:{_HAIKU}"),
+        LLMMessage(role=MessageRole.ASSISTANT, content="kept answer"),
+    )
+
+    async with ScriptedAnthropic(settings, [_reply("Reply", 1, thought=False)]) as llm:
+        await Agent(settings, llm.provider, session_manager, cost_tracker, registry).handle_message(
+            "user1", "test", "next", memory=False
+        )
+
+    assert TOOL_CHANGES_BETA not in llm.headers[0]["anthropic-beta"]
+
+
+async def test_a_block_with_tool_changes_on_an_endpoint_outside_the_tool_changes_list_retries_as_text(
+    settings, session_manager, cost_tracker, registry
+):
+    """The endpoint takes betas but is not in `tool_changes_providers` (a compatible endpoint, say): switching the
+    feature off leaves its listed capabilities the same, and the turn is still retried with the summary as text."""
+    settings.default_model = _HAIKU
+    settings.tool_changes_providers = []
+    await _history(
+        session_manager,
+        _stored_tool_changes_block(f"anthropic:{_HAIKU}"),
+        LLMMessage(role=MessageRole.ASSISTANT, content="kept answer"),
+    )
+
+    script = [Reject(400, _TOOL_CHANGES_REJECTED), _reply("Reply", 1, thought=False)]
+    async with ScriptedAnthropic(settings, script) as llm:
+        response = await Agent(settings, llm.provider, session_manager, cost_tracker, registry).handle_message(
+            "user1", "test", "next", memory=False
+        )
+
+    assert response.text == "Reply"
+    assert TOOL_CHANGES_BETA in llm.headers[0]["anthropic-beta"]  # precondition: the first try carried the beta
+    assert _blocks(llm.requests[1]) == []
+    assert TOOL_CHANGES_BETA not in llm.headers[1].get("anthropic-beta", "")
+
+
+async def test_a_compaction_block_with_tool_changes_in_an_assistant_output_is_rebuilt_once_the_beta_is_off(
+    settings, session_manager, cost_tracker, registry
+):
+    settings.default_model = _HAIKU
+    wire = f"anthropic:{_HAIKU}"
+    await _history(
+        session_manager,
+        LLMMessage(role=MessageRole.USER, content="question"),
+        LLMMessage(
+            role=MessageRole.ASSISTANT,
+            content="answer",
+            raw=[dict(_TOOL_CHANGES_BLOCK), text("answer")],
+            wire=wire,
+        ),
+    )
+    SWITCHES.switch_off("anthropic", Feature.TOOL_CHANGES, 400)
+
+    request = await _next_request(settings, session_manager, cost_tracker, registry)
+
+    assert _blocks(request) == []
+    assert request["messages"][1] == {"role": "assistant", "content": "answer"}

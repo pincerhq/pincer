@@ -1574,6 +1574,17 @@ mounting a directory. Install the new `remote-skills` extra
 
 ### Fixed
 
+- **A conversation compacted on the server answers again after the anthropic 2.17 update.**
+  - The compaction block the server returns now carries `tool_changes`, as `[]`
+    even when deferred tools are off. The API takes that field back only with
+    the `inline-tools-2026-09-15` beta, which Pincer sent in deferred mode only
+    (Sonnet 5.5). On any other model, every turn after a compaction failed with
+    400 "a `compaction` block's `tool_changes` requires anthropic-beta".
+  - A request that sends such a block back now carries that beta. An endpoint
+    that rejects it ("requires anthropic-beta" or "`tool_changes`: Extra inputs
+    are not permitted") switches the feature off. The turn is then sent again
+    at once, with the summary as text.
+  - Stored blocks need no migration: the fix applies when each request is built.
 - **The agent can open a Google Doc made in an earlier conversation again (#490).**
   - Tool selection could send `google__create_doc` without the tools that read,
     edit or find a document, so a new conversation could not reopen one. The

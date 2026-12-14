@@ -14,7 +14,7 @@ import openai
 from pincer.llm.model_params import ReasoningWire
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from pincer.config import Settings
 
@@ -29,15 +29,19 @@ TOOL_CHANGES_BETA = "inline-tools-2026-09-15"
 # words: the prefix-check 400 names `block_binding` and `compaction_*` codes name `compaction`)
 _UNKNOWN_BETA = re.compile(r"Unexpected value\(s\) (.+?) for the `anthropic-beta` header")
 # What the API answers to a `tool_addition` block sent without the header (measured live, Anthropic direct): the
-# header was lost on the way, as a gateway that strips it does. The beta it names decides the feature
-_BETA_REQUIRED = re.compile(r"`tool_addition` blocks require anthropic-beta: ([\w-]+)")
+# header was lost on the way, as a gateway that strips it does. The beta it names decides the feature. A stored
+# compaction block's `tool_changes` sent without the header is answered the same way (measured live, Azure Foundry)
+_BETA_REQUIRED = re.compile(
+    r"(?:`tool_addition` blocks|a `compaction` block's `tool_changes`) requires? anthropic-beta: ([\w-]+)"
+)
 # What an endpoint WITHOUT the beta answers to our blocks, as the API's schema validation words it (unmeasured
 # live: no such endpoint was available): a system-role message in `messages`, and `tool_addition` as an unknown
 # content block type. The role text is anchored on the `messages.N.role` path: it names the request's own field
 _ROLE_REJECTED = re.compile(r"(?:^|[\s`'\"])messages\.\d+\.role: Input should be 'user' or 'assistant'")
 _TAG_REJECTED = re.compile(r"Input tag 'tool_addition' found using 'type'")
 _EXTRA_FIELD = re.compile(
-    r"(?:^|[\s.`'\"])(block_binding|compaction|defer_loading|tool_addition): Extra inputs are not permitted"
+    r"(?:^|[\s.`'\"])(block_binding|compaction|defer_loading|tool_addition|tool_changes)"
+    r": Extra inputs are not permitted"
 )
 # A 404 with one of these body codes says the model or deployment is missing, not the endpoint
 _MISSING_MODEL_CODES = frozenset({"model_not_found", "DeploymentNotFound"})
@@ -66,6 +70,7 @@ _FIELD_FEATURES = {
     "compaction": Feature.SERVER_COMPACTION,
     "defer_loading": Feature.TOOL_CHANGES,
     "tool_addition": Feature.TOOL_CHANGES,
+    "tool_changes": Feature.TOOL_CHANGES,  # a stored compaction block's field
 }
 # The feature each beta name stands for
 _BETA_FEATURES = {
@@ -203,12 +208,13 @@ def unsupported_features(error: BaseException) -> frozenset[Feature]:
     - OpenAI wire: 404, 405 or 501 on `/responses`; 404 on `/responses/compact`; in neither case a 404 whose
       body code names a missing model or deployment (`model_not_found`, `DeploymentNotFound`);
     - Anthropic wire, a 400 whose message is Anthropic's unknown-beta text naming a beta, or its "`tool_addition`
-      blocks require anthropic-beta: <beta>" (the header was stripped; only a beta Pincer sends counts), or
-      `<field>: Extra inputs are not permitted` for `block_binding`, `compaction`, `defer_loading` or
-      `tool_addition`, or the schema's 400 to a `tool_addition` message without the beta (`messages.N.role:
-      Input should be 'user' or 'assistant'`, `Input tag 'tool_addition' found using 'type'`; unmeasured live).
-      Our own 400s about deferred tools (an addition naming an undeclared tool, a breakpoint on a deferred tool)
-      are bugs in a request, not a missing feature, and prove nothing.
+      blocks require anthropic-beta: <beta>" or "a `compaction` block's `tool_changes` requires anthropic-beta: <beta>"
+      (the header was stripped or never sent; only a beta Pincer sends counts), or
+      `<field>: Extra inputs are not permitted` for `block_binding`, `compaction`, `defer_loading`,
+      `tool_addition` or `tool_changes`, or the schema's 400 to a `tool_addition` message without the beta
+      (`messages.N.role: Input should be 'user' or 'assistant'`, `Input tag 'tool_addition' found using
+      'type'`; unmeasured live). Our own 400s about deferred tools (an addition naming an undeclared tool, a
+      breakpoint on a deferred tool) are bugs in a request, not a missing feature, and prove nothing.
     """
     return frozenset(_matches(error))
 
@@ -270,15 +276,29 @@ def reasoning_wire(settings: Settings, provider: str) -> ReasoningWire | None:
     return None
 
 
-def learn_from_error(settings: Settings, provider: str, error: BaseException, before: EndpointCapabilities) -> bool:
+def learn_from_error(
+    settings: Settings,
+    provider: str,
+    error: BaseException,
+    before: EndpointCapabilities,
+    sent_betas: Iterable[str] = (),
+) -> bool:
     """Switch off the features `error` proves `provider`'s endpoint lacks (the WARNING is logged on the first
-    switch only), and say whether the endpoint's capabilities now differ from `before`, those the failed
-    request was built with. True means the request is retried in the fallback mode: it holds when
-    another request switched the feature off first (two can fail at once). A switch is never undone, so
+    switch only), and say whether the request is worth sending again: True when the endpoint's capabilities now
+    differ from `before`, those the failed request was built with, or when a feature the error names is now off
+    and the failed request carried its beta (`sent_betas`). The second case covers a stored compaction block's
+    `tool_changes`, which carry the inline-tools beta on any endpoint that takes betas, not only those listed in
+    `tool_changes_providers`: the request rebuilt without the beta reads the block as text. Both hold when another
+    request switched the feature off first (two can fail at once). A feature the request did not use is never
+    retried for, since the rebuilt request would be the same one. A switch is never undone, so
     a caller that retries while this says True makes at most one retry per feature of the endpoint (three
     on the Anthropic wire): an endpoint that rejects its betas one field at a time (a gateway that strips
     the `anthropic-beta` header) is walked down to the plain request, and the caller's message is answered."""
     status = error.status_code if isinstance(error, openai.APIStatusError | anthropic.APIStatusError) else 0
-    for feature, said in _matches(error).items():
+    found = _matches(error)
+    for feature, said in found.items():
         SWITCHES.switch_off(provider, feature, status, said)
-    return endpoint_capabilities(settings, provider) != before
+    if endpoint_capabilities(settings, provider) != before:
+        return True
+    carried = {_BETA_FEATURES[name] for name in sent_betas if name in _BETA_FEATURES}
+    return any(feature in carried and SWITCHES.is_off(provider, feature) for feature in found)

@@ -34,7 +34,9 @@ from pincer.llm.capabilities import (
     BINDING_BETA,
     COMPACTION_BETA,
     MAX_TRIES,
+    SWITCHES,
     TOOL_CHANGES_BETA,
+    Feature,
     anthropic_error_field,
     endpoint_capabilities,
     learn_from_error,
@@ -189,6 +191,11 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         }
         if any(_has_compaction(message) for message in kwargs["messages"]):
             kwargs["betas"] = [COMPACTION_BETA]  # every request that carries the signed block needs it
+        # A block that carries its range's tool changes (`[]` when none changed; the server adds them in list mode
+        # too) is sent back unchanged, and the API takes the field only with the inline-tools beta. While the
+        # endpoint takes the beta the block is replayed (see `_convert_messages`), so the request carries it
+        if any(_carries_tool_changes(message) for message in kwargs["messages"]):
+            kwargs["betas"] = [*kwargs.get("betas", []), TOOL_CHANGES_BETA]
         # A per-call value (voice, summary) replaces the global setting; None keeps it.
         reasoning = resolve_and_warn(
             ReasoningWire.ANTHROPIC,
@@ -208,7 +215,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 "block_binding": {"prefix_mismatch_behavior": behavior},
             }
             kwargs["betas"] = [*kwargs.get("betas", []), BINDING_BETA]
-        if deferrable is not None:
+        if deferrable is not None and TOOL_CHANGES_BETA not in kwargs.get("betas", []):
             kwargs["betas"] = [*kwargs.get("betas", []), TOOL_CHANGES_BETA]
         if self._provider_name != "anthropic" and endpoint_takes_temperature(model):
             kwargs["extra_body"] = {"temperature": self._default_temperature if temperature is None else temperature}
@@ -241,7 +248,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             try:
                 response: Message = await self._call_with_retry(kwargs)
             except anthropic.APIStatusError as e:
-                learned = learn_from_error(self._settings, self._provider_name, e, caps)
+                learned = learn_from_error(self._settings, self._provider_name, e, caps, kwargs.get("betas", ()))
                 if learned and attempt < MAX_TRIES - 1:
                     continue  # the endpoint rejected a beta: the same request goes without it (see learn_from_error)
                 message = f"Anthropic API error: {e.status_code} {e.message}"
@@ -310,7 +317,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
             except anthropic.APIStatusError as e:
                 if (
                     not started
-                    and learn_from_error(self._settings, self._provider_name, e, caps)
+                    and learn_from_error(self._settings, self._provider_name, e, caps, kwargs.get("betas", ()))
                     and learned < MAX_TRIES - 1
                 ):
                     learned += 1
@@ -359,7 +366,7 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 # A rejected beta is learned from. Another feature going (the binding, the tool changes) means the
                 # request is asked again without it; the compaction going leaves nothing to ask, and the call fails
                 # (the Compactor then uses the summary model)
-                learned = learn_from_error(self._settings, self._provider_name, e, caps)
+                learned = learn_from_error(self._settings, self._provider_name, e, caps, kwargs["betas"])
                 if learned and self._takes_compaction() and attempt < MAX_TRIES - 1:
                     continue
                 message = f"Anthropic API error: {e.status_code} {e.message}"
@@ -416,6 +423,13 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
         stored compaction block is sent as its summary text when it does not."""
         return endpoint_capabilities(self._settings, self._provider_name).server_compaction
 
+    def _takes_tool_changes(self) -> bool:
+        """Whether the endpoint has not switched the inline-tools beta off by an error. Unlike deferred mode, it is
+        not limited to `tool_changes_providers` or the model allow-list. It decides whether a stored compaction
+        block carrying `tool_changes` goes back as the endpoint returned it, so it only answers for an endpoint that
+        takes betas: callers ask it after `replayable_raw` and `_takes_compaction` have allowed the block."""
+        return not SWITCHES.is_off(self._provider_name, Feature.TOOL_CHANGES)
+
     def _convert_messages(
         self, messages: list[LLMMessage], model: str, deferrable: frozenset[str] | None = None
     ) -> list[dict[str, Any]]:
@@ -443,6 +457,14 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 # API takes one block and answers 400 `compaction_block_misplaced` to messages in front of
                 # it. A later one (a history joined from two, by an identity rename) is read as text.
                 replayed = replayable_raw(msg, wire) if self._takes_compaction() and not result else None
+                if (
+                    replayed is not None
+                    and any(_has_tool_changes(b) for b in replayed)
+                    and not self._takes_tool_changes()
+                ):
+                    # Its tool changes need the inline-tools beta, which the endpoint rejected: the block can't
+                    # be edited (the signature covers it), so it is read as its summary text
+                    replayed = None
                 if replayed is not None:
                     result.append({"role": "assistant", "content": replayed})
                     continue
@@ -466,6 +488,14 @@ class AnthropicCompatibleProvider(SDKClientProvider[AsyncAnthropic]):
                 replayed = replayable_raw(msg, wire)
                 if replayed is not None and _tool_use_ids(replayed) != [tc.id for tc in msg.tool_calls]:
                     replayed = None  # edited since its response (pair repair dropped a call): rebuilt instead
+                # Only `compact()` asks for a compaction block today, and it is stored as a SYSTEM message. One in
+                # an assistant's output would need the compaction and inline-tools betas: rebuilt unless both are taken
+                if (
+                    replayed is not None
+                    and any(_has_tool_changes(b) for b in replayed)
+                    and not (self._takes_compaction() and self._takes_tool_changes())
+                ):
+                    replayed = None
                 # Thinking with nothing after it is not sent: an assistant message holding
                 # only thinking is never valid
                 if replayed is not None and not all(_is_thinking(b) for b in replayed):
@@ -760,6 +790,18 @@ def _compaction_counts(usage: Usage | BetaUsage) -> TokenCounts | None:
 
 def _tool_use_ids(blocks: list[dict[str, Any]]) -> list[str]:
     return [b["id"] for b in blocks if b.get("type") == "tool_use"]
+
+
+def _has_tool_changes(block: Any) -> bool:
+    """A compaction block that carries `tool_changes` (even `[]`), which the API takes only with the inline-tools
+    beta."""
+    return isinstance(block, dict) and block.get("type") == "compaction" and "tool_changes" in block
+
+
+def _carries_tool_changes(message: dict[str, Any]) -> bool:
+    """A message whose compaction block carries `tool_changes`."""
+    content = message.get("content")
+    return isinstance(content, list) and any(_has_tool_changes(b) for b in content)
 
 
 def _has_compaction(message: dict[str, Any]) -> bool:
