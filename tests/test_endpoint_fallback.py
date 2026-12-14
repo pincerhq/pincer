@@ -20,13 +20,24 @@ from pydantic import SecretStr
 
 from pincer.exceptions import LLMError
 from pincer.llm.base import LLMMessage, MessageRole
-from pincer.llm.capabilities import SWITCHES, Feature, endpoint_capabilities, reasoning_wire, unsupported_features
+from pincer.llm.capabilities import (
+    SWITCHES,
+    Feature,
+    endpoint_capabilities,
+    learn_from_error,
+    reasoning_wire,
+    unsupported_features,
+)
 from pincer.llm.model_params import ReasoningWire
 
 _BASE = "https://api.example.test/v1"
 _TOOL_CHANGES = "inline-tools-2026-09-15"
 # The 400 for a `tool_addition` block sent without its beta header (measured live, Anthropic direct)
 _BETA_REQUIRED = "messages.1.content.0: `tool_addition` blocks require anthropic-beta: {}"
+# The 400 for a stored compaction block whose `tool_changes` go back without that beta (measured live, Azure Foundry)
+_COMPACTION_TOOL_CHANGES = (
+    "messages.0.content.0.tool_changes: a `compaction` block's `tool_changes` requires anthropic-beta: {}"
+)
 _PREFIX_CHECK = (
     "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different "
     'conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block".'
@@ -133,11 +144,26 @@ _ROWS: list[tuple[str, BaseException, frozenset[Feature]]] = [
         _anthropic(400, "messages.1.content.0.tool_addition: Extra inputs are not permitted"),
         frozenset({Feature.TOOL_CHANGES}),
     ),
+    (
+        "a stored compaction block's tool_changes field",
+        _anthropic(400, "messages.0.content.0.tool_changes: Extra inputs are not permitted"),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
     # The beta header stripped on the way (a gateway): the wording measured live on Anthropic direct
     (
         "tool_addition without the inline-tools beta header",
         _anthropic(400, _BETA_REQUIRED.format(_TOOL_CHANGES)),
         frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "a stored compaction block's tool_changes without the beta (measured live, Azure Foundry)",
+        _anthropic(400, _COMPACTION_TOOL_CHANGES.format(_TOOL_CHANGES)),
+        frozenset({Feature.TOOL_CHANGES}),
+    ),
+    (
+        "a compaction block's tool_changes naming another beta",
+        _anthropic(400, _COMPACTION_TOOL_CHANGES.format("some-other-beta-2099-01-01")),
+        _NOTHING,
     ),
     (
         "the same wording naming another beta",
@@ -664,6 +690,37 @@ def test_a_switch_is_logged_once_per_endpoint_and_feature_and_touches_only_that_
     ]
     SWITCHES.reset()
     assert endpoint_capabilities(settings, "foundry").drop_block and SWITCHES.listed() == []
+
+
+_COMPACTION_TOOL_CHANGES_ERROR = _anthropic(400, _COMPACTION_TOOL_CHANGES.format(_TOOL_CHANGES))
+
+
+def test_a_rejected_beta_the_request_carried_retries_though_the_listed_capabilities_stay_the_same(settings):
+    """An endpoint outside `tool_changes_providers` sends the inline-tools beta for a stored block's `tool_changes`:
+    its listed capabilities don't change when the feature goes off, yet the request rebuilt without it differs."""
+    settings.tool_changes_providers = []
+    before = endpoint_capabilities(settings, "anthropic")
+
+    assert learn_from_error(settings, "anthropic", _COMPACTION_TOOL_CHANGES_ERROR, before, [_TOOL_CHANGES]) is True
+    assert SWITCHES.is_off("anthropic", Feature.TOOL_CHANGES)
+
+
+def test_a_request_failing_after_another_switched_its_beta_off_still_retries(settings):
+    """Two turns get the 400 at once: the second finds the feature already off, and is retried all the same."""
+    settings.tool_changes_providers = []
+    before = endpoint_capabilities(settings, "anthropic")
+    SWITCHES.switch_off("anthropic", Feature.TOOL_CHANGES, 400)  # the other turn
+
+    assert learn_from_error(settings, "anthropic", _COMPACTION_TOOL_CHANGES_ERROR, before, [_TOOL_CHANGES]) is True
+
+
+def test_a_feature_the_request_did_not_carry_is_switched_off_but_not_retried_for(settings):
+    """The rebuilt request would be the same one: no wasted second call."""
+    settings.tool_changes_providers = []
+    before = endpoint_capabilities(settings, "anthropic")
+
+    assert learn_from_error(settings, "anthropic", _COMPACTION_TOOL_CHANGES_ERROR, before) is False
+    assert SWITCHES.is_off("anthropic", Feature.TOOL_CHANGES)  # still learned, for the next request
 
 
 # ── a missing deployment is not a missing feature ────────────────────────────
