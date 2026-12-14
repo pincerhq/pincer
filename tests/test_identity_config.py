@@ -135,15 +135,56 @@ channel_user_id = 1
         load_identity_config(tmp_path)
 
 
-def test_channelless_entry_raises(tmp_path: Path) -> None:
-    """A person with zero [[channels]] entries must be rejected: it would turn
-    the guest gate on and give cleanup() a whitelist with nothing of theirs in it."""
+def test_channelless_entry_loads(tmp_path: Path) -> None:
+    """A person with zero [[channels]] entries (a web chat or API-only user) is
+    accepted with their fields and phones; the resolver leaves their stored
+    links alone (see TestEntryWithoutChannels in test_identity.py)."""
     (tmp_path / "pincer.toml").write_text("""
 [identity.jane]
 display_name = "Jane Austin"
+email        = "jane@example.com"
+phones       = ["+4915112345678"]
 """)
-    with pytest.raises(ValueError, match="needs at least one"):
+    entry = load_identity_config(tmp_path)["jane"]
+    assert entry.channels == []
+    assert (entry.display_name, entry.email, entry.phones) == ("Jane Austin", "jane@example.com", ["+4915112345678"])
+
+
+def test_unknown_field_raises(tmp_path: Path) -> None:
+    """A misspelt `channels` table would otherwise load as a person with no channels."""
+    (tmp_path / "pincer.toml").write_text("""
+[identity.jane]
+[[identity.jane.channel]]
+channel         = "telegram"
+channel_user_id = 1
+""")
+    with pytest.raises(ValueError, match="identity.jane: unknown field.s. channel "):
         load_identity_config(tmp_path)
+
+
+def test_local_override_drops_base_channels_with_an_empty_list(tmp_path: Path) -> None:
+    """Leaving `channels` out of an override inherits the base list; `channels = []` drops it."""
+    (tmp_path / "pincer.toml").write_text("""
+[identity.jane]
+[[identity.jane.channels]]
+channel         = "telegram"
+channel_user_id = 1
+
+[identity.john]
+[[identity.john.channels]]
+channel         = "telegram"
+channel_user_id = 2
+""")
+    (tmp_path / "pincer.local.toml").write_text("""
+[identity.jane]
+channels = []
+
+[identity.john]
+display_name = "John"
+""")
+    entries = load_identity_config(tmp_path)
+    assert entries["jane"].channels == []
+    assert entries["john"].channels == [("telegram", "2")]
 
 
 def test_channel_entry_missing_key_raises_with_context(tmp_path: Path) -> None:
@@ -158,10 +199,8 @@ channel = "telegram"
 
 def test_empty_channel_user_id_raises(tmp_path: Path) -> None:
     """An empty string channel_user_id must be rejected: str("") is still "",
-    so it would otherwise pass the "needs at least one channel" guard while
-    stringifying to 'jane@telegram:' — a segment that survives IdentityResolver's
-    skip-guards but yields zero usable pairs, hitting the same empty-whitelist
-    wipe as test_channelless_entry_raises."""
+    so the entry would declare a channel that yields no usable pair, leaving
+    cleanup() an empty whitelist."""
     (tmp_path / "pincer.toml").write_text("""
 [identity.jane]
 [[identity.jane.channels]]

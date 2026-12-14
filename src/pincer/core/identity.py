@@ -118,9 +118,11 @@ class IdentityResolver:
     async def gated(self) -> bool:
         """True when unknown senders are guests (the guest gate is on).
 
-        That is when the mode is `clionly`, the TOML lists anyone, or the
-        database has a configured or hand-made identity with a channel
-        (active or not) — so a roster kept only in the database still gates.
+        That is when the mode is `clionly`, the TOML lists anyone (an entry
+        with no channels too: listing a web-only person still makes strangers
+        on the messaging channels guests), or the database has a configured
+        or hand-made identity with a channel (active or not) — so a roster
+        kept only in the database still gates.
 
         Fails closed: while the database cannot be asked, the gate is on.
         """
@@ -721,6 +723,10 @@ class IdentityResolver:
           no longer gives them. Nobody else is touched, and nobody is deleted.
         - `clionly`: nothing to enforce.
 
+        An entry with no channels leaves its person's links alone (see
+        `_unmanaged_links`), and no listed identity is deleted for having no
+        channel: a web chat or API-only person has none by design.
+
         With no entries at all, `sync` removes every identity that came from
         the config (auto `usr_` ids and CLI ones stay), and `update` warns
         about config identities still in the database, which keep the guest
@@ -740,7 +746,9 @@ class IdentityResolver:
         if any(unresolved for _name, _resolved, unresolved in entries):
             allowed |= await self._unresolved_keep(entries)
 
-        if not allowed:
+        # Entries with no channels add none, so only the ones that declare
+        # channels can leave the whitelist suspiciously empty.
+        if not allowed and any(entry.channels for entry in self._entries.values()):
             logger.error(
                 "Identity config produced no usable channel:id pairs — "
                 "skipping cleanup to avoid wiping the identity tables"
@@ -748,8 +756,9 @@ class IdentityResolver:
             return
 
         try:
+            allowed |= await self._unmanaged_links()
             listed = None if self._mode == "sync" else await self._listed_identities(entries)
-            unlisted, channelless = await self._store.prune(allowed, listed=listed)
+            unlisted, channelless = await self._store.prune(allowed, listed=listed, keep_identities=set(self._entries))
         except Exception:
             # A database without the identity tables has nothing to clean.
             logger.debug("Identity cleanup skipped: tables unavailable", exc_info=True)
@@ -762,6 +771,18 @@ class IdentityResolver:
                 unlisted,
                 channelless,
             )
+
+    async def _unmanaged_links(self) -> set[tuple[str, str]]:
+        """The stored links of the entries that declare no channels.
+
+        Such an entry leaves its person's channels to the database (e.g.
+        `pincer identity add-channel`), so cleanup keeps them in every mode.
+        """
+        keep: set[tuple[str, str]] = set()
+        for name, entry in self._entries.items():
+            if not entry.channels:
+                keep.update(await self._store.channels_for(name))
+        return keep
 
     async def _no_entries(self) -> None:
         """Cleanup for a TOML that lists nobody.
@@ -903,6 +924,8 @@ class IdentityResolver:
         In `sync` and `update` alike, the profile fields the TOML states
         overwrite the database and the ones it leaves out are kept; an
         existing identity keeps its `active` flag (see `IdentityService.seed`).
+        An entry with no channels (a web chat or API-only person) is seeded
+        under its own name with no link, and links stored for it are kept.
         In `clionly` there are no entries, so nothing happens.
         """
         if not self._entries:
@@ -929,6 +952,17 @@ class IdentityResolver:
 
         for name, resolved in resolved_entries:
             config = self._entries[name]
+            config_fields: dict[str, Any] = {
+                "display_name": config.display_name,
+                "preferred_channel": config.preferred_channel,
+                "email": config.email,
+                "timezone": config.timezone,
+            }
+            if not config.channels:
+                # No channels declared (a web chat or API-only person): the
+                # profile, its fields and phones; stored links are left alone.
+                entries.append(self._seed_entry(name, [], config_fields, config.phones))
+                continue
             resolved, keeper, existing_uids = await self._claim_pairs(name, resolved, pending, rename_targets)
             if not resolved:
                 if config.phones:
@@ -947,31 +981,33 @@ class IdentityResolver:
                     logger.info("Identity conflict resolved: merging %s into %s", uid, keeper)
                     await rename(uid, keeper)
 
-            config_fields: dict[str, Any] = {
-                "display_name": config.display_name,
-                "preferred_channel": config.preferred_channel,
-                "email": config.email,
-                "timezone": config.timezone,
-            }
-            entries.append(
-                SeedEntry(
-                    pincer_user_id=keeper,
-                    channels=[(ch_str, norm) for ch_str, _ch_type, norm in resolved],
-                    insert={**config_fields, "preferred_channel": config.preferred_channel or resolved[0][0]},
-                    overwrite=config_fields,
-                    phones=config.phones,
-                    alt_ids={
-                        (ch_str, norm): self._alts[(ch_str, norm)]
-                        for ch_str, _ch_type, norm in resolved
-                        if (ch_str, norm) in self._alts
-                    },
-                )
-            )
+            entries.append(self._seed_entry(keeper, resolved, config_fields, config.phones))
             for _ch_str, ch_type, norm in resolved:
                 pending.setdefault((ch_type.value, norm), keeper)
 
         await self._store.seed(entries)
         logger.info("Identity config seeded (%s)", self._mode)
+
+    def _seed_entry(
+        self, pincer_user_id: str, resolved: list[_Pair], config_fields: dict[str, Any], phones: list[str]
+    ) -> SeedEntry:
+        """What `IdentityService.seed` writes for one entry: its pairs (none for
+        an entry without channels), the profile fields and the phones.
+
+        A new profile's preferred channel falls back to its first pair.
+        """
+        pairs = [(ch_str, norm) for ch_str, _ch_type, norm in resolved]
+        insert = dict(config_fields)
+        if insert["preferred_channel"] is None and pairs:
+            insert["preferred_channel"] = pairs[0][0]
+        return SeedEntry(
+            pincer_user_id=pincer_user_id,
+            channels=pairs,
+            insert=insert,
+            overwrite=dict(config_fields),
+            phones=phones,
+            alt_ids={pair: self._alts[pair] for pair in pairs if pair in self._alts},
+        )
 
     async def touch_active_channel(self, pincer_user_id: str, channel: ChannelType) -> None:
         """Record `channel` as this identity's most-recently-active channel.

@@ -502,6 +502,7 @@ class IdentityService(DatabaseService):
         *,
         listed: Iterable[str] | None = None,
         sources: Sequence[str] = PRUNABLE_SOURCES,
+        keep_identities: Iterable[str] = (),
     ) -> tuple[int, int]:
         """Unlink channel pairs outside `keep`. Returns (links removed, profiles removed).
 
@@ -516,8 +517,11 @@ class IdentityService(DatabaseService):
         An identity that holds a password or an API key is kept even with no
         channel: it was made to sign in, not to chat. Taking its access away
         is `pincer identity revoke`, not a side effect of editing the map.
+        Nor is an identity named in `keep_identities`: one the config lists, which
+        may have no channel at all (a web chat or API-only person).
         """
         allowed = set(keep)
+        kept_ids = set(keep_identities)
         scope = None if listed is None else set(listed)
         async with session_scope(self._url) as session:
             links = IdentityChannelRepository(session)
@@ -534,9 +538,9 @@ class IdentityService(DatabaseService):
                 return removed, 0
             # Children first: SQLite runs with foreign keys off, so nothing
             # cascades there, and Postgres wants the child rows gone anyway.
-            await IdentityCredentialRepository(session).delete_unlinked_empty(sources)
+            await IdentityCredentialRepository(session).delete_unlinked_empty(sources, keep_identities=kept_ids)
             await AuthSessionRepository(session).delete_orphaned()
-            orphaned = await IdentityProfileRepository(session).delete_unlinked(sources)
+            orphaned = await IdentityProfileRepository(session).delete_unlinked(sources, keep_identities=kept_ids)
             # After the profiles: a phone does not keep its identity alive, and
             # on SQLite nothing cascades to the numbers of a deleted profile.
             await IdentityPhoneRepository(session).delete_orphaned()
