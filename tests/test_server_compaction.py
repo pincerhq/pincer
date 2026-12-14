@@ -29,7 +29,7 @@ from pincer.core.compaction import (
 from pincer.core.session import SessionManager
 from pincer.db.engine import get_database_url
 from pincer.db.session import session_scope
-from pincer.llm.base import BaseLLMProvider, ImageContent, LLMMessage, MessageRole
+from pincer.llm.base import BaseLLMProvider, ImageContent, LLMMessage, MessageRole, ToolPlan
 from pincer.llm.capabilities import SWITCHES, TOOL_CHANGES_BETA, Feature
 from pincer.models.costs import CostLog
 from pincer.tools.registry import ToolRegistry
@@ -888,6 +888,13 @@ _TOOL_CHANGES_REJECTED = (
 )
 
 
+# A deferred-mode plan: two core tools declared normally, the rest deferred, and a conversation's list
+_NAMES = [f"t{i}" for i in range(8)]
+_REGISTRY = [{"name": n, "description": f"{n} tool", "input_schema": {"type": "object"}} for n in _NAMES]
+_PLAN = ToolPlan(registry=_REGISTRY, core=frozenset({"t0", "t1"}))
+_KEPT = [t for t in _REGISTRY if t["name"] in {"t0", "t1", "t5"}]
+
+
 def _stored_tool_changes_block(wire: str) -> LLMMessage:
     return LLMMessage(
         role=MessageRole.SYSTEM,
@@ -923,23 +930,22 @@ async def test_a_block_with_tool_changes_goes_back_unchanged_with_the_inline_too
     assert "compact-2026-09-04" in betas
 
 
-async def test_a_block_with_tool_changes_in_deferred_mode_carries_the_beta_once(
-    settings, session_manager, cost_tracker, registry
-):
+async def test_a_block_with_tool_changes_in_deferred_mode_carries_the_beta_once(settings):
+    """Sonnet 5.5 with a tool plan is in deferred mode, which adds the inline-tools beta itself: the block's own
+    need for it must not send the name twice."""
     sonnet = "claude-sonnet-5-5"
-    settings.default_model = sonnet
-    await _history(
-        session_manager,
+    history = [
         _stored_tool_changes_block(f"anthropic:{sonnet}"),
         LLMMessage(role=MessageRole.ASSISTANT, content="kept answer"),
-    )
-
+        LLMMessage(role=MessageRole.USER, content="next", tool_additions=["t5"]),
+    ]
     async with ScriptedAnthropic(settings, [_reply("Reply", 1, thought=False)]) as llm:
-        await Agent(settings, llm.provider, session_manager, cost_tracker, registry).handle_message(
-            "user1", "test", "next", memory=False
-        )
+        await llm.provider.complete(history, tools=_KEPT, model=sonnet, system="sys", tool_plan=_PLAN)
 
-    assert llm.requests[0]["messages"][0] == {"role": "assistant", "content": [_TOOL_CHANGES_BLOCK]}
+    request = llm.requests[0]
+    assert any(t.get("defer_loading") for t in request["tools"])  # precondition: deferred mode
+    assert "tool_addition" in json.dumps(request["messages"])  # precondition: the surfaced tool follows as an addition
+    assert request["messages"][0] == {"role": "assistant", "content": [_TOOL_CHANGES_BLOCK]}
     assert llm.headers[0]["anthropic-beta"].split(",").count(TOOL_CHANGES_BETA) == 1
 
 
