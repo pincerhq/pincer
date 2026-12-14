@@ -18,7 +18,13 @@ Schema — one person per `[identity.<key>]` table, `<key>` becomes the
     channel_user_id = 123456
 
 A person may have just one `[[...channels]]` entry — useful for
-pre-registering a roster incrementally as new channel IDs become known.
+pre-registering a roster incrementally as new channel IDs become known — or
+none at all: someone who only uses the web chat or an API key needs no
+messaging channel. Leaving `channels` out means the TOML does not manage that
+person's channels: the profile, its fields and phones are seeded, and links
+stored for them (e.g. with `pincer identity add-channel`) are left alone.
+In pincer.local.toml, leaving `channels` out of a person keeps the list from
+pincer.toml; write `channels = []` to drop it there.
 
 `phones` are the person's own numbers in E.164. They are stored as confirmed
 phones of the identity: a voice call from or to one of them is that person's
@@ -64,6 +70,10 @@ LEGACY_IDENTITY_MAP_ENV = "PINCER_IDENTITY_MAP"
 
 _KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_]+$")
 
+#: The fields an `[identity.<key>]` table may have: with `channels` optional, a
+#: misspelt one (`[[identity.x.channel]]`) would otherwise load as no channels.
+_ENTRY_FIELDS = frozenset({"display_name", "email", "timezone", "preferred_channel", "phones", "channels"})
+
 
 @dataclass(frozen=True)
 class IdentityTomlEntry:
@@ -99,7 +109,7 @@ def load_identity_config(config_dir: Path | None = None) -> dict[str, IdentityTo
     """Load and merge the [identity] section from pincer.toml + pincer.local.toml.
 
     Returns entries keyed by pincer_user_id, in TOML definition order.
-    Raises ValueError on an invalid or reserved person key, an unknown channel, a
+    Raises ValueError on an invalid or reserved person key, an unknown field, an unknown channel, a
     (channel, channel_user_id) pair reused across two different people, or a
     phone that is not E.164 or is listed for two people —
     config mistakes should fail loudly at startup, not be silently absorbed.
@@ -123,6 +133,12 @@ def load_identity_config(config_dir: Path | None = None) -> dict[str, IdentityTo
             raise ValueError(f"identity key must be alphanumeric/underscore: '{person_key}'")
         if person_key.lower() in RESERVED_IDENTITY_NAMES:
             raise ValueError(f"identity key '{person_key}' is reserved")
+        unknown = sorted(set(person_raw) - _ENTRY_FIELDS)
+        if unknown:
+            raise ValueError(
+                f"identity.{person_key}: unknown field(s) {', '.join(unknown)} "
+                f"(expected {', '.join(sorted(_ENTRY_FIELDS))})"
+            )
 
         preferred_channel = person_raw.get("preferred_channel")
         if preferred_channel is not None:
@@ -156,9 +172,6 @@ def load_identity_config(config_dir: Path | None = None) -> dict[str, IdentityTo
                 )
             seen_pairs[pair] = person_key
             channels.append(pair)
-
-        if not channels:
-            raise ValueError(f"identity.{person_key}: needs at least one [[identity.{person_key}.channels]] entry")
 
         phones_raw = person_raw.get("phones", [])
         if isinstance(phones_raw, str) or not isinstance(phones_raw, list):

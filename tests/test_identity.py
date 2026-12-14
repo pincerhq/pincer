@@ -1473,6 +1473,98 @@ class TestClionlyMode:
 
 
 @pytest.mark.asyncio
+class TestEntryWithoutChannels:
+    """A TOML person with no [[channels]] — a web chat or API-only user."""
+
+    @pytest.mark.parametrize("mode", ["sync", "update"])
+    async def test_is_seeded_with_its_fields_and_phones(self, tmp_path, mode):
+        r = await _boot(
+            tmp_path / f"web_{mode}.db",
+            "web@",
+            mode=mode,
+            web={"display_name": "Web User", "email": "web@example.com", "phones": ["+4915112345678"]},
+        )
+
+        profile = await r._store.profile("web")
+        assert profile is not None
+        assert (profile["display_name"], profile["email"], profile["source"]) == (
+            "Web User",
+            "web@example.com",
+            "config",
+        )
+        assert profile["preferred_channel"] is None
+        assert await r._store.user_for_confirmed_phone("+4915112345678") == "web"
+
+    async def test_keeps_a_configured_preferred_channel(self, tmp_path):
+        r = await _boot(tmp_path / "web_preferred.db", "web@", web={"preferred_channel": "web"})
+
+        assert (await r._store.profile("web"))["preferred_channel"] == "web"
+
+    @pytest.mark.parametrize("mode", ["sync", "update"])
+    async def test_survives_restarts_without_a_credential(self, tmp_path, mode):
+        db = tmp_path / f"web_restart_{mode}.db"
+        await _boot(db, "web@", mode=mode)
+
+        r = await _boot(db, "web@", mode=mode)
+
+        assert await r._store.profile("web") is not None
+
+    @pytest.mark.parametrize("mode", ["sync", "update"])
+    async def test_keeps_the_links_stored_for_it(self, tmp_path, mode):
+        db = tmp_path / f"web_links_{mode}.db"
+        r = await _boot(db, "alice@telegram:1", "web@", mode=mode)
+        assert await r._store.add_channel("web", "telegram", "9")
+
+        r = await _boot(db, "alice@telegram:1", "web@", mode=mode)
+
+        assert await r.find(ChannelType.TELEGRAM, 9) == "web"
+        assert await r.find(ChannelType.TELEGRAM, 1) == "alice"
+
+    async def test_a_toml_of_only_such_entries_still_cleans_up_in_sync(self, tmp_path):
+        db = tmp_path / "web_only_sync.db"
+        await _boot(db, "alice@telegram:1", "web@", mode="sync")
+
+        r = await _boot(db, "web@", mode="sync")
+
+        assert await r._store.profile("alice") is None
+        assert await r.find(ChannelType.TELEGRAM, 1) is None
+        assert await r._store.profile("web") is not None
+
+    async def test_an_unresolvable_channel_entry_still_skips_cleanup(self, tmp_path, caplog):
+        db = tmp_path / "web_guard.db"
+        await _boot(db, "alice@telegram:1", "bob@telegram:2", mode="sync")
+
+        down = {ChannelType.TELEGRAM: _StubChannel(error=RuntimeError("not connected"))}
+        r = IdentityResolver(db, identity_entries("alice@telegram:1", "web@"), "sync")
+        await r.ensure_table()
+        # The failed telegram lookup leaves alice's pair unresolved; with no
+        # stored telegram link to keep for her, the whitelist would be empty.
+        await r._store.unlink_channel("alice", "telegram", "1")
+        await r.cleanup(down)
+
+        assert await r._store.profile("bob") is not None
+
+    async def test_a_listed_identity_left_without_links_is_kept_in_sync(self, tmp_path):
+        """A listed person whose pair now belongs to a CLI identity (and so is
+        refused them) loses every link, but the TOML still lists them."""
+        db = tmp_path / "listed_unlinked.db"
+        r = await _boot(db, "alice@telegram:1", mode="sync")
+        await r._store.unlink_channel("alice", "telegram", "1")
+        await r._store.create_profile("carol", channels=[("telegram", "1")])
+
+        r = await _boot(db, "alice@telegram:1", mode="sync")
+
+        assert await r._store.profile("alice") is not None
+        assert await r.find(ChannelType.TELEGRAM, 1) == "carol"
+
+    async def test_turns_the_guest_gate_on(self, tmp_path):
+        r = await _boot(tmp_path / "web_gate.db", "web@")
+
+        assert await r.gated()
+        assert await r.is_guest(ChannelType.TELEGRAM, 1)
+
+
+@pytest.mark.asyncio
 class TestDatabaseRosterGate:
     async def test_a_database_roster_gates_without_a_toml(self, tmp_path, monkeypatch):
         monkeypatch.setattr(IdentityResolver, "_ROSTER_TTL", 0.0)

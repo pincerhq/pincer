@@ -134,18 +134,20 @@ class IdentityProfileRepository(BaseRepository[IdentityProfile, str]):
         stmt = stmt.distinct().order_by(col(IdentityProfile.created_at)).limit(limit)
         return (await self.session.exec(stmt)).all()
 
-    async def delete_unlinked(self, sources: Iterable[str]) -> int:
+    async def delete_unlinked(self, sources: Iterable[str], *, keep_identities: Iterable[str] = ()) -> int:
         """Drop profiles of the given sources that no channel points at any more.
 
         Except the ones that can sign in: an identity made for the dashboard
         or for an API key has no channel by design, and pruning it would lock
-        its owner out at every restart.
+        its owner out at every restart. Nor the identities named in `keep_identities`
+        (the people the [identity] TOML lists, with or without channels).
         """
         linked = select(col(IdentityChannel.profile_id))
         stmt = delete(IdentityProfile).where(
             col(IdentityProfile.source).in_(list(sources)),
             col(IdentityProfile.id).notin_(linked),
             col(IdentityProfile.id).notin_(_can_sign_in()),
+            *_not_named(keep_identities),
         )
         return int((await self.session.exec(stmt)).rowcount)
 
@@ -406,6 +408,12 @@ def _has_credentials() -> Any:
     return col(IdentityCredential.password_hash).is_not(None) | col(IdentityCredential.api_key_hash).is_not(None)
 
 
+def _not_named(names: Iterable[str]) -> list[Any]:
+    """A filter leaving out the profiles with these names; none for no names."""
+    kept = list(names)
+    return [col(IdentityProfile.pincer_user_id).notin_(kept)] if kept else []
+
+
 def _can_sign_in() -> Any:
     """Profile ids of the identities that hold a password or an API key."""
     return select(col(IdentityCredential.profile_id)).where(_has_credentials())
@@ -506,11 +514,14 @@ class IdentityCredentialRepository(BaseRepository[IdentityCredential, str]):
         """Delete the credentials of the identity known by this name."""
         return await self.delete_where(col(IdentityCredential.profile_id) == profile_id_of(pincer_user_id))
 
-    async def delete_unlinked_empty(self, sources: Iterable[str]) -> int:
+    async def delete_unlinked_empty(self, sources: Iterable[str], *, keep_identities: Iterable[str] = ()) -> int:
         """Drop the rows of channel-less identities of the given sources that
-        hold no credential, so the profile sweep that follows can take them."""
+        hold no credential, so the profile sweep that follows can take them.
+        The identities named in `keep_identities` keep theirs (see `delete_unlinked`)."""
         linked = select(col(IdentityChannel.profile_id))
-        of_sources = select(col(IdentityProfile.id)).where(col(IdentityProfile.source).in_(list(sources)))
+        of_sources = select(col(IdentityProfile.id)).where(
+            col(IdentityProfile.source).in_(list(sources)), *_not_named(keep_identities)
+        )
         stmt = delete(IdentityCredential).where(
             col(IdentityCredential.profile_id).in_(of_sources),
             col(IdentityCredential.profile_id).notin_(linked),
