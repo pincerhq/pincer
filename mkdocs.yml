@@ -25,6 +25,7 @@ nav:
     - Rate limiting and caching: core-components/rate-limiting-and-caching.md
     - Pincer MCP Server: core-components/pincer-mcp-server.md
     - CLI: core-components/cli.md
+    - Runtime settings: core-components/settings.md
   - Reference:
     - CLI: reference/cli.md
     - REST API: reference/rest-api.md

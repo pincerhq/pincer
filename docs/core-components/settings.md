@@ -1,0 +1,229 @@
+# Runtime settings
+
+Pincer reads its settings at three levels:
+
+| Level | What | Changed by | Code |
+|---|---|---|---|
+| 1. Env vars | `PINCER_*` in the environment, `.env` and `pincer.toml` | Restarting Pincer | `pincer.config.Settings`, `get_settings()` |
+| 2. App settings | Values for the whole instance | Admins, through the API | `pincer.config.runtime` |
+| 3. User settings | Each identity's own values | The identity, through the API | `pincer.config.runtime` |
+
+Levels 2 and 3 are **runtime settings**. They are grouped into namespaces such as `tools.email`, and each namespace is described in code by a pydantic model. The database holds only the values someone has overridden.
+
+Some settings stay at level 1 only, and the API never writes them: the database URL, `PINCER_SETTINGS_ENCRYPTION_KEY` and the auth settings.
+
+---
+
+## How a value is chosen
+
+Each field is resolved on its own, from the most specific layer that has a value:
+
+```
+user row       (only if the field allows the user scope)
+  → app row    (only if the field allows the app scope)
+    → env var  (only for fields that allow the app scope)
+      → default in code
+```
+
+- **An env var sets a default, it does not lock the field.** An app row overrides it. When an operator changes an env var and sees no effect, check the field's source: the API's `GET` shows where each value came from (`default`, `env`, `app`, `user`).
+- **Env vars are read once, at startup.** The name is `PINCER_` followed by the namespace and the field, joined with `__`. For example, `smtp_host` in `tools.email` is `PINCER_TOOLS__EMAIL__SMTP_HOST`. A model can keep old names as aliases.
+- **A user-only field has no env var.** So no env var can give every user the same credentials.
+- Resetting a field deletes its row, and the next layer down applies again.
+
+Values are stored in `pincer_settings`, one row per overridden field:
+
+| Column | Meaning |
+|---|---|
+| `profile_id` | NULL for an app row; the identity's profile otherwise. A rename changes nothing, since rows point at the profile's id |
+| `key` | The full dotted path: `tools.email.smtp_host`, `tools.email.accounts.primary.username` |
+| `value` | The JSON value; NULL for a secret |
+| `secret`, `key_version` | The encrypted value of a secret field, and which key sealed it |
+| `updated_at`, `updated_by` | When the row was last written, and by whom |
+
+---
+
+## Writing a namespace
+
+A namespace is a `RuntimeSettings` subclass:
+
+```python
+from typing import Annotated
+
+from pydantic import SecretStr
+
+from pincer.config.runtime import APP, USER, AppOnly, Collection, RuntimeEntry, RuntimeSettings, UserOnly
+
+
+class EmailAccount(RuntimeEntry, scopes={USER}):
+    imap_host: str = ""  # falls back to tools.email.imap_host
+    username: str = ""
+    password: SecretStr = SecretStr("")
+
+    def missing(self) -> list[str]:
+        needed = [name for name in ("imap_host", "username") if not getattr(self, name)]
+        return needed + ([] if self.password.get_secret_value() else ["password"])
+
+
+class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
+    imap_host: str = ""  # the company mail server, inherited by every account
+    signature: Annotated[str, UserOnly] = ""
+    accounts: Annotated[dict[str, EmailAccount], Collection(ids={"primary"}, max_entries=1)] = {}
+```
+
+- **Scopes.** `scopes=` gives the default scopes of every field in the model. `AppOnly` or `UserOnly` in a field's `Annotated` metadata overrides them. A field allowed in both scopes is inherited: with no user row, the app row applies.
+- **Secrets.** A `SecretStr` field is a secret. It is encrypted when stored, and the API never returns it (see below).
+- **Defaults.** Every field needs a default.
+- **Validation.** Use ordinary pydantic types, constraints and field validators. A field validator checks one value. Rules that span several fields belong in `missing()`.
+- **Completeness is separate from validity.** Saving checks each value but never refuses a partial setup: a user can save a username before the server is set. `missing()` returns the fields still needed before the namespace can be used.
+- **Collections.** A `dict[str, SomeEntry]` field marked `Collection(ids=..., max_entries=..., default=...)` holds keyed entries, stored as `<namespace>.<field>.<id>.<entry field>`.
+  - Only the listed ids are allowed.
+  - At most `max_entries` entries may exist at once.
+  - `default` is the entry a tool gets.
+  - An entry field with no value of its own falls back to the namespace-level field of the same name.
+  - Lists of plain values (such as folder names) are one JSON value in one row. Only lists of records become collections.
+- Code reads settings with `await get(EmailSettings, user)`, where `user` is an identity name or `None` for the app level. `get_entry(EmailAccount, user)` returns one collection entry with its fallbacks filled in.
+
+### The registry
+
+Defining a class does not turn the namespace on. Each namespace is listed in `NAMESPACES` in `src/pincer/config/runtime/_registry.py`, so whether a namespace exists never depends on which modules a process happened to import.
+
+The registry is built once per process. A broken schema stops `pincer run` and the API at startup, in these cases:
+
+- two models claim the same namespace;
+- a namespace starts with a top-level name that is not `system`, `integrations`, `channels` or `tools`;
+- one namespace nests inside another (`tools.email` and `tools.email.smtp`);
+- a field has no scope or no default;
+- one env var is claimed by two fields, or by a runtime field and a level-1 `Settings` field;
+- an env var holds a value the field does not accept.
+
+Two tests keep the code and the registry in step:
+
+- a test fails when a `RuntimeSettings` subclass in a `settings.py` under `src/pincer` is missing from `NAMESPACES`;
+- another compares every registered key and env var name with the committed list in `tests/fixtures/settings_keys.txt`.
+
+### Naming rules
+
+1. **Name the subject, not the module.** Use `tools.email`, not `tools.builtin.email_tools`. The namespace is the start of every env var name, API path and stored key, so it must not change when code moves.
+2. **Start with a known top-level name:** `system`, `integrations`, `channels` or `tools`. Adding a new one is a deliberate change to `TOP_LEVEL`.
+3. **Format:** lowercase segments of `[a-z][a-z0-9_]*`, separated by dots, at least two of them. Collection entry ids follow the same segment format.
+4. **Never nest** one namespace inside another: every key belongs to exactly one namespace.
+5. **A namespace is permanent once released.** Renaming a namespace or a field needs four things:
+   - a `RENAMED` entry (old key → new key);
+   - a data migration that applies it;
+   - the old env var name kept as an alias;
+   - an updated `settings_keys.txt`.
+
+### Package layout
+
+A package with runtime settings uses this layout:
+
+```
+<package>/
+    __init__.py    # the package's public names, re-exported
+    settings.py    # one RuntimeSettings model and its namespace
+    <role>.py      # the implementation, named for what it does: tools.py, mail.py, …
+```
+
+`settings.py` imports only pydantic and `pincer.config.runtime`, never the implementation or its libraries (IMAP clients, SDKs). The registry and the schema endpoint can then load every schema without loading the code behind it.
+
+---
+
+## Tools
+
+A tool handler gets its settings by declaring a parameter typed as a settings model:
+
+```python
+async def email_check(limit: int = 10, *, account: EmailAccount) -> str: ...
+```
+
+For each call, `ToolRegistry`:
+
+1. takes the caller's identity (`pincer_user_id`) from the tool context;
+2. resolves the namespace, or the collection's default entry, for that identity;
+3. if `missing()` is not empty, answers *"email_check is not configured: missing username, password. Add them in Settings."* without calling the handler;
+4. otherwise calls the handler with the model.
+
+The parameter is not part of the tool's schema, so the model cannot pass it. Tests call the handler with a model directly.
+
+---
+
+## Secrets
+
+- Secret values are encrypted with AES-GCM using `PINCER_SETTINGS_ENCRYPTION_KEY`, which is 32 random bytes in urlsafe base64:
+
+  ```bash
+  python -c 'import os,base64;print(base64.urlsafe_b64encode(os.urandom(32)).decode())'
+  ```
+
+- Without the key, secret settings cannot be saved, and stored ones cannot be read; `pincer doctor` warns about this. **Keep the key**: losing it makes every stored secret unreadable.
+- Each sealed value is bound to its row (its key and profile). A ciphertext copied into another row, or into another identity's row, does not open.
+- `key_version` names the key that sealed a value, which leaves room for key rotation.
+- The API never returns a secret, not even part of one. A read shows only `{"set": true}`.
+
+---
+
+## API
+
+| Route | Who |
+|---|---|
+| `GET /api/settings/schema?scope=user` | Any signed-in identity |
+| `GET /api/settings/schema?scope=app` | Admins |
+| `GET`, `PATCH /api/settings/app/{namespace}` | Admins |
+| `GET`, `PATCH /api/me/settings/{namespace}` | The signed-in identity, for its own settings |
+
+**`GET`** returns each field's value and source, and what is still missing:
+
+```json
+{
+  "namespace": "tools.email",
+  "values": {
+    "imap_host": {"value": "mail.example.com", "source": "app"},
+    "accounts": {"primary": {"username": {"value": "alice", "source": "user"},
+                             "password": {"value": {"set": true}, "source": "user"}}}
+  },
+  "missing": []
+}
+```
+
+**`PATCH`** sends only the changed fields, nested the same way: `{"accounts": {"primary": {"username": "alice"}}}`.
+
+- `null` resets a field.
+- Setting an entry to `null` resets the whole entry.
+- Errors:
+  - an unknown namespace returns **404**;
+  - an unknown field, a field outside the caller's scope, an entry id that is not allowed, or an invalid value returns **422**, with the reason for each field, and nothing is saved.
+
+**Schema.** The schema endpoint returns a JSON Schema tree nested by namespace segment, with only the fields the scope may set. Frontends render their forms from it. Secret fields are marked `writeOnly`.
+
+**Audit.** Every change writes one `config_change` entry to the audit log, recording who made it, which scope and which keys. Secret values are recorded as `<redacted>`.
+
+### Admins
+
+Only admin identities may read or change app-level settings. To make an identity an admin, or take it back:
+
+```bash
+pincer identity set alice --admin
+pincer identity set alice --no-admin
+```
+
+Neither the `[identity]` TOML nor the API can set this flag.
+
+---
+
+## Identity merge
+
+When an identity is merged into another (`rename_identity` onto a name that already exists), its settings move **per namespace or per collection entry, never field by field**:
+
+- where the target already has any row in that group, the target keeps its own rows and the merged identity's rows there are deleted;
+- otherwise the merged identity's rows move to the target.
+
+Mixing fields would produce, for example, a mailbox with one identity's username and the other's password. Secrets are re-encrypted for the target.
+
+---
+
+## `pincer doctor`
+
+The `runtime_settings` check is **critical** when the schema does not build. It **warns** in two cases:
+
+- **Unregistered keys:** stored keys that no registered field claims anymore. These rows are ignored when reading. A renamed field needs a `RENAMED` entry; rows of a removed field can be deleted.
+- **Missing key:** secret rows are stored but `PINCER_SETTINGS_ENCRYPTION_KEY` is not set.
