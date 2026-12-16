@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - New `pincer_settings` table (migration `0040`) holding app-level and
   per-identity overrides of settings described in code by
-  `pincer.config.runtime`: each field resolves from the user's row, the app's
-  row, its env var (`PINCER_<NAMESPACE>__<FIELD>`) and its default, in that
-  order. No feature uses it yet; the email tools come next.
+  `pincer.config.runtime` and read through `pincer.services.settings`: each
+  field resolves from the user's row, the app's row, its env var
+  (`PINCER_<NAMESPACE>__<FIELD>`) and its default, in that order. No feature uses it yet; the email tools come next.
 - API: `GET/PATCH /api/settings/app/{namespace}` (admins),
   `GET/PATCH /api/me/settings/{namespace}` (the signed-in identity) and
   `GET /api/settings/schema?scope=app|user`.

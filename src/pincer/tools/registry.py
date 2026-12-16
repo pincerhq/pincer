@@ -223,16 +223,18 @@ class ToolRegistry:
         # resolved for the calling identity; incomplete settings answer
         # "not configured" without calling the handler.
         if wanted := settings_parameters(tool.handler):
-            from pincer.config.runtime import RuntimeSettings, get, get_entry, missing
+            from pincer.config.runtime import RuntimeSettings
+            from pincer.services.settings import SettingsService
 
+            settings = SettingsService()
             user = (context or {}).get("pincer_user_id")
             injected: dict[str, Any] = {}
             for param_name, model in wanted.items():
+                value: RuntimeEntry
                 if issubclass(model, RuntimeSettings):
-                    needed = await missing(model, user)
-                    value: Any = await get(model, user)
+                    value, needed = await settings.resolve(model, user)
                 else:
-                    value = await get_entry(model, user)
+                    value = await settings.get_entry(model, user)
                     needed = value.missing()
                 if needed:
                     return f"{name} is not configured: missing {', '.join(needed)}. Add them in Settings."

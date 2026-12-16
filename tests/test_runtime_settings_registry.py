@@ -139,6 +139,15 @@ def test_a_malformed_collection() -> None:
         Collection(ids={"a", "b"}, max_entries=1)
 
 
+def test_renamed_keys_must_lead_from_an_old_key_to_a_registered_one() -> None:
+    model = _model("tools.renames", host="")
+    build_registry([model], {"tools.renames.server": "tools.renames.host"})
+    with pytest.raises(SettingsSchemaError, match="still a registered key"):
+        build_registry([model], {"tools.renames.host": "tools.renames.host"})
+    with pytest.raises(SettingsSchemaError, match="not a registered key"):
+        build_registry([model], {"tools.renames.server": "tools.renames.hostname"})
+
+
 def test_env_names_and_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PINCER_OLD_DEMO_HOST", "legacy.example.com")
 

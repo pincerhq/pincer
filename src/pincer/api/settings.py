@@ -22,6 +22,7 @@ from pincer.api.auth import AdminIdentity, CurrentIdentity, require_admin
 from pincer.config import runtime
 from pincer.config.runtime import APP, USER, RuntimeSettings, SettingsError, UnknownNamespaceError
 from pincer.services.identity import IdentityServiceDep
+from pincer.services.settings import SettingsService, SettingsServiceDep
 
 router = APIRouter(tags=["settings"])
 
@@ -36,30 +37,19 @@ def _model(namespace: str) -> type[RuntimeSettings]:
         raise HTTPException(status_code=404, detail=f"Unknown settings namespace '{namespace}'") from e
 
 
-def _refused(error: SettingsError) -> HTTPException:
-    return HTTPException(status_code=422, detail={"message": str(error), "errors": error.errors})
-
-
-async def _view(model: type[RuntimeSettings], user: str | None) -> dict[str, Any]:
-    if user is None:
-        needed = (await runtime.get(model)).missing()
-    else:
-        needed = await runtime.missing(model, user)
-    return {
-        "namespace": model.settings_namespace,
-        "values": await runtime.explain(model, user),
-        "missing": needed,
-    }
-
-
 async def _patch(
-    model: type[RuntimeSettings], scope: runtime.Scope, body: dict[str, Any], user: str | None, actor: str
+    settings: SettingsService,
+    model: type[RuntimeSettings],
+    scope: runtime.Scope,
+    body: dict[str, Any],
+    user: str | None,
+    actor: str,
 ) -> dict[str, Any]:
     try:
-        await runtime.update(model, scope, runtime.flatten(model, body), user=user, actor=actor)
+        await settings.update(model, scope, runtime.flatten(model, body), user=user, actor=actor)
     except SettingsError as e:
-        raise _refused(e) from e
-    return await _view(model, user)
+        raise HTTPException(status_code=422, detail={"message": str(e), "errors": e.errors}) from e
+    return await settings.view(model, user)
 
 
 @router.get("/api/settings/schema")
@@ -74,24 +64,29 @@ async def settings_schema(
 
 
 @router.get("/api/settings/app/{namespace}")
-async def get_app_settings(namespace: str, identity: AdminIdentity) -> dict[str, Any]:
+async def get_app_settings(namespace: str, identity: AdminIdentity, settings: SettingsServiceDep) -> dict[str, Any]:
     """The app-level values of a namespace, with their sources."""
-    return await _view(_model(namespace), None)
+    return await settings.view(_model(namespace))
 
 
 @router.patch("/api/settings/app/{namespace}")
-async def patch_app_settings(namespace: str, identity: AdminIdentity, body: Changes) -> dict[str, Any]:
+async def patch_app_settings(
+    namespace: str, identity: AdminIdentity, settings: SettingsServiceDep, body: Changes
+) -> dict[str, Any]:
     """Change app-level values; `null` resets one to its env var or default."""
-    return await _patch(_model(namespace), APP, body, None, identity.pincer_user_id)
+    return await _patch(settings, _model(namespace), APP, body, None, identity.pincer_user_id)
 
 
 @router.get("/api/me/settings/{namespace}")
-async def get_my_settings(namespace: str, identity: CurrentIdentity) -> dict[str, Any]:
+async def get_my_settings(namespace: str, identity: CurrentIdentity, settings: SettingsServiceDep) -> dict[str, Any]:
     """The caller's resolved values of a namespace, with their sources."""
-    return await _view(_model(namespace), identity.pincer_user_id)
+    return await settings.view(_model(namespace), identity.pincer_user_id)
 
 
 @router.patch("/api/me/settings/{namespace}")
-async def patch_my_settings(namespace: str, identity: CurrentIdentity, body: Changes) -> dict[str, Any]:
+async def patch_my_settings(
+    namespace: str, identity: CurrentIdentity, settings: SettingsServiceDep, body: Changes
+) -> dict[str, Any]:
     """Change the caller's own values; `null` resets one to the app value."""
-    return await _patch(_model(namespace), USER, body, identity.pincer_user_id, identity.pincer_user_id)
+    user = identity.pincer_user_id
+    return await _patch(settings, _model(namespace), USER, body, user, user)

@@ -11,6 +11,7 @@ import pytest
 from pincer.config.runtime import APP, USER, Collection, RuntimeEntry, RuntimeSettings
 from pincer.exceptions import ToolNotFoundError
 from pincer.integrations.google.auth import GoogleScopeError
+from pincer.services.settings import SettingsService
 from pincer.tools.bootstrap import register_default_tools
 from pincer.tools.builtin.shell import is_blocked
 from pincer.tools.registry import ToolRegistry
@@ -122,10 +123,8 @@ def test_settings_parameters_stay_out_of_the_schema() -> None:
 
 
 async def test_a_settings_parameter_gets_the_callers_settings(settings_db: str) -> None:
-    from pincer.config.runtime import update
-
-    await update(_MailSettings, APP, {"host": "mail.example.com"}, url=settings_db)
-    await update(_MailSettings, USER, {"accounts.primary.username": "alice"}, user="alice", url=settings_db)
+    await SettingsService(settings_db).update(_MailSettings, APP, {"host": "mail.example.com"})
+    await SettingsService(settings_db).update(_MailSettings, USER, {"accounts.primary.username": "alice"}, user="alice")
     registry, seen = _mail_registry()
 
     result = await registry.execute("mail_check", {"limit": 5}, context={"pincer_user_id": "alice"})
@@ -145,10 +144,8 @@ async def test_incomplete_settings_answer_not_configured(settings_db: str) -> No
 
 
 async def test_injected_settings_override_a_sent_argument(settings_db: str) -> None:
-    from pincer.config.runtime import update
-
-    await update(_MailSettings, APP, {"host": "mail.example.com"}, url=settings_db)
-    await update(_MailSettings, USER, {"accounts.primary.username": "alice"}, user="alice", url=settings_db)
+    await SettingsService(settings_db).update(_MailSettings, APP, {"host": "mail.example.com"})
+    await SettingsService(settings_db).update(_MailSettings, USER, {"accounts.primary.username": "alice"}, user="alice")
     registry, seen = _mail_registry()
     await registry.execute("mail_status", {"settings": "forged"}, context={"pincer_user_id": "alice"})
     assert isinstance(seen[0], _MailSettings)

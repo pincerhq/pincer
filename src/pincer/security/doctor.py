@@ -826,44 +826,54 @@ class SecurityDoctor:
 
     def _check_runtime_settings(self, cfg: Settings | None = None) -> CheckResult:
         """Issue #500: the runtime settings schema builds, every stored key is
-        still registered, and stored secrets have the key that opens them."""
+        still registered (or awaits its `RENAMED` migration), and stored
+        secrets have the key that opens them."""
         settings = self._cfg(cfg)
-        from pincer.config.runtime import SettingsSchemaError, check_registry, stored_settings
+        from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
 
-        name = "runtime_settings"
+        from pincer.config.runtime import SettingsSchemaError, get_registry
+        from pincer.services.settings import stored_settings
+
+        def result(status: CheckStatus, message: str, fix_hint: str = "") -> CheckResult:
+            return CheckResult("runtime_settings", status, message, fix_hint=fix_hint, category="runtime")
+
         try:
-            check_registry()
+            get_registry()
         except SettingsSchemaError as e:
-            return CheckResult(
-                name, CheckStatus.CRITICAL, f"Runtime settings schema is broken: {e}", category="runtime"
-            )
+            return result(CheckStatus.CRITICAL, f"Runtime settings schema is broken: {e}")
         try:
-            found = stored_settings(Path(settings.db_path))
-        except Exception:
-            found = None  # no database or no settings table yet
-        orphans, secrets = found or ([], 0)
-        if secrets and not settings.settings_encryption_key.get_secret_value():
-            return CheckResult(
-                name,
+            stored = stored_settings(Path(settings.db_path))
+        except (OperationalError, ProgrammingError):
+            return result(CheckStatus.SKIPPED, "No pincer_settings table yet", "pincer db upgrade")
+        except SQLAlchemyError as e:
+            return result(CheckStatus.WARNING, f"Could not read the stored settings: {type(e).__name__}")
+        if stored is None:
+            return result(CheckStatus.SKIPPED, "No database yet")
+
+        def listed(keys: list[str]) -> str:
+            return ", ".join(keys[:10]) + (f" (+{len(keys) - 10} more)" if len(keys) > 10 else "")
+
+        if stored.secrets and not settings.settings_encryption_key.get_secret_value():
+            return result(
                 CheckStatus.WARNING,
-                f"{secrets} secret setting(s) are stored but PINCER_SETTINGS_ENCRYPTION_KEY is not set: "
+                f"{stored.secrets} secret setting(s) are stored but PINCER_SETTINGS_ENCRYPTION_KEY is not set: "
                 "they cannot be read",
-                fix_hint="Set PINCER_SETTINGS_ENCRYPTION_KEY to the key they were saved with",
-                category="runtime",
+                "Set PINCER_SETTINGS_ENCRYPTION_KEY to the key they were saved with",
             )
-        if orphans:
-            shown = ", ".join(orphans[:10]) + (f" (+{len(orphans) - 10} more)" if len(orphans) > 10 else "")
-            return CheckResult(
-                name,
+        if stored.pending_renames:
+            return result(
                 CheckStatus.WARNING,
-                f"Stored settings no longer registered (ignored): {shown}",
-                fix_hint="A renamed field needs a RENAMED entry and a data migration; "
-                "a removed one can be deleted from pincer_settings",
-                category="runtime",
+                f"Stored settings under renamed keys (ignored until migrated): {listed(stored.pending_renames)}",
+                "pincer db upgrade",
             )
-        return CheckResult(
-            name, CheckStatus.PASS, "Runtime settings: every stored key is registered", category="runtime"
-        )
+        if stored.orphans:
+            return result(
+                CheckStatus.WARNING,
+                f"Stored settings no longer registered (ignored): {listed(stored.orphans)}",
+                "A renamed field needs a RENAMED entry and a data migration; "
+                "a removed one can be deleted from pincer_settings",
+            )
+        return result(CheckStatus.PASS, "Runtime settings: every stored key is registered")
 
     def _check_voice_registered_phones(self, cfg: Settings | None = None) -> CheckResult:
         """#299: with no confirmed phone configured, every call party is a guest,

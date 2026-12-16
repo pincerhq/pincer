@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
-from pincer.db.types import IsoText, JsonbDocument, Uuid7
+from pincer.db.types import JsonbDocument, Uuid7
 
 revision = "0040"
 down_revision = "0039"
@@ -31,6 +32,9 @@ SETTINGS = "pincer_settings"
 PROFILES = "pincer_identity_profiles"
 APP_SCOPE = "profile_id IS NULL"
 USER_SCOPE = "profile_id IS NOT NULL"
+#: `UtcDateTime`'s DDL, spelled out: `op.create_table` renders the type decorator as a plain
+#: `TIMESTAMP WITH TIME ZONE` (precision 6), not the `TIMESTAMP(3)` it declares.
+_MILLISECONDS = sa.Text().with_variant(postgresql.TIMESTAMP(timezone=True, precision=3), "postgresql")
 
 
 def upgrade() -> None:
@@ -49,7 +53,7 @@ def upgrade() -> None:
         sa.Column("value", JsonbDocument),
         sa.Column("secret", sa.Text()),
         sa.Column("key_version", sa.Integer()),
-        sa.Column("updated_at", IsoText(), server_default=sa.text("CURRENT_TIMESTAMP")),
+        sa.Column("updated_at", _MILLISECONDS, nullable=False),
         sa.Column("updated_by", sa.Text()),
     )
     op.create_index(

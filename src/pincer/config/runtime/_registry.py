@@ -42,8 +42,12 @@ NAMESPACES: tuple[type[RuntimeSettings], ...] = ()
 #: change to this list.
 TOP_LEVEL: frozenset[str] = frozenset({"system", "integrations", "channels", "tools"})
 
-#: Stored keys that were renamed: old key → new key. A data migration applies
-#: it, so stored overrides are not lost; the old env var names stay as aliases.
+#: Stored keys that were renamed: old key → new key (a collection entry's key
+#: with its id, e.g. `tools.email.accounts.primary.user`). A data migration
+#: applies it with `pincer.db.migration_helpers.rename_settings`, so stored
+#: overrides are not lost; the old env var names stay as aliases. The registry
+#: refuses an old key that is still registered or a new key that is not, and
+#: `pincer doctor` names stored old keys a migration has not renamed yet.
 RENAMED: dict[str, str] = {}
 
 ENV_PREFIX = "PINCER_"
@@ -101,6 +105,16 @@ class CollectionSpec:
     def entry_key(self, entry_id: str, field_name: str) -> str:
         return f"{self.prefix}{entry_id}.{field_name}"
 
+    def split(self, key: str) -> tuple[str, str] | None:
+        """(entry id, field) of one of this collection's stored keys, for an
+        allowed id and a known field; None for any other key."""
+        if not key.startswith(self.prefix):
+            return None
+        parts = key[len(self.prefix) :].split(".")
+        if len(parts) != 2 or parts[0] not in self.collection.ids or parts[1] not in self.fields:
+            return None
+        return parts[0], parts[1]
+
 
 @dataclass(frozen=True)
 class NamespaceSpec:
@@ -123,6 +137,8 @@ class Registry:
     by_namespace: dict[str, NamespaceSpec] = field(default_factory=dict)
     by_key: dict[str, FieldSpec] = field(default_factory=dict)
     by_pattern: dict[str, FieldSpec] = field(default_factory=dict)
+    #: Old stored key → new one, checked against the schema (see `RENAMED`).
+    renamed: dict[str, str] = field(default_factory=dict)
 
     def namespace(self, model: type[RuntimeSettings]) -> NamespaceSpec | None:
         spec = self.by_namespace.get(model.settings_namespace)
@@ -140,14 +156,22 @@ class Registry:
         an entry id its collection does not allow."""
         if (spec := self.by_key.get(key)) is not None:
             return spec
-        parts = key.split(".")
         for ns in self.by_namespace.values():
-            if not key.startswith(ns.namespace + "."):
-                continue
-            rest = parts[len(ns.namespace.split(".")) :]
-            if len(rest) == 3 and (coll := ns.collections.get(rest[0])) and rest[1] in coll.collection.ids:
-                return coll.fields.get(rest[2])
+            for coll in ns.collections.values():
+                if (found := coll.split(key)) is not None:
+                    return coll.fields[found[1]]
         return None
+
+    def group_of(self, key: str) -> str:
+        """What a stored key moves with on an identity merge: its collection
+        entry (`tools.email.accounts.primary`), else its namespace, else itself."""
+        for ns in self.by_namespace.values():
+            if key.startswith(ns.namespace + "."):
+                for coll in ns.collections.values():
+                    if (found := coll.split(key)) is not None:
+                        return coll.prefix + found[0]
+                return ns.namespace
+        return key
 
     def key_lines(self) -> list[str]:
         """Every registered key with its env var names, one per line, sorted:
@@ -292,8 +316,9 @@ def _level1_env_names() -> set[str]:
     return names
 
 
-def build_registry(models: Sequence[type[RuntimeSettings]]) -> Registry:
-    """Index `models`, refusing a broken schema with `SettingsSchemaError`."""
+def build_registry(models: Sequence[type[RuntimeSettings]], renamed: dict[str, str] | None = None) -> Registry:
+    """Index `models` (and the `renamed` map, default `RENAMED`), refusing a
+    broken schema with `SettingsSchemaError`."""
     by_namespace: dict[str, NamespaceSpec] = {}
     for model in models:
         spec = _namespace_spec(model)
@@ -325,7 +350,14 @@ def build_registry(models: Sequence[type[RuntimeSettings]]) -> Registry:
                 if env_name in env_owner:
                     raise SettingsSchemaError(f"{env_name}: claimed by both {env_owner[env_name]} and {key}")
                 env_owner[env_name] = key
-    return Registry(by_namespace, by_key, by_pattern)
+    registry = Registry(by_namespace, by_key, by_pattern)
+    renames = dict(RENAMED if renamed is None else renamed)
+    for old, new in renames.items():
+        if registry.lookup(old) is not None:
+            raise SettingsSchemaError(f"RENAMED: {old} is still a registered key")
+        if registry.lookup(new) is None:
+            raise SettingsSchemaError(f"RENAMED: {old} is renamed to {new}, which is not a registered key")
+    return replace(registry, renamed=renames)
 
 
 @lru_cache(maxsize=1)
@@ -342,10 +374,12 @@ def get_registry() -> Registry:
 
 
 @contextmanager
-def override_registry(models: Sequence[type[RuntimeSettings]]) -> Iterator[Registry]:
-    """For tests: use a registry of `models` instead of `NAMESPACES`."""
+def override_registry(
+    models: Sequence[type[RuntimeSettings]], renamed: dict[str, str] | None = None
+) -> Iterator[Registry]:
+    """For tests: use a registry of `models` (and `renamed`) instead of `NAMESPACES`."""
     global _override
-    previous, _override = _override, build_registry(models)
+    previous, _override = _override, build_registry(models, renamed or {})
     try:
         yield _override
     finally:

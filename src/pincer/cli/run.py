@@ -273,10 +273,10 @@ def _refuse_broken_runtime_settings() -> None:
     """Stop when the runtime settings schema in code is broken (a namespace
     claimed twice, an env var claimed by two fields, an invalid env value…),
     rather than on the first request that resolves a setting."""
-    from pincer.config.runtime import SettingsSchemaError, check_registry
+    from pincer.config.runtime import SettingsSchemaError, get_registry
 
     try:
-        check_registry()
+        get_registry()
     except SettingsSchemaError as e:
         from rich.text import Text
 

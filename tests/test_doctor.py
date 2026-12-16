@@ -2751,8 +2751,8 @@ def _settings_db(tmp_path, *rows: tuple[str, str | None, str | None]):
     with sqlite3.connect(path) as conn:
         for key, value, secret in rows:
             conn.execute(
-                "INSERT INTO pincer_settings (id, key, value, secret) VALUES (?, ?, ?, ?)",
-                (str(uuid.uuid4()), key, value, secret),
+                "INSERT INTO pincer_settings (id, key, value, secret, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (str(uuid.uuid4()), key, value, secret, "2026-12-16T00:00:00.000+00:00"),
             )
     return SimpleNamespace(db_path=path, settings_encryption_key=SecretStr(""))
 
@@ -2774,3 +2774,28 @@ def test_runtime_settings_warn_on_secrets_without_the_key(tmp_path):
     result = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)._check_runtime_settings(cfg)
     assert result.status == CheckStatus.WARNING
     assert "PINCER_SETTINGS_ENCRYPTION_KEY" in result.message
+
+
+def test_runtime_settings_name_keys_awaiting_their_rename(tmp_path):
+    from pincer.config.runtime import APP, RuntimeSettings
+    from pincer.config.runtime._registry import override_registry
+
+    class Renamed(RuntimeSettings, namespace="tools.renamed", scopes={APP}):
+        host: str = ""
+
+    cfg = _settings_db(tmp_path, ("tools.renamed.server", '"x"', None))
+    with override_registry([Renamed], {"tools.renamed.server": "tools.renamed.host"}):
+        result = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)._check_runtime_settings(cfg)
+    assert result.status == CheckStatus.WARNING
+    assert "renamed keys" in result.message
+    assert result.fix_hint == "pincer db upgrade"
+
+
+def test_runtime_settings_skip_without_the_table(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "pincer.db"
+    sqlite3.connect(path).close()
+    cfg = SimpleNamespace(db_path=path, settings_encryption_key=SecretStr(""))
+    result = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)._check_runtime_settings(cfg)
+    assert result.status == CheckStatus.SKIPPED

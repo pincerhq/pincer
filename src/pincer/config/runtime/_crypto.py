@@ -2,16 +2,19 @@
 `PINCER_SETTINGS_ENCRYPTION_KEY`.
 
 A sealed value is urlsafe base64 of a 12-byte random nonce followed by the
-ciphertext. The associated data binds it to its row (`key|profile_id`), so a
-ciphertext copied into another row, or another identity's row, does not open.
-`key_version` on the row names the key; there is one version today, and a
-map of versions leaves room for rotation.
+ciphertext. The associated data is the row's own `id`, so a ciphertext copied
+into another row (another field, another identity) does not open, while the
+row itself can change its key (a `RENAMED` migration) or its profile (an
+identity merge) without being sealed again. `key_version` on the row records
+which key sealed it; there is one key today, and a sealed value of another
+version is refused rather than guessed at.
 """
 
 from __future__ import annotations
 
 import base64
 import os
+from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -22,42 +25,46 @@ KEY_VERSION = 1
 _NONCE = 12
 
 
-def _keys() -> dict[int, bytes]:
-    """The configured keys by version; empty when no key is set."""
+@dataclass(frozen=True)
+class Sealed:
+    """An encrypted secret as stored: the `secret` and `key_version` columns."""
+
+    value: str
+    key_version: int
+
+
+def _key() -> bytes | None:
     from pincer.config import get_settings_relaxed
 
     raw = get_settings_relaxed().settings_encryption_key.get_secret_value()
-    return {KEY_VERSION: base64.urlsafe_b64decode(raw.encode())} if raw else {}
+    return base64.urlsafe_b64decode(raw.encode()) if raw else None
 
 
 def has_key() -> bool:
-    return bool(_keys())
+    return _key() is not None
 
 
-def _aad(key: str, profile_id: str | None) -> bytes:
-    return f"{key}|{profile_id or ''}".encode()
-
-
-def seal(plaintext: str, *, key: str, profile_id: str | None) -> tuple[str, int]:
-    """(the sealed value, its key version). `SettingsError` when no key is set."""
-    keys = _keys()
-    if KEY_VERSION not in keys:
+def seal(plaintext: str, *, row_id: str, key: str) -> Sealed:
+    """Seal `plaintext` for the row `row_id`. `SettingsError` (naming the
+    setting `key`) when no encryption key is configured."""
+    secret = _key()
+    if secret is None:
         raise SettingsError(
             "Secret settings cannot be saved: PINCER_SETTINGS_ENCRYPTION_KEY is not configured",
             {key: "the settings encryption key is not configured"},
         )
     nonce = os.urandom(_NONCE)
-    sealed = AESGCM(keys[KEY_VERSION]).encrypt(nonce, plaintext.encode(), _aad(key, profile_id))
-    return base64.urlsafe_b64encode(nonce + sealed).decode(), KEY_VERSION
+    sealed = AESGCM(secret).encrypt(nonce, plaintext.encode(), row_id.encode())
+    return Sealed(base64.urlsafe_b64encode(nonce + sealed).decode(), KEY_VERSION)
 
 
-def open_sealed(sealed: str, version: int | None, *, key: str, profile_id: str | None) -> str | None:
-    """The plaintext, or None when the key is missing or does not open it."""
-    secret = _keys().get(version or KEY_VERSION)
-    if secret is None:
+def open_sealed(sealed: Sealed, *, row_id: str) -> str | None:
+    """The plaintext, or None when the key is missing, of another version, or does not open it."""
+    secret = _key()
+    if secret is None or sealed.key_version != KEY_VERSION:
         return None
     try:
-        raw = base64.urlsafe_b64decode(sealed.encode())
-        return AESGCM(secret).decrypt(raw[:_NONCE], raw[_NONCE:], _aad(key, profile_id)).decode()
+        raw = base64.urlsafe_b64decode(sealed.value.encode())
+        return AESGCM(secret).decrypt(raw[:_NONCE], raw[_NONCE:], row_id.encode()).decode()
     except (InvalidTag, ValueError):
         return None

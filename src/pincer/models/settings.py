@@ -9,6 +9,7 @@ field of a collection entry. Only `pincer.config.runtime` reads and writes this
 table.
 """
 
+from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
@@ -16,7 +17,7 @@ from sqlalchemy import Column, ForeignKey, Index, Integer, Text
 from sqlmodel import Field, SQLModel
 
 from pincer.db.ids import new_id
-from pincer.db.types import IsoText, JsonbDocument, Uuid7
+from pincer.db.types import JsonbDocument, UtcDateTime, Uuid7
 
 #: The WHERE clauses of the two partial unique indexes: one app row per key,
 #: one row per key for each identity. A plain UNIQUE (profile_id, key) would
@@ -66,8 +67,6 @@ class RuntimeSetting(SQLModel, table=True):
     value: Any | None = Field(default=None, sa_column=Column(JsonbDocument))
     secret: str | None = Field(default=None, sa_column=Column(Text()))
     key_version: int | None = Field(default=None, sa_column=Column(Integer()))
-    updated_at: str | None = Field(
-        default=None, sa_column=Column(IsoText(), server_default=sa.text("CURRENT_TIMESTAMP"))
-    )
+    updated_at: datetime = Field(sa_column=Column(UtcDateTime(), nullable=False))
     #: The identity name that last wrote the row, or the CLI/system actor.
     updated_by: str | None = Field(default=None, sa_column=Column(Text()))

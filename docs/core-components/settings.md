@@ -5,8 +5,8 @@ Pincer reads its settings at three levels:
 | Level | What | Changed by | Code |
 |---|---|---|---|
 | 1. Env vars | `PINCER_*` in the environment, `.env` and `pincer.toml` | Restarting Pincer | `pincer.config.Settings`, `get_settings()` |
-| 2. App settings | Values for the whole instance | Admins, through the API | `pincer.config.runtime` |
-| 3. User settings | Each identity's own values | The identity, through the API | `pincer.config.runtime` |
+| 2. App settings | Values for the whole instance | Admins, through the API | `pincer.config.runtime`, `pincer.services.settings` |
+| 3. User settings | Each identity's own values | The identity, through the API | `pincer.config.runtime`, `pincer.services.settings` |
 
 Levels 2 and 3 are **runtime settings**. They are grouped into namespaces such as `tools.email`, and each namespace is described in code by a pydantic model. The database holds only the values someone has overridden.
 
@@ -74,14 +74,19 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
 - **Secrets.** A `SecretStr` field is a secret. It is encrypted when stored, and the API never returns it (see below).
 - **Defaults.** Every field needs a default.
 - **Validation.** Use ordinary pydantic types, constraints and field validators. A field validator checks one value. Rules that span several fields belong in `missing()`.
-- **Completeness is separate from validity.** Saving checks each value but never refuses a partial setup: a user can save a username before the server is set. `missing()` returns the fields still needed before the namespace can be used.
+- **Completeness is separate from validity.** Saving checks each value but never refuses a partial setup: a user can save a username before the server is set. `missing()` returns the fields still needed before the namespace can be used. A namespace's missing list is its own `missing()` plus the `missing()` of each collection entry that exists, as `<collection>.<id>.<field>`. Whether an entry must exist at all is the namespace's own rule. A tool that needs one entry takes the entry model, and the entry says what it lacks.
 - **Collections.** A `dict[str, SomeEntry]` field marked `Collection(ids=..., max_entries=..., default=...)` holds keyed entries, stored as `<namespace>.<field>.<id>.<entry field>`.
   - Only the listed ids are allowed.
   - At most `max_entries` entries may exist at once.
   - `default` is the entry a tool gets.
   - An entry field with no value of its own falls back to the namespace-level field of the same name.
   - Lists of plain values (such as folder names) are one JSON value in one row. Only lists of records become collections.
-- Code reads settings with `await get(EmailSettings, user)`, where `user` is an identity name or `None` for the app level. `get_entry(EmailAccount, user)` returns one collection entry with its fallbacks filled in.
+- Code reads settings through `pincer.services.settings.SettingsService`, where `user` is an identity name or `None` for the app level:
+  - `await SettingsService().get(EmailSettings, user)` returns the resolved model;
+  - `resolve(...)` returns the model and its missing list from one read;
+  - `get_entry(EmailAccount, user)` returns one collection entry with its fallbacks filled in, whether it exists yet or not.
+
+  `pincer.config.runtime` is the schema half: the models, the registry, the resolution rules and the encryption. It touches no database, because config sits below the data layer.
 
 ### The registry
 
@@ -109,7 +114,7 @@ Two tests keep the code and the registry in step:
 4. **Never nest** one namespace inside another: every key belongs to exactly one namespace.
 5. **A namespace is permanent once released.** Renaming a namespace or a field needs four things:
    - a `RENAMED` entry (old key → new key);
-   - a data migration that applies it;
+   - a data migration that applies it with `pincer.db.migration_helpers.rename_settings(bind, {...})`, given a frozen copy of the map. Secrets move as they are, and where an owner already has a row under the new key, that row is kept;
    - the old env var name kept as an alias;
    - an updated `settings_keys.txt`.
 
@@ -156,8 +161,8 @@ The parameter is not part of the tool's schema, so the model cannot pass it. Tes
   ```
 
 - Without the key, secret settings cannot be saved, and stored ones cannot be read; `pincer doctor` warns about this. **Keep the key**: losing it makes every stored secret unreadable.
-- Each sealed value is bound to its row (its key and profile). A ciphertext copied into another row, or into another identity's row, does not open.
-- `key_version` names the key that sealed a value, which leaves room for key rotation.
+- Each sealed value is bound to its row's id. A ciphertext copied into another row, whether another field's or another identity's, does not open. The row itself can change its key (a rename) or its profile (a merge) without being sealed again.
+- `key_version` records which key sealed a value. There is one key today, and a value sealed with another version is treated as unreadable.
 - The API never returns a secret, not even part of one. A read shows only `{"set": true}`.
 
 ---
@@ -217,13 +222,16 @@ When an identity is merged into another (`rename_identity` onto a name that alre
 - where the target already has any row in that group, the target keeps its own rows and the merged identity's rows there are deleted;
 - otherwise the merged identity's rows move to the target.
 
-Mixing fields would produce, for example, a mailbox with one identity's username and the other's password. Secrets are re-encrypted for the target.
+Mixing fields would produce, for example, a mailbox with one identity's username and the other's password. Secrets move as they are, since their seal is bound to the row, not to its owner.
 
 ---
 
 ## `pincer doctor`
 
-The `runtime_settings` check is **critical** when the schema does not build. It **warns** in two cases:
+The `runtime_settings` check is **critical** when the schema does not build. It **warns** in three cases:
 
+- **Renamed keys:** stored keys listed in `RENAMED` whose data migration has not run yet. These rows are ignored until it runs.
 - **Unregistered keys:** stored keys that no registered field claims anymore. These rows are ignored when reading. A renamed field needs a `RENAMED` entry; rows of a removed field can be deleted.
+
+It is skipped when the database has no `pincer_settings` table yet.
 - **Missing key:** secret rows are stored but `PINCER_SETTINGS_ENCRYPTION_KEY` is not set.

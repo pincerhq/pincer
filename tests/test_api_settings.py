@@ -36,6 +36,9 @@ class Mail(RuntimeSettings, namespace="tools.mailapi", scopes={APP, USER}):
     signature: str = ""
     accounts: Annotated[dict[str, Account], Collection(ids={"primary"}, max_entries=1)] = {}
 
+    def missing(self) -> list[str]:
+        return [] if self.signature else ["signature"]
+
 
 @pytest.fixture
 def api(authed_app: AuthedApp, monkeypatch: pytest.MonkeyPatch) -> Iterator[AuthedApp]:
@@ -67,8 +70,12 @@ def test_an_admin_changes_app_settings(api: AuthedApp) -> None:
     body = response.json()
     assert body["namespace"] == "tools.mailapi"
     assert body["values"]["host"] == {"value": "mail.example.com", "source": "app"}
+    # The app view and the user view report what is missing by the same rule.
+    assert body["missing"] == ["signature"]
 
-    mine = api.client.get("/api/me/settings/tools.mailapi", headers=api.jwt_headers).json()
+    mine = api.client.patch(
+        "/api/me/settings/tools.mailapi", json={"accounts": {"primary": {"username": "a"}}}, headers=api.jwt_headers
+    ).json()
     assert mine["values"]["accounts"]["primary"]["host"] == {"value": "mail.example.com", "source": "app"}
 
     reset = api.client.patch("/api/settings/app/tools.mailapi", json={"host": None}, headers=api.jwt_headers)
@@ -77,7 +84,9 @@ def test_an_admin_changes_app_settings(api: AuthedApp) -> None:
 
 def test_my_settings_round_trip_and_hide_secrets(api: AuthedApp) -> None:
     empty = api.client.get("/api/me/settings/tools.mailapi", headers=api.jwt_headers).json()
-    assert empty["missing"] == ["accounts.primary.host", "accounts.primary.username", "accounts.primary.password"]
+    # No account yet: the tools that need one take the entry model, which says what it lacks.
+    assert empty["missing"] == ["signature"]
+    assert empty["values"]["accounts"] == {}
 
     response = api.client.patch(
         "/api/me/settings/tools.mailapi",
@@ -95,7 +104,7 @@ def test_my_settings_round_trip_and_hide_secrets(api: AuthedApp) -> None:
     cleared = api.client.patch(
         "/api/me/settings/tools.mailapi", json={"accounts": {"primary": None}}, headers=api.jwt_headers
     ).json()
-    assert cleared["values"]["accounts"]["primary"]["username"]["source"] == "default"
+    assert cleared["values"]["accounts"] == {}  # resetting every field removes the entry
 
 
 def test_errors(api: AuthedApp) -> None:

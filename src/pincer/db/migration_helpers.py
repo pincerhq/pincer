@@ -346,3 +346,25 @@ def require_foreign_key_aware_rename(bind: sa.Connection) -> None:
         raise RuntimeError(f"SQLite {version} cannot rename what a foreign key references; 3.26.0 is required")
     if bind.execute(sa.text("PRAGMA legacy_alter_table")).scalar_one():
         raise RuntimeError("PRAGMA legacy_alter_table is ON; renaming would leave foreign keys dangling")
+
+
+def rename_settings(bind: sa.Connection, renamed: Mapping[str, str]) -> None:
+    """Apply a frozen copy of `pincer.config.runtime._registry.RENAMED` to the
+    stored runtime settings: each old key becomes its new key, for the app row
+    and every identity's.
+
+    A secret moves as it is: its seal is bound to the row's id, not its key.
+    Where the owner already has a row under the new key (it was set after the
+    rename shipped), that row is the newer value and the old one is dropped.
+    """
+    for old, new in renamed.items():
+        params = {"old": old, "new": new}
+        bind.execute(
+            sa.text(
+                "DELETE FROM pincer_settings AS o WHERE o.key = :old AND EXISTS ("
+                "SELECT 1 FROM pincer_settings AS n WHERE n.key = :new "
+                "AND (n.profile_id = o.profile_id OR (n.profile_id IS NULL AND o.profile_id IS NULL)))"
+            ),
+            params,
+        )
+        bind.execute(sa.text("UPDATE pincer_settings SET key = :new WHERE key = :old"), params)
