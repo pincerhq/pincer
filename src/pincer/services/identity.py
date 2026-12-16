@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends
 
+from pincer.config.runtime import merge_identities
 from pincer.db.engine import get_database_url
 from pincer.db.session import session_scope
 from pincer.repositories.identity import (
@@ -447,6 +448,8 @@ class IdentityService(DatabaseService):
                 # Before the old profile goes: on Postgres its deletion cascades
                 # to the credentials, and SQLite (foreign keys off) would strand them.
                 await IdentityCredentialRepository(session).move(old_id, new_id)
+                # Likewise: per namespace or entry, the target's own settings win.
+                await merge_identities(session, old.id, target.id)
             kept = target or old
             await follow_profile(
                 session,

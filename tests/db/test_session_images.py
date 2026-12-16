@@ -23,6 +23,7 @@ from pincer.llm.base import ImageContent, LLMMessage, MessageRole
 from pincer.models.identity import AuthSession, IdentityChannel, IdentityCredential, IdentityPhone, IdentityProfile
 from pincer.models.onboarding import Onboarding
 from pincer.models.sessions import ChatSession, SessionImage, SessionMessage
+from pincer.models.settings import RuntimeSetting
 from pincer.repositories.identity import profile_owned
 from pincer.repositories.sessions import SessionImageRepository, SessionRepository
 from pincer.services.identity import IdentityService
@@ -34,6 +35,7 @@ _TABLES = [
     IdentityCredential.__table__,
     IdentityPhone.__table__,
     AuthSession.__table__,
+    RuntimeSetting.__table__,  # a merge moves the settings
     ChatSession.__table__,
     SessionMessage.__table__,
     SessionImage.__table__,

@@ -24,6 +24,7 @@ from pincer.models.memory import Memory
 from pincer.models.onboarding import Onboarding
 from pincer.models.scheduler import BriefingConfig, Schedule
 from pincer.models.sessions import MEMORY_FREE_KEY, ChatSession, SessionImage, SessionMessage
+from pincer.models.settings import RuntimeSetting
 from pincer.models.voice import CallOrigin
 from pincer.repositories import sessions as sessions_repository
 from pincer.repositories.identity import (
@@ -43,6 +44,7 @@ _TABLES = [
     IdentityCredential.__table__,
     IdentityPhone.__table__,
     AuthSession.__table__,
+    RuntimeSetting.__table__,  # a merge moves the settings
     ChatSession.__table__,
     SessionMessage.__table__,
     SessionImage.__table__,

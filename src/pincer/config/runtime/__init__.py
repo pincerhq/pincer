@@ -19,6 +19,8 @@ docs/core-components/settings.md.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pincer.config.runtime._model import (
     APP,
     USER,
@@ -44,6 +46,9 @@ from pincer.config.runtime._resolve import (
     update,
 )
 
+if TYPE_CHECKING:
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
 __all__ = [
     "APP",
     "USER",
@@ -61,6 +66,7 @@ __all__ = [
     "flatten",
     "get",
     "get_entry",
+    "merge_identities",
     "missing",
     "namespace_named",
     "schema",
@@ -72,3 +78,12 @@ def check_registry() -> None:
     """Build the registry now, so a broken settings schema stops startup
     (`SettingsSchemaError`) instead of failing the first request."""
     get_registry()
+
+
+async def merge_identities(session: AsyncSession, from_profile_id: str, to_profile_id: str) -> None:
+    """On an identity merge, inside its transaction: move the merged
+    identity's settings to the one it folds into, per namespace or collection
+    entry. Where the target already has settings, it keeps its own."""
+    from pincer.config.runtime._store import merge
+
+    await merge(session, from_profile_id, to_profile_id, get_registry())

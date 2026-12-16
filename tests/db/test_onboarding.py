@@ -11,6 +11,7 @@ from pincer.db.types import from_epoch_seconds
 from pincer.models.identity import AuthSession, IdentityChannel, IdentityCredential, IdentityPhone, IdentityProfile
 from pincer.models.onboarding import Onboarding
 from pincer.models.sessions import ChatSession
+from pincer.models.settings import RuntimeSetting
 from pincer.repositories.identity import profile_owned
 from pincer.repositories.sessions import SessionRepository
 from pincer.services import onboarding as onboarding_module
@@ -24,6 +25,7 @@ _TABLES = [
     IdentityCredential.__table__,
     IdentityPhone.__table__,
     AuthSession.__table__,
+    RuntimeSetting.__table__,  # a merge moves the settings
     ChatSession.__table__,
     Onboarding.__table__,
     *(table for table, _column in profile_owned()),

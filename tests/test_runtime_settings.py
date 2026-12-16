@@ -312,3 +312,42 @@ def test_schema_per_scope(registry: None) -> None:
     entry = accounts["additionalProperties"]["properties"]
     assert entry["host"]["x-pincer-fallback"] == "tools.demo.host"
     assert "x-pincer-env" not in user["properties"]["greeting"]
+
+
+# ── identity merge and rename ────────────────────────────────────────
+
+
+async def test_a_merge_moves_settings_per_namespace_and_entry(url: str) -> None:
+    await update(
+        Demo,
+        USER,
+        {
+            "greeting": "alice's",
+            "token": "alice-token",
+            "accounts.primary.username": "alice",
+            "accounts.primary.password": "pw",
+        },
+        user="alice",
+        url=url,
+    )
+    await update(Demo, USER, {"accounts.primary.username": "bob"}, user="bob", url=url)
+
+    await IdentityService(url).rename_identity("alice", "bob")
+
+    bob = await get(Demo, "bob", url=url)
+    # bob had no namespace-level rows: alice's move, secrets sealed again for bob.
+    assert bob.greeting == "alice's"
+    assert bob.token.get_secret_value() == "alice-token"
+    # bob had his own primary account: he keeps it whole, alice's is dropped.
+    assert bob.accounts["primary"].username == "bob"
+    assert bob.accounts["primary"].password.get_secret_value() == ""
+    remaining = await _rows(url)
+    assert len({row.profile_id for row in remaining}) == 1
+    assert len(remaining) == 3
+
+
+async def test_a_rename_keeps_settings(url: str) -> None:
+    await update(Demo, USER, {"greeting": "mine", "token": "t"}, user="alice", url=url)
+    await IdentityService(url).rename_identity("alice", "alicia")
+    alicia = await get(Demo, "alicia", url=url)
+    assert (alicia.greeting, alicia.token.get_secret_value()) == ("mine", "t")
