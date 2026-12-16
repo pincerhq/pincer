@@ -2,10 +2,13 @@
 
 import logging
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Annotated
 
 import pytest
 
+from pincer.config.runtime import APP, USER, Collection, RuntimeEntry, RuntimeSettings
 from pincer.exceptions import ToolNotFoundError
 from pincer.integrations.google.auth import GoogleScopeError
 from pincer.tools.bootstrap import register_default_tools
@@ -61,6 +64,94 @@ async def test_execute_leaves_the_callers_arguments_unchanged() -> None:
 
     assert seen == {"turn_id": "t1"}  # precondition: the handler did get the context
     assert arguments == {"when": "14:00"}
+
+
+# ── runtime settings injection ───────────────────────────────────────
+
+
+class _Mailbox(RuntimeEntry, scopes={USER}):
+    host: str = ""
+    username: str = ""
+
+    def missing(self) -> list[str]:
+        return [name for name in ("host", "username") if not getattr(self, name)]
+
+
+class _MailSettings(RuntimeSettings, namespace="tools.mailtest", scopes={APP}):
+    host: str = ""
+    accounts: Annotated[dict[str, _Mailbox], Collection(ids={"primary"}, max_entries=1)] = {}
+
+    def missing(self) -> list[str]:
+        return [] if self.host else ["host"]
+
+
+@pytest.fixture
+async def settings_db(migrated_db: str, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
+    from pincer.config.runtime._registry import override_registry
+    from pincer.db import engine
+    from pincer.services.identity import IdentityService
+
+    monkeypatch.setattr(engine, "default_database_url", lambda: migrated_db)
+    await IdentityService(migrated_db).create_profile("alice")
+    with override_registry([_MailSettings]):
+        yield migrated_db
+
+
+def _mail_registry() -> tuple[ToolRegistry, list[object]]:
+    seen: list[object] = []
+
+    async def check(limit: int = 10, *, account: _Mailbox) -> str:
+        seen.append(account)
+        return f"{account.username}@{account.host}"
+
+    async def status(*, settings: _MailSettings, context: dict | None = None) -> str:
+        seen.append(settings)
+        return settings.host
+
+    registry = ToolRegistry()
+    registry.register("mail_check", "Check mail", check)
+    registry.register("mail_status", "Mail status", status)
+    return registry, seen
+
+
+def test_settings_parameters_stay_out_of_the_schema() -> None:
+    registry, _ = _mail_registry()
+    schemas = {s["name"]: s["input_schema"] for s in registry.get_schemas()}
+    assert set(schemas["mail_check"]["properties"]) == {"limit"}
+    assert schemas["mail_status"]["properties"] == {}
+
+
+async def test_a_settings_parameter_gets_the_callers_settings(settings_db: str) -> None:
+    from pincer.config.runtime import update
+
+    await update(_MailSettings, APP, {"host": "mail.example.com"}, url=settings_db)
+    await update(_MailSettings, USER, {"accounts.primary.username": "alice"}, user="alice", url=settings_db)
+    registry, seen = _mail_registry()
+
+    result = await registry.execute("mail_check", {"limit": 5}, context={"pincer_user_id": "alice"})
+    assert result == "alice@mail.example.com"
+    assert await registry.execute("mail_status", {}, context={"pincer_user_id": "alice"}) == "mail.example.com"
+    assert isinstance(seen[1], _MailSettings)
+
+
+async def test_incomplete_settings_answer_not_configured(settings_db: str) -> None:
+    registry, seen = _mail_registry()
+
+    result = await registry.execute("mail_check", {}, context={"pincer_user_id": "alice"})
+    assert result == "mail_check is not configured: missing host, username. Add them in Settings."
+    # No identity in the context: only the user-scope fields can be missing.
+    assert "missing host" in await registry.execute("mail_status", {})
+    assert seen == []
+
+
+async def test_injected_settings_override_a_sent_argument(settings_db: str) -> None:
+    from pincer.config.runtime import update
+
+    await update(_MailSettings, APP, {"host": "mail.example.com"}, url=settings_db)
+    await update(_MailSettings, USER, {"accounts.primary.username": "alice"}, user="alice", url=settings_db)
+    registry, seen = _mail_registry()
+    await registry.execute("mail_status", {"settings": "forged"}, context={"pincer_user_id": "alice"})
+    assert isinstance(seen[0], _MailSettings)
 
 
 def test_shell_blocked_commands() -> None:

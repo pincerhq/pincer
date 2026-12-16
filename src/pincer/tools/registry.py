@@ -7,6 +7,7 @@ The registry generates JSON schemas for the LLM and dispatches calls.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 from dataclasses import dataclass
@@ -18,10 +19,39 @@ from pincer.tools.approval import ApprovalPolicy
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
 
+    from pincer.config.runtime import RuntimeEntry
+
 logger = logging.getLogger(__name__)
 
 MAX_RESULT_CHARS = 8000
 """Longest tool result handed to the LLM; longer ones are cut by `cap_output`."""
+
+
+def _settings_parameters(fn: Callable[..., Any]) -> dict[str, type[RuntimeEntry]]:
+    from pincer.config.runtime import RuntimeEntry
+
+    try:
+        hints = get_type_hints(fn)
+    except Exception:  # an unresolvable annotation: no settings parameter can be told apart
+        return {}
+    return {
+        name: hint
+        for name, hint in hints.items()
+        if name != "return" and isinstance(hint, type) and issubclass(hint, RuntimeEntry)
+    }
+
+
+_cached_settings_parameters = functools.cache(_settings_parameters)
+
+
+def settings_parameters(fn: Callable[..., Any]) -> dict[str, type[RuntimeEntry]]:
+    """The handler's parameters typed as a runtime settings model (a
+    `RuntimeSettings` namespace or a collection's `RuntimeEntry`): the registry
+    injects them, so they are not in the tool's schema. Cached per handler."""
+    try:
+        return _cached_settings_parameters(fn)
+    except TypeError:  # an unhashable callable
+        return _settings_parameters(fn)
 
 
 def cap_output(text: str) -> str:
@@ -189,17 +219,38 @@ class ToolRegistry:
         if "context" in sig.parameters:
             arguments = {**arguments, "context": context or {}}
 
+        # A parameter typed as a runtime settings model gets that model,
+        # resolved for the calling identity; incomplete settings answer
+        # "not configured" without calling the handler.
+        if wanted := settings_parameters(tool.handler):
+            from pincer.config.runtime import RuntimeSettings, get, get_entry, missing
+
+            user = (context or {}).get("pincer_user_id")
+            injected: dict[str, Any] = {}
+            for param_name, model in wanted.items():
+                if issubclass(model, RuntimeSettings):
+                    needed = await missing(model, user)
+                    value: Any = await get(model, user)
+                else:
+                    value = await get_entry(model, user)
+                    needed = value.missing()
+                if needed:
+                    return f"{name} is not configured: missing {', '.join(needed)}. Add them in Settings."
+                injected[param_name] = value
+            arguments = {**arguments, **injected}
+
         return cap_output(await tool.handler(**arguments))
 
     def _schema_from_hints(self, fn: Callable[..., Any]) -> dict[str, Any]:
         """Auto-generate JSON Schema from function type hints."""
         hints = get_type_hints(fn)
         sig = inspect.signature(fn)
+        injected = settings_parameters(fn)
         properties: dict[str, Any] = {}
         required: list[str] = []
 
         for param_name, param in sig.parameters.items():
-            if param_name in ("self", "cls", "context"):
+            if param_name in ("self", "cls", "context") or param_name in injected:
                 continue
             if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 continue  # *args / **kwargs name no argument the caller could send
