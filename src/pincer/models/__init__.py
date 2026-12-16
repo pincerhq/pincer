@@ -14,6 +14,7 @@ from pincer.models import (
     onboarding,
     scheduler,
     sessions,
+    settings,
     telephony,
     voice,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "onboarding",
     "scheduler",
     "sessions",
+    "settings",
     "telephony",
     "voice",
 ]
