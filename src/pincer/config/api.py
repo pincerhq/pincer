@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import binascii
+
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
 
@@ -68,6 +71,13 @@ class APISettings(BaseModel):
         description="HS256 secret for dashboard session tokens (min 32 chars). "
         "Empty = a secret generated once into <data_dir>/jwt_secret.",
     )
+    settings_encryption_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Key that encrypts the secret runtime settings stored in pincer_settings: "
+        "32 random bytes, urlsafe base64 ("
+        "`python -c 'import os,base64;print(base64.urlsafe_b64encode(os.urandom(32)).decode())'`). "
+        "Empty = secret settings cannot be saved.",
+    )
     jwt_access_ttl_seconds: int = Field(default=1800, ge=60, description="Access token lifetime")
     jwt_refresh_ttl_seconds: int = Field(default=604800, ge=300, description="Refresh token lifetime")
     auth_max_failures: int = Field(
@@ -93,4 +103,19 @@ class APISettings(BaseModel):
         secret = value.get_secret_value()
         if secret and len(secret) < 32:
             raise ValueError("PINCER_JWT_SECRET must be at least 32 characters")
+        return value
+
+    @field_validator("settings_encryption_key")
+    @classmethod
+    def _settings_key_is_32_bytes(cls, value: SecretStr) -> SecretStr:
+        # Refused at startup rather than when the first secret setting is saved.
+        key = value.get_secret_value()
+        if not key:
+            return value
+        try:
+            raw = base64.urlsafe_b64decode(key.encode())
+        except (ValueError, binascii.Error) as e:
+            raise ValueError("PINCER_SETTINGS_ENCRYPTION_KEY must be urlsafe base64") from e
+        if len(raw) != 32:
+            raise ValueError("PINCER_SETTINGS_ENCRYPTION_KEY must decode to 32 bytes")
         return value

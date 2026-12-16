@@ -1,5 +1,7 @@
 """Tests for configuration system."""
 
+import base64
+import os
 from pathlib import Path
 
 import pytest
@@ -132,6 +134,24 @@ def test_a_short_jwt_secret_is_refused_at_startup(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("PINCER_JWT_SECRET", "too-short")
     with pytest.raises(ValueError, match="at least 32 characters"):
         Settings()  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("key", "error"),
+    [("not base64!", "urlsafe base64"), (base64.urlsafe_b64encode(b"x" * 16).decode(), "32 bytes")],
+)
+def test_a_bad_settings_encryption_key_is_refused_at_startup(
+    monkeypatch: pytest.MonkeyPatch, key: str, error: str
+) -> None:
+    monkeypatch.setenv("PINCER_SETTINGS_ENCRYPTION_KEY", key)
+    with pytest.raises(ValueError, match=error):
+        Settings()  # type: ignore[call-arg]
+
+
+def test_a_32_byte_settings_encryption_key_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = base64.urlsafe_b64encode(os.urandom(32)).decode()
+    monkeypatch.setenv("PINCER_SETTINGS_ENCRYPTION_KEY", key)
+    assert Settings().settings_encryption_key.get_secret_value() == key  # type: ignore[call-arg]
 
 
 # ── Domain class imports ──────────────────────────────────────────────────────
