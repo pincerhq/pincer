@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
+import sqlalchemy as sa
 from fastapi import Depends
 
 from pincer.config.runtime import APP, USER, RuntimeEntry, RuntimeSettings, Scope, SettingsError, _crypto, get_registry
@@ -25,6 +26,7 @@ from pincer.config.runtime._resolve import (
 )
 from pincer.db.engine import get_database_url
 from pincer.db.session import session_scope
+from pincer.models.settings import RuntimeSetting
 from pincer.repositories.audit import AuditLogRepository
 from pincer.repositories.settings import RuntimeSettingRepository
 from pincer.security.audit import AuditAction, AuditEntry
@@ -37,7 +39,6 @@ if TYPE_CHECKING:
     from sqlmodel.ext.asyncio.session import AsyncSession
 
     from pincer.config.runtime._registry import NamespaceSpec
-    from pincer.models.settings import RuntimeSetting
 
 
 class SettingsService(DatabaseService):
@@ -185,10 +186,11 @@ async def merge_identity_settings(session: AsyncSession, from_profile_id: str, t
     default entry first, then by id); the rest are deleted."""
     registry = get_registry()
     repo = RuntimeSettingRepository(session)
+    # Every namespace's lock before anything is read, in one order: a change
+    # that commits meanwhile is then either seen in full or waits for the merge.
+    for namespace in sorted(registry.by_namespace):
+        await repo.lock(namespace)
     rows = await repo.owned([from_profile_id, to_profile_id])
-    for namespace in sorted({ns.namespace for ns in registry.by_namespace.values()}):
-        if any(row.key.startswith(namespace + ".") for row in rows):
-            await repo.lock(namespace)
     kept = {registry.group_of(row.key) for row in rows if row.profile_id == to_profile_id}
     moving: dict[str, list[RuntimeSetting]] = {}
     for row in rows:
@@ -228,7 +230,10 @@ async def merge_identity_settings(session: AsyncSession, from_profile_id: str, t
 
 @dataclass(frozen=True)
 class StoredSettings:
-    """What `pincer doctor` checks of the stored rows."""
+    """What `pincer doctor` checks of the stored rows. `table` is False when
+    the database has no `pincer_settings` table yet (not migrated)."""
+
+    table: bool
 
     #: Keys no registered field claims and `RENAMED` does not cover.
     orphans: list[str]
@@ -244,11 +249,16 @@ def stored_settings(db_path: Path) -> StoredSettings | None:
     registry = get_registry()
 
     async def read(session: AsyncSession) -> StoredSettings:
+        def has_table(sync: Any) -> bool:
+            return bool(sa.inspect(sync.connection()).has_table(RuntimeSetting.__tablename__))
+
+        if not await session.run_sync(has_table):
+            return StoredSettings(False, [], [], 0)
         repo = RuntimeSettingRepository(session)
         keys = sorted(key for key in await repo.keys() if registry.lookup(key) is None)
         renamed = [key for key in keys if key in registry.renamed]
         orphans = [key for key in keys if key not in registry.renamed]
-        return StoredSettings(orphans, renamed, await repo.count_secrets())
+        return StoredSettings(True, orphans, renamed, await repo.count_secrets())
 
     return query_sync(db_path, read)
 

@@ -10,6 +10,7 @@ refuses a broken schema, which stops startup.
 from __future__ import annotations
 
 import json
+import os
 import types
 import typing
 from contextlib import contextmanager
@@ -209,9 +210,15 @@ def _alias_names(info: FieldInfo) -> tuple[str, ...]:
 
 
 def _read_env(names: Sequence[str]) -> tuple[bool, str | None, str | None]:
-    """(found, the name found, its raw value), env first then the `.env` files."""
+    """(found, the name found, its raw value): every name in the environment
+    first, then every name in the `.env` files, so an exported alias beats
+    the canonical name written in a file. Empty values count as unset."""
     from pincer.config.legacy_env import find_env_setting
 
+    exported = {key.upper(): value for key, value in os.environ.items() if value.strip()}
+    for name in names:
+        if (value := exported.get(name.upper())) is not None:
+            return True, name, value
     for name in names:
         if (hit := find_env_setting(name)) is not None:
             return True, name, hit.value

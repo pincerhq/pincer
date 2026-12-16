@@ -2836,6 +2836,52 @@ def test_a_failed_sqlite_0038_rolls_back_whole_and_can_be_retried(
     assert columns() != before
 
 
+@pytest.mark.parametrize(
+    ("step", "start", "target"), [("create_index", "0039", "0040"), ("drop_index", "0040", "0039")], ids=["up", "down"]
+)
+def test_a_failed_sqlite_0040_rolls_back_whole_and_can_be_retried(
+    migration_url, tmp_path, monkeypatch, step, start, target
+):
+    """0040 adds `is_admin`, the table and two indexes: a failure on the second
+    index must leave none of it behind, either way, so the retry runs clean."""
+    if not migration_url.startswith("sqlite"):
+        pytest.skip("Postgres DDL is transactional")
+    from alembic import op
+
+    cfg = _config(migration_url, tmp_path)
+    command.upgrade(cfg, start)
+    move = command.upgrade if target > start else command.downgrade
+
+    def state() -> tuple[set[str], set[str]]:
+        with _connect(migration_url) as conn:
+            profiles = {row[1] for row in conn.execute(sa.text("PRAGMA table_info(pincer_identity_profiles)"))}
+            names = {
+                row[0] for row in conn.execute(sa.text("SELECT name FROM sqlite_master WHERE name LIKE '%settings%'"))
+            }
+            return profiles, names
+
+    before = state()
+    real, calls = getattr(op, step), 0
+
+    def fail_second(*args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("fails part-way")
+        real(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(op, step, fail_second)
+        with pytest.raises(RuntimeError, match="part-way"):
+            move(cfg, target)
+    assert state() == before
+
+    move(cfg, target)
+    after = state()
+    assert ("is_admin" in after[0]) == (target == "0040")
+    assert ("pincer_settings" in after[1]) == (target == "0040")
+
+
 def test_0034_downgrade_drops_and_logs_photos_whose_session_is_gone(migration_url, tmp_path, caplog):
     if not migration_url.startswith("sqlite"):
         pytest.skip("Postgres enforces the CASCADE: no such photo can exist")

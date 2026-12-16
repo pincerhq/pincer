@@ -2799,3 +2799,19 @@ def test_runtime_settings_skip_without_the_table(tmp_path):
     cfg = SimpleNamespace(db_path=path, settings_encryption_key=SecretStr(""))
     result = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)._check_runtime_settings(cfg)
     assert result.status == CheckStatus.SKIPPED
+
+
+@pytest.mark.parametrize("error", ["OperationalError", "ProgrammingError"])
+def test_runtime_settings_warn_when_the_stored_rows_cannot_be_read(tmp_path, monkeypatch, error):
+    """A locked or unreachable database is not "no table yet": it warns."""
+    from sqlalchemy import exc
+
+    import pincer.services.settings as service
+
+    def fail(_path):
+        raise getattr(exc, error)("SELECT", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(service, "stored_settings", fail)
+    result = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)._check_runtime_settings(_settings_db(tmp_path))
+    assert result.status == CheckStatus.WARNING
+    assert error in result.message

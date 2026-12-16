@@ -829,7 +829,7 @@ class SecurityDoctor:
         still registered (or awaits its `RENAMED` migration), and stored
         secrets have the key that opens them."""
         settings = self._cfg(cfg)
-        from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
+        from sqlalchemy.exc import SQLAlchemyError
 
         from pincer.config.runtime import SettingsSchemaError, get_registry
         from pincer.services.settings import stored_settings
@@ -843,12 +843,12 @@ class SecurityDoctor:
             return result(CheckStatus.CRITICAL, f"Runtime settings schema is broken: {e}")
         try:
             stored = stored_settings(Path(settings.db_path))
-        except (OperationalError, ProgrammingError):
-            return result(CheckStatus.SKIPPED, "No pincer_settings table yet", "pincer db upgrade")
-        except SQLAlchemyError as e:
+        except SQLAlchemyError as e:  # locked, unreachable, access denied…: not "nothing to check"
             return result(CheckStatus.WARNING, f"Could not read the stored settings: {type(e).__name__}")
         if stored is None:
             return result(CheckStatus.SKIPPED, "No database yet")
+        if not stored.table:
+            return result(CheckStatus.SKIPPED, "No pincer_settings table yet", "pincer db upgrade")
 
         def listed(keys: list[str]) -> str:
             return ", ".join(keys[:10]) + (f" (+{len(keys) - 10} more)" if len(keys) > 10 else "")

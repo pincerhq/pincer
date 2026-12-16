@@ -26,7 +26,7 @@ user row       (only if the field allows the user scope)
 ```
 
 - **An env var sets a default, it does not lock the field.** An app row overrides it. When an operator changes an env var and sees no effect, check the field's source: the API's `GET` shows where each value came from (`default`, `env`, `app`, `user`).
-- **Env vars are read once, at startup.** The name is `PINCER_` followed by the namespace and the field, joined with `__`. For example, `smtp_host` in `tools.email` is `PINCER_TOOLS__EMAIL__SMTP_HOST`. A model can keep old names as aliases.
+- **Env vars are read once, at startup.** The name is `PINCER_` followed by the namespace and the field, joined with `__`. For example, `smtp_host` in `tools.email` is `PINCER_TOOLS__EMAIL__SMTP_HOST`. A model can keep old names as aliases. Any of the names exported in the environment beats all of them in a `.env` file.
 - **A user-only field has no env var.** So no env var can give every user the same credentials.
 - Resetting a field deletes its row, and the next layer down applies again.
 
@@ -226,16 +226,17 @@ Mixing fields would produce, for example, a mailbox with one identity's username
 
 A moving entry joins the target's collection only while the entries the target sees stay within `max_entries`. The collection's default entry goes first, then the rest by id. Entries that don't fit are deleted.
 
-Changes to one namespace run one at a time: a change, or a merge, holds a write lock on the namespace until its transaction ends. On Postgres that is an advisory lock; on SQLite it is the database write lock. When an identity is pruned (`PINCER_IDENTITY_MANAGEMENT=sync`), its settings go with it.
+Changes to one namespace run one at a time: a change holds a write lock on its namespace until its transaction ends, and a merge takes the lock of every namespace before it reads any rows. On Postgres that is an advisory lock; on SQLite it is the database write lock. When an identity is pruned (`PINCER_IDENTITY_MANAGEMENT=sync`), its settings go with it.
 
 ---
 
 ## `pincer doctor`
 
-The `runtime_settings` check is **critical** when the schema does not build. It **warns** in three cases:
+The `runtime_settings` check is **critical** when the schema does not build. It **warns** in three cases about the stored rows:
 
 - **Renamed keys:** stored keys listed in `RENAMED` whose data migration has not run yet. These rows are ignored until it runs.
 - **Unregistered keys:** stored keys that no registered field claims anymore. These rows are ignored when reading. A renamed field needs a `RENAMED` entry; rows of a removed field can be deleted.
 
-It is skipped when the database has no `pincer_settings` table yet.
 - **Missing key:** secret rows are stored but `PINCER_SETTINGS_ENCRYPTION_KEY` is not set.
+
+It also warns when the stored rows cannot be read, for example when the database is locked or unreachable. It is skipped only when the database, or its `pincer_settings` table, does not exist yet.

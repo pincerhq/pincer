@@ -21,6 +21,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
+from pincer.db.migration_helpers import hold_transaction
 from pincer.db.types import JsonbDocument, Uuid7
 
 revision = "0040"
@@ -38,6 +39,9 @@ _MILLISECONDS = sa.Text().with_variant(postgresql.TIMESTAMP(timezone=True, preci
 
 
 def upgrade() -> None:
+    # One transaction on SQLite too, DDL included: a failure part-way leaves
+    # nothing behind, so the retry at the next startup can run it again.
+    hold_transaction(op.get_bind())
     with op.batch_alter_table(PROFILES) as batch:
         batch.add_column(sa.Column("is_admin", sa.Boolean(), server_default=sa.text("FALSE"), nullable=False))
 
@@ -75,6 +79,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    hold_transaction(op.get_bind())
     op.drop_index("uq_settings_user_key", table_name=SETTINGS)
     op.drop_index("uq_settings_app_key", table_name=SETTINGS)
     op.drop_table(SETTINGS)

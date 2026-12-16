@@ -159,6 +159,28 @@ def test_env_names_and_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (spec.env_set, spec.env_value) == (True, "legacy.example.com")
 
 
+def test_an_exported_alias_beats_the_canonical_name_in_a_dotenv_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from pincer.config.main import Settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(Settings.model_config, "env_file", (".env",))  # conftest turns dotenv off
+    (tmp_path / ".env").write_text("PINCER_TOOLS__ALIASED__HOST=from-file.example.com\n")
+    monkeypatch.delenv("PINCER_TOOLS__ALIASED__HOST", raising=False)
+    monkeypatch.setenv("PINCER_OLD_DEMO_HOST", "exported.example.com")
+
+    class Aliased(RuntimeSettings, namespace="tools.aliased", scopes={APP}):
+        host: str = Field(default="", validation_alias=AliasChoices("host", "PINCER_OLD_DEMO_HOST"))
+
+    spec = build_registry([Aliased]).by_key["tools.aliased.host"]
+    assert (spec.env_set, spec.env_value) == (True, "exported.example.com")
+
+    monkeypatch.delenv("PINCER_OLD_DEMO_HOST")
+    spec = build_registry([Aliased]).by_key["tools.aliased.host"]
+    assert spec.env_value == "from-file.example.com"
+
+
 def test_the_shipped_registry_builds() -> None:
     get_registry()
 
