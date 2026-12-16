@@ -598,6 +598,18 @@ def test_set_profile_fields_and_phones(tmp_path: Path) -> None:
     assert _query(tmp_path, lambda s: s.user_for_confirmed_phone("+4915100000001")) is None
 
 
+def test_set_and_unset_admin(tmp_path: Path) -> None:
+    _run("create", "alice", "--no-password", "--channel", "telegram:1")
+    assert _query(tmp_path, lambda s: s.profile("alice"))["is_admin"] is False
+
+    assert _run("set", "alice", "--admin").exit_code == 0
+    assert _query(tmp_path, lambda s: s.profile("alice"))["is_admin"] is True
+    assert "active, admin" in _run("list").output
+
+    assert _run("set", "alice", "--no-admin").exit_code == 0
+    assert _query(tmp_path, lambda s: s.profile("alice"))["is_admin"] is False
+
+
 def test_deactivate_blocks_sign_in_and_activate_restores_it(tmp_path: Path) -> None:
     import asyncio
 

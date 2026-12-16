@@ -32,6 +32,7 @@ from pincer.api.ops import router as ops_router
 from pincer.api.public_demo import router as public_demo_router
 from pincer.api.rate_limits import APIRateLimits, enforce_rate_limits
 from pincer.api.schedules import router as schedules_router
+from pincer.api.settings import router as settings_router
 from pincer.api.skills import router as skills_router
 from pincer.api.storage import router as storage_router
 from pincer.api.telephony import router as telephony_router
@@ -305,6 +306,7 @@ def create_app() -> FastAPI:
     app.include_router(conversations_router)
     app.include_router(identity_router)
     app.include_router(schedules_router)
+    app.include_router(settings_router)
     app.include_router(skills_router)
     app.include_router(storage_router)
     app.include_router(integrations_router)

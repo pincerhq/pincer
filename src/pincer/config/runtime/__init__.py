@@ -33,7 +33,16 @@ from pincer.config.runtime._model import (
     UserOnly,
 )
 from pincer.config.runtime._registry import get_registry
-from pincer.config.runtime._resolve import explain, get, get_entry, missing, namespace_named, schema, update
+from pincer.config.runtime._resolve import (
+    explain,
+    flatten,
+    get,
+    get_entry,
+    missing,
+    namespace_named,
+    schema,
+    update,
+)
 
 __all__ = [
     "APP",
@@ -49,6 +58,7 @@ __all__ = [
     "UserOnly",
     "check_registry",
     "explain",
+    "flatten",
     "get",
     "get_entry",
     "missing",

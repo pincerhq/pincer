@@ -111,6 +111,7 @@ def _with_channels(
         "created_at": profile.created_at,
         "active": bool(profile.active),
         "source": profile.source,
+        "is_admin": bool(profile.is_admin),
         "channels": [
             {"channel": channel, "channel_user_id": channel_user_id, "linked_at": linked_at}
             for channel, channel_user_id, linked_at in links

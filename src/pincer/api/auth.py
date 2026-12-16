@@ -35,6 +35,7 @@ from pincer.services.auth import (
     InvalidTokenError,
     TokenPair,
 )
+from pincer.services.identity import IdentityServiceDep
 
 if TYPE_CHECKING:
     from starlette.requests import HTTPConnection
@@ -144,6 +145,18 @@ def require_interactive(identity: CurrentIdentity) -> AuthIdentity:
 
 
 InteractiveIdentity = Annotated[AuthIdentity, Depends(require_interactive)]
+
+
+async def require_admin(identity: CurrentIdentity, identities: IdentityServiceDep) -> AuthIdentity:
+    """Only an active identity marked admin (`pincer identity set <name> --admin`)
+    may do this: read or change the app-level settings."""
+    profile = await identities.profile(identity.pincer_user_id)
+    if profile is None or not profile.get("active") or not profile.get("is_admin"):
+        raise HTTPException(status_code=403, detail="This action requires an admin identity")
+    return identity
+
+
+AdminIdentity = Annotated[AuthIdentity, Depends(require_admin)]
 
 
 def guards(connection: HTTPConnection) -> tuple[AuthGuard, AuthGuard]:

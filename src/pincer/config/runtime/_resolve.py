@@ -222,6 +222,27 @@ async def missing(
 # ── update ───────────────────────────────────────────────────────────
 
 
+def flatten(model: type[RuntimeSettings], nested: dict[str, Any]) -> dict[str, Any]:
+    """A nested change, as the API sends it, as the keys `update` takes:
+    `{"accounts": {"primary": {"username": "x"}}}` → `{"accounts.primary.username": "x"}`.
+    An entry set to `None` resets each of its fields."""
+    ns = _namespace(get_registry(), model)
+    flat: dict[str, Any] = {}
+    for name, value in nested.items():
+        coll = ns.collections.get(name)
+        if coll is None or not isinstance(value, dict):
+            flat[name] = value
+            continue
+        for entry_id, fields in value.items():
+            if fields is None:
+                flat.update({f"{name}.{entry_id}.{field}": None for field in coll.fields})
+            elif isinstance(fields, dict):
+                flat.update({f"{name}.{entry_id}.{field}": v for field, v in fields.items()})
+            else:
+                flat[f"{name}.{entry_id}"] = fields
+    return flat
+
+
 def _field_for(ns: NamespaceSpec, rel: str) -> tuple[FieldSpec | None, str]:
     """(the field a relative key names, or None) and why not, if None."""
     if rel in ns.fields:
