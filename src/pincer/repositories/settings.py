@@ -6,9 +6,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import func, or_, update
+import sqlalchemy as sa
+from sqlalchemy import delete, func, or_, update
 from sqlmodel import col, select
 
+from pincer.db.dialect import dialect_of
 from pincer.db.ids import new_id
 from pincer.models.identity import IdentityProfile, profile_id_of
 from pincer.models.settings import RuntimeSetting
@@ -46,6 +48,34 @@ class RuntimeSettingRepository(BaseRepository[RuntimeSetting, str]):
         elif user is not None:
             owner = or_(owner, col(RuntimeSetting.profile_id) == profile_id_of(user))
         return list((await self.session.exec(select(RuntimeSetting).where(_in_namespace(namespace), owner))).all())
+
+    async def lock(self, namespace: str) -> None:
+        """Hold the namespace's write lock until the transaction ends, before
+        anything is read: concurrent changes to one namespace run one after
+        the other, so a first row is never inserted twice and an entry limit
+        is never checked against rows another change is writing. Postgres: a
+        transaction advisory lock per namespace. SQLite: a no-op write, which
+        takes the database write lock (SQLite has no finer lock)."""
+        if dialect_of(self.session) == "postgresql":
+            await self.session.exec(select(func.pg_advisory_xact_lock(func.hashtext(f"pincer_settings:{namespace}"))))
+        else:
+            await self.session.exec(update(RuntimeSetting).where(sa.false()).values(key=RuntimeSetting.key))
+
+    async def in_namespace(self, namespace: str) -> list[RuntimeSetting]:
+        """Every row of a namespace: the app's and every identity's."""
+        return list((await self.session.exec(select(RuntimeSetting).where(_in_namespace(namespace)))).all())
+
+    async def app_rows(self) -> list[RuntimeSetting]:
+        query = select(RuntimeSetting).where(col(RuntimeSetting.profile_id).is_(None))
+        return list((await self.session.exec(query)).all())
+
+    async def delete_orphaned(self) -> int:
+        """Drop identity rows whose profile is gone (SQLite has no cascade)."""
+        stmt = delete(RuntimeSetting).where(
+            col(RuntimeSetting.profile_id).is_not(None),
+            col(RuntimeSetting.profile_id).notin_(select(col(IdentityProfile.id))),
+        )
+        return int((await self.session.exec(stmt)).rowcount)
 
     def stage(self, existing: RuntimeSetting | None, *, profile_id: str | None, key: str) -> RuntimeSetting:
         """The row to write a key's value into: the existing one, or a new one

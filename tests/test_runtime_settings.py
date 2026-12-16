@@ -430,3 +430,119 @@ async def test_a_renamed_key_keeps_its_values_and_secrets(url: str) -> None:
         bob = await SettingsService(url).get(DemoV2, "bob")
         assert (bob.api_token.get_secret_value(), bob.greeting) == ("bob-token", "hi")
     assert "tools.demo.token" not in {row.key for row in await _rows(url)}
+
+
+# ── review follow-ups (PR #502) ──────────────────────────────────────
+
+
+async def test_concurrent_first_saves_both_land(url: str) -> None:
+    import asyncio
+
+    service = SettingsService(url)
+    await asyncio.gather(
+        service.update(Demo, USER, {"greeting": "one"}, user="alice"),
+        service.update(Demo, USER, {"greeting": "two"}, user="alice"),
+        service.update(Demo, APP, {"greeting": "app"}),
+        service.update(Demo, APP, {"greeting": "app 2"}),
+    )
+    assert (await service.get(Demo, "alice")).greeting in {"one", "two"}
+    assert len(await _rows(url)) == 2
+
+
+async def test_concurrent_entry_adds_respect_the_limit(url: str) -> None:
+    import asyncio
+
+    service = SettingsService(url)
+    results = await asyncio.gather(
+        service.update(Demo, USER, {"accounts.primary.username": "a"}, user="alice"),
+        service.update(Demo, USER, {"accounts.work.username": "a"}, user="alice"),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(result, SettingsError) for result in results) == 1
+    assert len((await service.get(Demo, "alice")).accounts) == 1
+
+
+async def test_an_app_entry_is_refused_when_a_user_would_see_too_many(url: str) -> None:
+    service = SettingsService(url)
+    await service.update(Demo, USER, {"shared.b.label": "mine"}, user="alice")
+    with pytest.raises(SettingsError):
+        await service.update(Demo, APP, {"shared.a.label": "from the app"})
+    # bob has no entry of his own, but alice would see two: still refused.
+    assert (await service.get(Demo, "bob")).shared == {}
+
+
+async def test_a_view_over_the_limit_can_still_be_edited(url: str) -> None:
+    service = SettingsService(url)
+    await service.update(Demo, USER, {"shared.b.label": "mine"}, user="alice")
+    async with session_scope(url) as session:  # an app entry that predates the check
+        session.add(RuntimeSetting(key="tools.demo.shared.a.label", value="app", updated_at=datetime.now(UTC)))
+    await service.update(Demo, USER, {"greeting": "still saves", "shared.b.label": "renamed"}, user="alice")
+    alice = await service.get(Demo, "alice")
+    assert (alice.greeting, alice.shared["b"].label) == ("still saves", "renamed")
+
+
+def test_schema_uses_field_names_and_inlines_nested_definitions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from enum import StrEnum
+
+    from pydantic import AliasChoices
+
+    class Colour(StrEnum):
+        RED = "red"
+        BLUE = "blue"
+
+    class Styled(RuntimeSettings, namespace="tools.styled", scopes={APP}):
+        host: str = Field(default="", validation_alias=AliasChoices("host", "PINCER_OLD_STYLED_HOST"))
+        palette: list[Colour] = Field(default_factory=list)
+        accent: Colour | None = None
+
+    with override_registry([Styled]):
+        styled = schema(APP)["properties"]["tools"]["properties"]["styled"]["properties"]
+    assert set(styled) == {"host", "palette", "accent"}
+    assert styled["host"]["x-pincer-env"] == ["PINCER_TOOLS__STYLED__HOST", "PINCER_OLD_STYLED_HOST"]
+    assert "$ref" not in json.dumps(styled)
+    assert styled["palette"]["items"]["enum"] == ["red", "blue"]
+
+
+async def test_an_entry_reset_leaves_fields_outside_the_scope(url: str) -> None:
+    from pincer.config.runtime import flatten
+
+    class Mailbox(RuntimeEntry, scopes={USER}):
+        server: Annotated[str, AppOnly] = ""
+        username: str = ""
+
+    class Flat(RuntimeSettings, namespace="tools.flat", scopes={APP}):
+        accounts: Annotated[dict[str, Mailbox], Collection(ids={"primary"}, max_entries=1)] = {}
+
+    with override_registry([Flat]):
+        assert flatten(Flat, {"accounts": {"primary": None}}, USER) == {"accounts.primary.username": None}
+        assert flatten(Flat, {"accounts": {"primary": None}}, APP) == {"accounts.primary.server": None}
+        service = SettingsService(url)
+        await service.update(Flat, APP, {"accounts.primary.server": "mail.example.com"})
+        await service.update(Flat, USER, {"accounts.primary.username": "alice"}, user="alice")
+        await service.update(Flat, USER, flatten(Flat, {"accounts": {"primary": None}}, USER), user="alice")
+        assert (await service.get(Flat, "alice")).accounts["primary"].username == ""
+
+
+async def test_a_merge_keeps_entries_within_the_limit(url: str) -> None:
+    service = SettingsService(url)
+    await service.update(Demo, USER, {"accounts.primary.username": "alice"}, user="alice")
+    await service.update(Demo, USER, {"accounts.work.username": "bob"}, user="bob")
+
+    await IdentityService(url).rename_identity("alice", "bob")
+
+    bob = await service.get(Demo, "bob")
+    assert set(bob.accounts) == {"work"}  # the target's own entry; alice's would make two
+    assert len(await _rows(url)) == 1
+
+
+async def test_pruned_identities_lose_their_settings(url: str) -> None:
+    identities = IdentityService(url)
+    await identities.create_identity("usr_gone", channel="telegram", channel_user_id="99")
+    await SettingsService(url).update(Demo, USER, {"greeting": "bye"}, user="usr_gone")
+    await SettingsService(url).update(Demo, USER, {"greeting": "stay"}, user="alice")
+
+    await identities.prune(keep=())
+
+    assert await identities.profile("usr_gone") is None
+    assert [row.key for row in await _rows(url)] == ["tools.demo.greeting"]
+    assert (await SettingsService(url).get(Demo, "alice")).greeting == "stay"

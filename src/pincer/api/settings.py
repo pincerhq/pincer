@@ -46,7 +46,7 @@ async def _patch(
     actor: str,
 ) -> dict[str, Any]:
     try:
-        await settings.update(model, scope, runtime.flatten(model, body), user=user, actor=actor)
+        await settings.update(model, scope, runtime.flatten(model, body, scope), user=user, actor=actor)
     except SettingsError as e:
         raise HTTPException(status_code=422, detail={"message": str(e), "errors": e.errors}) from e
     return await settings.view(model, user)

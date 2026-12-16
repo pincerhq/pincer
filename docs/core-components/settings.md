@@ -77,7 +77,7 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
 - **Completeness is separate from validity.** Saving checks each value but never refuses a partial setup: a user can save a username before the server is set. `missing()` returns the fields still needed before the namespace can be used. A namespace's missing list is its own `missing()` plus the `missing()` of each collection entry that exists, as `<collection>.<id>.<field>`. Whether an entry must exist at all is the namespace's own rule. A tool that needs one entry takes the entry model, and the entry says what it lacks.
 - **Collections.** A `dict[str, SomeEntry]` field marked `Collection(ids=..., max_entries=..., default=...)` holds keyed entries, stored as `<namespace>.<field>.<id>.<entry field>`.
   - Only the listed ids are allowed.
-  - At most `max_entries` entries may exist at once.
+  - At most `max_entries` entries may exist at once, counted on what each identity sees: its own entries plus the app's. A change that would add entries beyond that is refused. An app change counts every identity's view. A view that is already over the limit can still be edited.
   - `default` is the entry a tool gets.
   - An entry field with no value of its own falls back to the namespace-level field of the same name.
   - Lists of plain values (such as folder names) are one JSON value in one row. Only lists of records become collections.
@@ -193,7 +193,7 @@ The parameter is not part of the tool's schema, so the model cannot pass it. Tes
 **`PATCH`** sends only the changed fields, nested the same way: `{"accounts": {"primary": {"username": "alice"}}}`.
 
 - `null` resets a field.
-- Setting an entry to `null` resets the whole entry.
+- Setting an entry to `null` resets every field of the entry the caller may set. Fields outside the caller's scope (an app-level server, for example) stay inherited.
 - Errors:
   - an unknown namespace returns **404**;
   - an unknown field, a field outside the caller's scope, an entry id that is not allowed, or an invalid value returns **422**, with the reason for each field, and nothing is saved.
@@ -223,6 +223,10 @@ When an identity is merged into another (`rename_identity` onto a name that alre
 - otherwise the merged identity's rows move to the target.
 
 Mixing fields would produce, for example, a mailbox with one identity's username and the other's password. Secrets move as they are, since their seal is bound to the row, not to its owner.
+
+A moving entry joins the target's collection only while the entries the target sees stay within `max_entries`. The collection's default entry goes first, then the rest by id. Entries that don't fit are deleted.
+
+Changes to one namespace run one at a time: a change, or a merge, holds a write lock on the namespace until its transaction ends. On Postgres that is an advisory lock; on SQLite it is the database write lock. When an identity is pruned (`PINCER_IDENTITY_MANAGEMENT=sync`), its settings go with it.
 
 ---
 

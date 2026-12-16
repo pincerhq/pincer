@@ -26,6 +26,7 @@ from pincer.repositories.identity import (
 )
 from pincer.repositories.onboarding import OnboardingRepository
 from pincer.repositories.sessions import SessionRepository
+from pincer.repositories.settings import RuntimeSettingRepository
 from pincer.services.base import DatabaseService
 from pincer.services.onboarding import forget_user
 from pincer.services.sessions import forget_identity
@@ -548,6 +549,7 @@ class IdentityService(DatabaseService):
             # After the profiles: a phone does not keep its identity alive, and
             # on SQLite nothing cascades to the numbers of a deleted profile.
             await IdentityPhoneRepository(session).delete_orphaned()
+            await RuntimeSettingRepository(session).delete_orphaned()
         return removed, orphaned
 
     async def prune_config_phones(self, keep: Iterable[str], *, owners: Iterable[str] | None = None) -> int:

@@ -198,10 +198,11 @@ def _shown(spec: FieldSpec, value: Any) -> Any:
 # ── changes ──────────────────────────────────────────────────────────
 
 
-def flatten(model: type[RuntimeSettings], nested: dict[str, Any]) -> dict[str, Any]:
+def flatten(model: type[RuntimeSettings], nested: dict[str, Any], scope: Scope) -> dict[str, Any]:
     """A nested change, as the API sends it, as the keys `update` takes:
     `{"accounts": {"primary": {"username": "x"}}}` → `{"accounts.primary.username": "x"}`.
-    An entry set to `None` resets each of its fields."""
+    An entry set to `None` resets each of its fields `scope` may set; the
+    others are inherited, not the caller's to reset."""
     ns = namespace_spec(model)
     flat: dict[str, Any] = {}
     for name, value in nested.items():
@@ -211,7 +212,9 @@ def flatten(model: type[RuntimeSettings], nested: dict[str, Any]) -> dict[str, A
             continue
         for entry_id, fields in value.items():
             if fields is None:
-                flat.update({f"{name}.{entry_id}.{field}": None for field in coll.fields})
+                flat.update(
+                    {f"{name}.{entry_id}.{field}": None for field, spec in coll.fields.items() if scope in spec.scopes}
+                )
             elif isinstance(fields, dict):
                 flat.update({f"{name}.{entry_id}.{field}": v for field, v in fields.items()})
             else:
@@ -262,26 +265,41 @@ def plan_changes(ns: NamespaceSpec, scope: Scope, changes: dict[str, Any]) -> di
 def check_entry_limits(
     ns: NamespaceSpec, layers: Layers, scope: Scope, planned: dict[str, tuple[FieldSpec, Any]]
 ) -> None:
-    """Refuse a change after which the view (`layers`, both layers for an
-    identity) would see more entries than a collection allows."""
+    """Refuse a change after which a view (`layers`: the app's alone, or an
+    identity's over the app's) would see more entries than a collection
+    allows. Only a change that adds entries is refused: a view already over
+    the limit (an app entry added after a user's) can still be edited."""
     written = set(layers.layer(scope))
     for key, (_, value) in planned.items():
         (written.discard if value is None else written.add)(key)
-    keys: dict[Scope, Iterable[str]] = {APP: layers.app.keys(), USER: layers.user.keys(), scope: written}
+    before: dict[Scope, Iterable[str]] = {APP: layers.app.keys(), USER: layers.user.keys()}
+    after: dict[Scope, Iterable[str]] = {**before, scope: written}
     for name, coll in ns.collections.items():
-        if len(entry_ids(coll, keys)) > coll.collection.max_entries:
-            limit = coll.collection.max_entries
+        limit = coll.collection.max_entries
+        seen, will_see = entry_ids(coll, before), entry_ids(coll, after)
+        if len(will_see) > limit and not will_see <= seen:
             raise SettingsError(f"{ns.namespace}.{name}: at most {limit} entries", {name: f"at most {limit} entries"})
 
 
 # ── schema ───────────────────────────────────────────────────────────
 
 
-def _inline(prop: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
-    ref = prop.get("$ref")
+def _inline(node: Any, defs: dict[str, Any], seen: frozenset[str] = frozenset()) -> Any:
+    """`node` with every `$ref` into `defs` replaced by its definition, at any
+    depth (`items`, `anyOf`, nested models), since the returned field schemas
+    carry no `$defs`. A recursive model keeps its reference at the repeat."""
+    if isinstance(node, list):
+        return [_inline(item, defs, seen) for item in node]
+    if not isinstance(node, dict):
+        return node
+    ref = node.get("$ref")
     if isinstance(ref, str) and ref.startswith("#/$defs/"):
-        return {**defs.get(ref.removeprefix("#/$defs/"), {}), **{k: v for k, v in prop.items() if k != "$ref"}}
-    return prop
+        name = ref.removeprefix("#/$defs/")
+        if name in seen or name not in defs:
+            return {k: v for k, v in node.items() if k != "$ref"} | {"type": "object"}
+        rest = {k: v for k, v in node.items() if k != "$ref"}
+        return {**_inline(defs[name], defs, seen | {name}), **_inline(rest, defs, seen)}
+    return {k: _inline(v, defs, seen) for k, v in node.items()}
 
 
 def _field_schema(spec: FieldSpec, scope: Scope, defs: dict[str, Any], props: dict[str, Any]) -> dict[str, Any]:
@@ -298,7 +316,8 @@ def _field_schema(spec: FieldSpec, scope: Scope, defs: dict[str, Any], props: di
 
 
 def _model_schema(owner: type[RuntimeEntry], specs: dict[str, FieldSpec], scope: Scope) -> dict[str, Any]:
-    full = owner.model_json_schema()
+    # By field name: the API and the stored keys use field names, not env aliases.
+    full = owner.model_json_schema(by_alias=False)
     defs, props = full.get("$defs", {}), full.get("properties", {})
     out: dict[str, Any] = {"type": "object", "title": full.get("title", owner.__name__), "properties": {}}
     if description := full.get("description"):

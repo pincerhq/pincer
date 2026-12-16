@@ -162,16 +162,21 @@ class Registry:
                     return coll.fields[found[1]]
         return None
 
+    def entry_of(self, key: str) -> tuple[CollectionSpec, str] | None:
+        """The collection and entry id a stored key belongs to, if it is an
+        allowed entry's field."""
+        for ns in self.by_namespace.values():
+            for coll in ns.collections.values():
+                if (found := coll.split(key)) is not None:
+                    return coll, found[0]
+        return None
+
     def group_of(self, key: str) -> str:
         """What a stored key moves with on an identity merge: its collection
         entry (`tools.email.accounts.primary`), else its namespace, else itself."""
-        for ns in self.by_namespace.values():
-            if key.startswith(ns.namespace + "."):
-                for coll in ns.collections.values():
-                    if (found := coll.split(key)) is not None:
-                        return coll.prefix + found[0]
-                return ns.namespace
-        return key
+        if (entry := self.entry_of(key)) is not None:
+            return entry[0].prefix + entry[1]
+        return next((ns.namespace for ns in self.by_namespace.values() if key.startswith(ns.namespace + ".")), key)
 
     def key_lines(self) -> list[str]:
         """Every registered key with its env var names, one per line, sorted:

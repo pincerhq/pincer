@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from sqlmodel.ext.asyncio.session import AsyncSession
 
     from pincer.config.runtime._registry import NamespaceSpec
+    from pincer.models.settings import RuntimeSetting
 
 
 class SettingsService(DatabaseService):
@@ -116,8 +117,10 @@ class SettingsService(DatabaseService):
                 profile_id = await repo.profile_id(user)
                 if profile_id is None:
                     raise SettingsError(f"unknown identity {user!r}")
+            await repo.lock(ns.namespace)
+            for view in await _views(repo, ns, profile_id):
+                check_entry_limits(ns, view, scope, planned)
             layers = Layers.of(await repo.rows(ns.namespace, profile_id=profile_id))
-            check_entry_limits(ns, layers, scope, planned)
 
             existing = layers.layer(scope)
             prefix = len(ns.namespace) + 1
@@ -145,6 +148,17 @@ class SettingsService(DatabaseService):
         return list(audited)
 
 
+async def _views(repo: RuntimeSettingRepository, ns: NamespaceSpec, profile_id: str | None) -> list[Layers]:
+    """The views a change to one scope can alter: one identity's for a user
+    change; for an app change, the app's own and every identity's over it."""
+    if profile_id is not None:
+        return [Layers.of(await repo.rows(ns.namespace, profile_id=profile_id))]
+    rows = await repo.in_namespace(ns.namespace)
+    app = [row for row in rows if row.profile_id is None]
+    owners = {row.profile_id for row in rows if row.profile_id is not None}
+    return [Layers.of(app)] + [Layers.of([*app, *(r for r in rows if r.profile_id == pid)]) for pid in sorted(owners)]
+
+
 async def _audit(
     session: AsyncSession, ns: NamespaceSpec, scope: Scope, user: str | None, actor: str | None, changes: dict[str, Any]
 ) -> None:
@@ -162,17 +176,54 @@ async def _audit(
 async def merge_identity_settings(session: AsyncSession, from_profile_id: str, to_profile_id: str) -> None:
     """On an identity merge, inside its transaction: move one identity's
     settings to another per namespace or collection entry, never per field.
+
     Where the target has any row in a group it keeps its own and the moving
     identity's rows there are deleted; elsewhere they move. Mixing fields
     would make, say, a mailbox of one identity's username and the other's
-    password."""
+    password. A moving entry joins the target's collection only while the
+    entries the target sees stay within `max_entries` (the collection's
+    default entry first, then by id); the rest are deleted."""
     registry = get_registry()
     repo = RuntimeSettingRepository(session)
     rows = await repo.owned([from_profile_id, to_profile_id])
+    for namespace in sorted({ns.namespace for ns in registry.by_namespace.values()}):
+        if any(row.key.startswith(namespace + ".") for row in rows):
+            await repo.lock(namespace)
     kept = {registry.group_of(row.key) for row in rows if row.profile_id == to_profile_id}
-    moving = [row for row in rows if row.profile_id == from_profile_id]
-    await repo.remove([row for row in moving if registry.group_of(row.key) in kept])
-    await repo.move([row.id for row in moving if registry.group_of(row.key) not in kept], to_profile_id)
+    moving: dict[str, list[RuntimeSetting]] = {}
+    for row in rows:
+        if row.profile_id == from_profile_id:
+            moving.setdefault(registry.group_of(row.key), []).append(row)
+
+    # The entries the target sees today, per collection: its own and the app's.
+    seen: dict[str, set[str]] = {}
+    for row in [*rows, *await repo.app_rows()]:
+        if row.profile_id != from_profile_id and (entry := registry.entry_of(row.key)) is not None:
+            coll, entry_id = entry
+            if (USER if row.profile_id else APP) in coll.fields[row.key.rsplit(".", 1)[1]].scopes:
+                seen.setdefault(coll.prefix, set()).add(entry_id)
+
+    def order(group: str) -> tuple[int, str]:
+        entry = registry.entry_of(moving[group][0].key)
+        return (0 if entry is not None and entry[1] == entry[0].collection.default else 1, group)
+
+    drop: list[RuntimeSetting] = []
+    move: list[str] = []
+    for group in sorted(moving, key=order):
+        group_rows = moving[group]
+        entry = registry.entry_of(group_rows[0].key)
+        if (
+            group in kept
+            or entry is not None
+            and len(seen.setdefault(entry[0].prefix, set()) | {entry[1]}) > (entry[0].collection.max_entries)
+        ):
+            drop += group_rows
+        else:
+            if entry is not None:
+                seen[entry[0].prefix].add(entry[1])
+            move += [row.id for row in group_rows]
+    await repo.remove(drop)
+    await repo.move(move, to_profile_id)
 
 
 @dataclass(frozen=True)
