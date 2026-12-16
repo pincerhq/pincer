@@ -37,8 +37,8 @@ def test_run_all_returns_report(doctor_env):
     # + 1 LLM pricing (issue #357) + 1 history compaction (issue #357)
     # + 1 WhatsApp session store + 1 telemetry config
     # + 1 LLM endpoints + 1 LLM features switched off (issue #358) + 1 API rate limits + 1 cache backend (issue #404)
-    # + 1 storage encryption (issue #421)
-    assert len(report.checks) == 78
+    # + 1 storage encryption (issue #421) + 1 runtime settings (issue #500)
+    assert len(report.checks) == 79
 
     assert 0 <= report.score <= 100
 
@@ -2735,3 +2735,42 @@ def test_api_rate_limits_warns_when_off_in_production(tmp_path):
     cfg = _backend_cfg()
     cfg.rate_api_disabled, cfg.environment = True, "Production"
     assert SecurityDoctor(config_dir=tmp_path)._check_api_rate_limits(cfg).status == CheckStatus.WARNING
+
+
+# ── runtime settings (issue #500) ────────────────────────────────────
+
+
+def _settings_db(tmp_path, *rows: tuple[str, str | None, str | None]):
+    import sqlite3
+    import uuid
+
+    from pincer.db.engine import ensure_schema_current
+
+    path = tmp_path / "pincer.db"
+    ensure_schema_current(path)
+    with sqlite3.connect(path) as conn:
+        for key, value, secret in rows:
+            conn.execute(
+                "INSERT INTO pincer_settings (id, key, value, secret) VALUES (?, ?, ?, ?)",
+                (str(uuid.uuid4()), key, value, secret),
+            )
+    return SimpleNamespace(db_path=path, settings_encryption_key=SecretStr(""))
+
+
+def test_runtime_settings_pass_without_stored_rows(tmp_path):
+    result = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)._check_runtime_settings(_settings_db(tmp_path))
+    assert result.status == CheckStatus.PASS
+
+
+def test_runtime_settings_warn_on_unregistered_keys(tmp_path):
+    cfg = _settings_db(tmp_path, ("tools.gone.host", '"x"', None))
+    result = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)._check_runtime_settings(cfg)
+    assert result.status == CheckStatus.WARNING
+    assert "tools.gone.host" in result.message
+
+
+def test_runtime_settings_warn_on_secrets_without_the_key(tmp_path):
+    cfg = _settings_db(tmp_path, ("tools.gone.password", None, "sealed"))
+    result = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)._check_runtime_settings(cfg)
+    assert result.status == CheckStatus.WARNING
+    assert "PINCER_SETTINGS_ENCRYPTION_KEY" in result.message

@@ -47,6 +47,8 @@ from pincer.config.runtime._resolve import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from sqlmodel.ext.asyncio.session import AsyncSession
 
 __all__ = [
@@ -70,6 +72,7 @@ __all__ = [
     "missing",
     "namespace_named",
     "schema",
+    "stored_settings",
     "update",
 ]
 
@@ -87,3 +90,22 @@ async def merge_identities(session: AsyncSession, from_profile_id: str, to_profi
     from pincer.config.runtime._store import merge
 
     await merge(session, from_profile_id, to_profile_id, get_registry())
+
+
+def stored_settings(db_path: Path) -> tuple[list[str], int] | None:
+    """For `pincer doctor`: (stored keys no registered field claims, number of
+    secret rows). None when there is no database yet."""
+    from sqlalchemy import func
+    from sqlmodel import col, select
+
+    from pincer.config.runtime._store import orphan_keys
+    from pincer.models.settings import RuntimeSetting
+    from pincer.services.base import query_sync
+
+    registry = get_registry()
+
+    async def read(session: AsyncSession) -> tuple[list[str], int]:
+        sealed = select(func.count()).select_from(RuntimeSetting).where(col(RuntimeSetting.secret).is_not(None))
+        return await orphan_keys(session, registry), int((await session.exec(sealed)).one())
+
+    return query_sync(db_path, read)

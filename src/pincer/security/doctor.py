@@ -238,6 +238,7 @@ class SecurityDoctor:
         report.checks.append(self._check_skill_sandbox_enabled(settings))
         report.checks.append(self._check_tool_approval_mode(settings))
         report.checks.append(self._check_schedule_action_types(settings))
+        report.checks.append(self._check_runtime_settings(settings))
         # Google Workspace (1 check, issue #297)
         report.checks.append(self._check_google_workspace(settings))
         # LLM effort, thinking and endpoints (issue #345, #358)
@@ -821,6 +822,47 @@ class SecurityDoctor:
             status=CheckStatus.PASS,
             message="No removed voice tool approval variables set",
             category="voice",
+        )
+
+    def _check_runtime_settings(self, cfg: Settings | None = None) -> CheckResult:
+        """Issue #500: the runtime settings schema builds, every stored key is
+        still registered, and stored secrets have the key that opens them."""
+        settings = self._cfg(cfg)
+        from pincer.config.runtime import SettingsSchemaError, check_registry, stored_settings
+
+        name = "runtime_settings"
+        try:
+            check_registry()
+        except SettingsSchemaError as e:
+            return CheckResult(
+                name, CheckStatus.CRITICAL, f"Runtime settings schema is broken: {e}", category="runtime"
+            )
+        try:
+            found = stored_settings(Path(settings.db_path))
+        except Exception:
+            found = None  # no database or no settings table yet
+        orphans, secrets = found or ([], 0)
+        if secrets and not settings.settings_encryption_key.get_secret_value():
+            return CheckResult(
+                name,
+                CheckStatus.WARNING,
+                f"{secrets} secret setting(s) are stored but PINCER_SETTINGS_ENCRYPTION_KEY is not set: "
+                "they cannot be read",
+                fix_hint="Set PINCER_SETTINGS_ENCRYPTION_KEY to the key they were saved with",
+                category="runtime",
+            )
+        if orphans:
+            shown = ", ".join(orphans[:10]) + (f" (+{len(orphans) - 10} more)" if len(orphans) > 10 else "")
+            return CheckResult(
+                name,
+                CheckStatus.WARNING,
+                f"Stored settings no longer registered (ignored): {shown}",
+                fix_hint="A renamed field needs a RENAMED entry and a data migration; "
+                "a removed one can be deleted from pincer_settings",
+                category="runtime",
+            )
+        return CheckResult(
+            name, CheckStatus.PASS, "Runtime settings: every stored key is registered", category="runtime"
         )
 
     def _check_voice_registered_phones(self, cfg: Settings | None = None) -> CheckResult:
