@@ -163,6 +163,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings_relaxed()
+    # A broken runtime settings schema stops the app here, not on the first request.
+    from pincer.config.runtime import check_registry
+
+    check_registry()
     app = FastAPI(
         title="Pincer API",
         version="0.8.0",

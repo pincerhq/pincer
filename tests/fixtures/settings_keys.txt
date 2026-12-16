@@ -1,0 +1,4 @@
+# Every registered runtime settings key, with its env var names: the settings
+# contract with operators, the API and stored rows. Generated from
+# `get_registry().key_lines()`; tests/test_runtime_settings_registry.py fails
+# when it differs. Changing a key needs a RENAMED entry and a data migration.

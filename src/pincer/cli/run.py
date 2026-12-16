@@ -93,6 +93,7 @@ async def run(
 
     _refuse_legacy_identity_map()
     _refuse_legacy_cache_settings()
+    _refuse_broken_runtime_settings()
     telemetry_provider = _telemetry_provider_or_exit(settings)
 
     if detach:
@@ -266,6 +267,21 @@ def _refuse_legacy_cache_settings() -> None:
     for message in messages:
         console.print(Text("Configuration error:", style="red"), Text(message), soft_wrap=True)
     raise typer.Exit(1)
+
+
+def _refuse_broken_runtime_settings() -> None:
+    """Stop when the runtime settings schema in code is broken (a namespace
+    claimed twice, an env var claimed by two fields, an invalid env value…),
+    rather than on the first request that resolves a setting."""
+    from pincer.config.runtime import SettingsSchemaError, check_registry
+
+    try:
+        check_registry()
+    except SettingsSchemaError as e:
+        from rich.text import Text
+
+        console.print(Text("Configuration error:", style="red"), Text(str(e)), soft_wrap=True)
+        raise typer.Exit(1) from e
 
 
 def _telemetry_provider_or_exit(settings: Settings) -> Provider | None:
