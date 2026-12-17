@@ -202,8 +202,9 @@ identity only: `create` refuses an email that already belongs to another.
 
 **Delivering credentials.** A new password or API key (`create`,
 `set-password`, `api-key`) is emailed with the username to the identity's
-email: through SMTP when `PINCER_EMAIL_SMTP_HOST`, `PINCER_EMAIL_USERNAME` and
-`PINCER_EMAIL_PASSWORD` are set, otherwise through Gmail when the Google
+email: through SMTP when the instance's own sender, `system.mail`, has a host,
+username and password (set in the app settings, or by `PINCER_EMAIL_SMTP_HOST`,
+`PINCER_EMAIL_USERNAME` and `PINCER_EMAIL_PASSWORD`), otherwise through Gmail when the Google
 Workspace integration is connected. A failed SMTP send does not retry over
 Gmail; if only some of the three are set, the CLI names the missing ones and
 does not use SMTP. When the identity has no email, no mail is configured, or

@@ -340,7 +340,6 @@ def _pincer_config_vars(settings: Settings) -> dict[str, str]:
     """Build an explicit PINCER_* → value mapping from a Settings instance."""
     from pydantic import SecretStr
 
-    from pincer.config.channels import ChannelSettings
     from pincer.config.tools import ToolSettings
 
     def _str(v: object) -> str:
@@ -356,9 +355,8 @@ def _pincer_config_vars(settings: Settings) -> dict[str, str]:
     for field_name in ToolSettings.model_fields:
         if field_name.startswith("shell_"):
             result[f"PINCER_{field_name.upper()}"] = _str(getattr(settings, field_name))
-    for field_name in ChannelSettings.model_fields:
-        if field_name.startswith("email_"):
-            result[f"PINCER_{field_name.upper()}"] = _str(getattr(settings, field_name))
+    # No PINCER_EMAIL_*: those set the instance's own sender (`system.mail`),
+    # which nothing but Pincer's transactional mail may use.
 
     from pincer.config.mcp import MCPSettings
 

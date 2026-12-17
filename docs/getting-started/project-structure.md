@@ -60,12 +60,13 @@
 - Looks up all channels registered for a given `pincer_user_id`
 - Used by scheduler, triggers, and briefing system
 
-### Email Tools (`tools/builtin/email_tool.py`)
+### Email Tools (`tools/builtin/email_tools/`)
 - `email_check` — Check inbox for unread emails (IMAP)
 - `email_send` — Send emails (SMTP)
 - `email_search` — Search emails by query
+- Each identity's own mailbox (`tools.email`, `settings.py`), injected per call; the company server is inherited from the admin's settings
 - Gmail App Password support (required since Google disabled plain passwords)
-- Credential validation before connection attempts
+- `tools/builtin/email_tool.py` only re-exports the package for older imports
 
 ### Google Calendar
 - Calendar is part of the Google Workspace integration (`integrations/google/tools_calendar.py`):
@@ -295,7 +296,10 @@ pincer/
 │   │   ├── sandbox.py              # Tool sandboxing (stub)
 │   │   └── builtin/
 │   │       ├── browser.py          # Playwright-based web browsing
-│   │       ├── email_tool.py       # IMAP/SMTP (check/send/search)
+│   │       ├── email_tools/        # IMAP/SMTP on each identity's own mailbox
+│   │       │   ├── settings.py     # EmailSettings, EmailAccount (tools.email): schema only
+│   │       │   └── tools.py        # the tools and their helpers
+│   │       ├── email_tool.py       # shim: re-exports email_tools
 │   │       ├── files.py            # File read/write/list
 │   │       ├── python_exec.py      # Python code execution
 │   │       ├── shell.py            # Shell command execution
@@ -344,7 +348,8 @@ pincer/
     ├── conftest.py                 # Shared fixtures
     ├── test_agent.py               # Agent core tests
     ├── test_config.py              # Configuration tests
-    ├── test_email_tool.py          # Email tool tests
+    ├── test_email_tools.py         # Email tool tests
+    ├── test_email_tools_settings.py # A mailbox per identity
     ├── test_identity.py            # Cross-channel identity tests
     ├── test_integration.py         # Integration tests
     ├── test_llm.py                 # LLM provider tests
@@ -394,7 +399,8 @@ pincer/
 | `memory/store.py` | SQLite memory store with FTS5 full-text search |
 | `tools/registry.py` | Tool registration, auto-schema from type hints, execution dispatch |
 | `tools/builtin/browser.py` | Playwright-based web browsing |
-| `tools/builtin/email_tool.py` | IMAP/SMTP — check/send/search with credential validation |
+| `tools/builtin/email_tools/` | IMAP/SMTP — check/send/search on the calling identity's own mailbox (`settings.py`: `tools.email`) |
+| `services/mail/` | Pincer's own mail: `send_smtp`, and the instance's sender `system.mail` (`settings.py`) for credentials and alerts |
 | `tools/builtin/files.py` | File read, write, list operations |
 | `tools/builtin/python_exec.py` | Sandboxed Python code execution |
 | `tools/builtin/shell.py` | Shell command execution |
@@ -522,8 +528,8 @@ enables random failover.
 
 | Variable | Purpose |
 |----------|---------|
-| `PINCER_EMAIL_USERNAME` | Gmail address |
-| `PINCER_EMAIL_PASSWORD` | Gmail App Password (not regular password) |
+| `PINCER_EMAIL_SMTP_HOST`, `PINCER_EMAIL_USERNAME`, `PINCER_EMAIL_PASSWORD` | The instance's own sender (`system.mail`), for identity credentials and alert emails; not used by the email tools |
+| `PINCER_EMAIL_IMAP_HOST`, `PINCER_EMAIL_IMAP_PORT` | The default IMAP server of every identity's mailbox (`tools.email`); each identity adds its own credentials in Settings |
 | `PINCER_IDENTITY_MANAGEMENT` | How the `[identity]` section of `pincer.toml` is applied at start: `update` (default; adds and updates, never removes), `sync` (also removes config identities the TOML no longer lists), `clionly` (ignored; `pincer identity …` only). See [Identities](../reference/cli.md#identities). The old `PINCER_IDENTITY_MAP` is no longer read and stops `pincer run` while set |
 | `PINCER_MEMORY_BACKEND` | Memory storage engine: `sqlite` (default, local DB) or `mcp` (external MCP server) |
 | `PINCER_MEMORY_MCP_SERVER` | MCP server name when `PINCER_MEMORY_BACKEND=mcp` (default: `sqlite-vec-memory`) |

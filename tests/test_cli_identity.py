@@ -21,6 +21,7 @@ from pincer.services.auth import build_auth_service
 from pincer.services.identity import IdentityService
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 runner = CliRunner()
@@ -29,7 +30,7 @@ PASSWORD = "correct horse battery"
 
 
 @pytest.fixture(autouse=True)
-def _scratch_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def _scratch_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rebuild_runtime_registry: Callable[[], None]):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PINCER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("PINCER_JWT_SECRET", "j" * 48)
@@ -43,6 +44,9 @@ def _scratch_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     for var in map(mail.smtp_env, mail.SMTP_FIELDS):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(mail, "outgoing_mail", lambda settings: None)
+    # `system.mail` reads its env vars when the registry is built: rebuild it
+    # without the developer's.
+    rebuild_runtime_registry()
     get_settings_relaxed.cache_clear()
     yield
     get_settings_relaxed.cache_clear()

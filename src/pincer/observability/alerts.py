@@ -398,14 +398,17 @@ async def _send(settings: Settings | Any, text: str, severity: Severity) -> None
     email = str(getattr(settings, "ops_alert_email", "") or "")
     if email:
         try:
-            from pincer.tools.builtin.email_tool import email_send
+            # The instance's own sender, never an identity's mailbox.
+            from pincer.services.mail import send_smtp, smtp_missing, system_mail
 
-            subject = f"[Pincer {severity}] {text.splitlines()[0].strip('*🚨⚠️✅ ')}"
-            result = await email_send(to=email, subject=subject, body=text)
-            if not str(result).lower().startswith("error"):
+            system = await system_mail()
+            if missing := smtp_missing(system):
+                logger.error("Ops alert email fallback skipped: system mail is not configured (%s)", ", ".join(missing))
+            else:
+                subject = f"[Pincer {severity}] {text.splitlines()[0].strip('*🚨⚠️✅ ')}"
+                await send_smtp(email, subject, text, account=system)
                 logger.info("Ops alert delivered by email fallback to %s", email)
                 return
-            logger.error("Ops alert email fallback rejected: %s", result)
         except Exception:
             logger.exception("Ops alert email fallback to %s failed", email)
 

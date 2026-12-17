@@ -1,7 +1,10 @@
-"""Outgoing mail outside the agent loop: SMTP from the env, else Gmail.
+"""Outgoing mail: SMTP through a given account, and the instance's own mail.
 
-The `email_send` tool sends through `send_smtp`; `pincer identity` asks
-`outgoing_mail` for whichever way to send is configured.
+`send_smtp` sends through any SMTP account: an identity's mailbox (the
+`email_send` tool) or the instance's sender, `system.mail`. Pincer's own
+transactional mail (identity credentials, ops alerts) goes through
+`system.mail` only: `system_mail()` reads it, and `outgoing_mail` turns it
+into a way to send, falling back to the Google Workspace integration's Gmail.
 """
 
 from __future__ import annotations
@@ -13,21 +16,33 @@ import logging
 from dataclasses import dataclass
 from email.message import EmailMessage
 from functools import partial
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
-from pydantic import SecretStr
-
+from pincer.services.mail.settings import SystemMailSettings
 from pincer.tools.attachments import Attachment, attachment_part
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from pincer.config import Settings
+    from pydantic import SecretStr
 
 logger = logging.getLogger(__name__)
 
-# The settings SMTP sending needs; each is set by its env variable (smtp_env).
-SMTP_FIELDS = ("email_smtp_host", "email_username", "email_password")
+
+class SmtpAccount(Protocol):
+    """What SMTP sending needs: `EmailAccount` and `SystemMailSettings` both have it."""
+
+    @property
+    def smtp_host(self) -> str: ...
+    @property
+    def smtp_port(self) -> int: ...
+    @property
+    def username(self) -> str: ...
+    @property
+    def password(self) -> SecretStr: ...
+    @property
+    def from_addr(self) -> str: ...
+
 
 # For messages sent as bytes. aiosmtplib only negotiates 8BITMIME (and downgrades
 # to 7bit when the server lacks it) for a message object; raw bytes go straight to
@@ -50,20 +65,39 @@ class MailTransport:
 
 
 def smtp_env(field: str) -> str:
-    """The env variable that sets a settings field, e.g. PINCER_EMAIL_SMTP_HOST."""
-    from pincer.config import Settings
+    """The env variable an operator knows for a `system.mail` field: its old
+    `PINCER_EMAIL_*` alias (e.g. PINCER_EMAIL_SMTP_HOST), else the canonical
+    `PINCER_SYSTEM__MAIL__*` name. Both set the field."""
+    from pincer.config.runtime import get_registry
 
-    return f"{Settings.model_config.get('env_prefix', '')}{field}".upper()
+    canonical, *aliases = get_registry().by_key[f"{SystemMailSettings.settings_namespace}.{field}"].env_names
+    return next((name for name in aliases if name.startswith("PINCER_EMAIL_")), canonical)
 
 
-def smtp_missing(settings: Settings) -> list[str]:
-    """The SMTP env variables that are not set; empty when SMTP is configured."""
-    missing = []
-    for field in SMTP_FIELDS:
-        value = getattr(settings, field)
-        if not (value.get_secret_value() if isinstance(value, SecretStr) else value):
-            missing.append(smtp_env(field))
-    return missing
+def smtp_missing(system: SystemMailSettings) -> list[str]:
+    """The env variables of the `system.mail` fields that are unset; empty when SMTP is configured."""
+    return [smtp_env(field) for field in system.missing()]
+
+
+async def system_mail(url: str | None = None) -> SystemMailSettings:
+    """The instance's sender, resolved from the app settings and the env.
+
+    When the database cannot be read, the env values alone: mail that says
+    something is wrong (an ops alert) must not depend on the database being up.
+    """
+    from pincer.services.settings import SettingsService
+
+    try:
+        return await SettingsService(url).get(SystemMailSettings)
+    except Exception:
+        logger.warning("Could not read the system.mail app settings; using the env values only", exc_info=True)
+        return _system_mail_from_env()
+
+
+def _system_mail_from_env() -> SystemMailSettings:
+    from pincer.config.runtime.resolve import Layers, Resolved, namespace_spec
+
+    return Resolved(namespace_spec(SystemMailSettings), Layers.of([])).model()  # type: ignore[return-value]
 
 
 def single_address(value: str) -> str | None:
@@ -109,9 +143,19 @@ async def send_smtp(
     cc: str = "",
     files: list[Attachment] | None = None,
     *,
-    settings: Settings,
+    account: SmtpAccount,
 ) -> None:
-    """Send one email through the SMTP server `settings` configures.
+    """Send one email through `account`'s SMTP server.
+
+    Args:
+        to: The recipients, as a To header value.
+        subject: The subject.
+        body: The plain-text body.
+        cc: The Cc recipients, as a Cc header value; empty for none.
+        files: Attachments, already loaded.
+        account: The SMTP server and login: an identity's `EmailAccount`, or
+            `SystemMailSettings` for Pincer's own mail. It sends as
+            `from_addr`, else `username`.
 
     Raises:
         Exception: Whatever aiosmtplib raises when the send fails.
@@ -119,14 +163,14 @@ async def send_smtp(
     import aiosmtplib
 
     files = files or []
-    from_ = settings.email_from or settings.email_username
-    port = settings.email_smtp_port
+    from_ = account.from_addr or account.username
+    port = account.smtp_port
     connect = partial(
         aiosmtplib.send,
-        hostname=settings.email_smtp_host,
+        hostname=account.smtp_host,
         port=port,
-        username=settings.email_username,
-        password=settings.email_password.get_secret_value(),
+        username=account.username,
+        password=account.password.get_secret_value(),
         # 465 is implicit TLS and 587 requires STARTTLS; on any other port
         # (25, 2525, …) upgrade whenever the server offers it — an explicit
         # False would make aiosmtplib never upgrade, sending in clear text.
@@ -161,8 +205,8 @@ def _gmail() -> MailTransport | None:
     return MailTransport("Gmail", partial(google__send_message, factory))
 
 
-def outgoing_mail(settings: Settings) -> MailTransport | None:
-    """SMTP when the env configures it, else the Google Workspace integration's Gmail, else None."""
-    if not smtp_missing(settings):
-        return MailTransport("SMTP", partial(send_smtp, settings=settings))
+def outgoing_mail(system: SystemMailSettings) -> MailTransport | None:
+    """SMTP when `system.mail` is complete, else the Google Workspace integration's Gmail, else None."""
+    if not system.missing():
+        return MailTransport("SMTP", partial(send_smtp, account=system))
     return _gmail()

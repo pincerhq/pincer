@@ -152,6 +152,18 @@ def _reset_shared_google_factory() -> Iterator[None]:
     reset_shared_factory()
 
 
+@pytest.fixture
+def rebuild_runtime_registry() -> Iterator[Callable[[], None]]:
+    """The runtime settings registry reads its env vars once, when it is built.
+    Call the returned function after changing them to build it again; the
+    registry is rebuilt after the test too, so no env of a test leaks out."""
+    from pincer.config.runtime import registry
+
+    registry._built.cache_clear()
+    yield registry._built.cache_clear
+    registry._built.cache_clear()
+
+
 @pytest.fixture(autouse=True)
 def _reset_skill_service() -> Iterator[None]:
     """The SkillService is a per-process singleton built from the first settings

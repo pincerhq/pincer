@@ -26,9 +26,21 @@ def _scratch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     for var in map(mail.smtp_env, mail.SMTP_FIELDS):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(delivery, "console", Console(width=200, height=50))
+    # No database here: `system.mail` comes from the env alone, read when the
+    # registry is built, the way it would be on a fresh install.
+    monkeypatch.setattr(mail, "system_mail", _system_mail_from_env)
     get_settings_relaxed.cache_clear()
     yield
     get_settings_relaxed.cache_clear()
+
+
+async def _system_mail_from_env(url: str | None = None) -> mail.SystemMailSettings:
+    """`system.mail` from the env each test set, with no database."""
+    from pincer.config.runtime.registry import override_registry
+    from pincer.services.mail.mail import _system_mail_from_env as from_env
+
+    with override_registry([mail.SystemMailSettings]):
+        return from_env()
 
 
 def _answer(monkeypatch: pytest.MonkeyPatch, answer: bool, kind: delivery.SecretKind) -> list[str]:
@@ -91,7 +103,10 @@ async def test_partly_configured_smtp_is_named_and_skipped(
     assert (
         "SMTP is only partly configured, so it is not used: PINCER_EMAIL_USERNAME, PINCER_EMAIL_PASSWORD unset" in out
     )
-    assert "No mail is configured (PINCER_EMAIL_SMTP_HOST, PINCER_EMAIL_USERNAME, PINCER_EMAIL_PASSWORD" in out
+    assert (
+        "No mail is configured (system.mail in the app settings, "
+        "PINCER_EMAIL_SMTP_HOST, PINCER_EMAIL_USERNAME, PINCER_EMAIL_PASSWORD" in out
+    )
     assert "pincer identity api-key tamias --force" in err
 
 

@@ -420,8 +420,9 @@ pincer identity api-key alice
 pincer identity create widget --api-key
 ```
 
-A new password or API key goes to the identity's email through SMTP
-(`PINCER_EMAIL_SMTP_HOST` / `PINCER_EMAIL_USERNAME` / `PINCER_EMAIL_PASSWORD`),
+A new password or API key goes to the identity's email through SMTP from the
+instance's own sender, `system.mail` (the app settings, or
+`PINCER_EMAIL_SMTP_HOST` / `PINCER_EMAIL_USERNAME` / `PINCER_EMAIL_PASSWORD`),
 or through Gmail when SMTP is not configured and the Google Workspace
 integration is connected. Without an email, mail, or a successful send, the CLI
 asks whether to show the username and secret in the console (a password you

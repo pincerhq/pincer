@@ -83,11 +83,11 @@ class EventTriggerManager:
         await self.ensure_table()
         self._running = True
 
-        settings = get_settings()
-        if settings.email_imap_host and settings.email_username:
-            self._tasks.append(
-                asyncio.create_task(self._email_loop(), name="trigger-email"),
-            )
+        # Always started: each pass checks whether the owner has a mailbox
+        # (see _check_new_emails), so one added later is picked up.
+        self._tasks.append(
+            asyncio.create_task(self._email_loop(), name="trigger-email"),
+        )
 
         self._tasks.append(
             asyncio.create_task(self._calendar_loop(), name="trigger-calendar"),
@@ -128,14 +128,18 @@ class EventTriggerManager:
             await asyncio.sleep(120)
 
     async def _check_new_emails(self) -> None:
-        from pincer.tools.builtin.email_tool import email_check
+        from pincer.tools.builtin.email_tools.tools import account_for, email_check
 
-        settings = get_settings()
-        user_id = settings.default_user_id
+        user_id = get_settings().default_user_id
         if not user_id:
             return
 
-        result = await email_check(limit=10)
+        # The trigger owner's own mailbox; nothing to check while it is incomplete.
+        account = await account_for(user_id, get_database_url(Path(self._db_path)))
+        if account is None:
+            return
+
+        result = await email_check(limit=10, account=account)
         if not isinstance(result, str) or "Error" in result or "No unread" in result:
             return
 

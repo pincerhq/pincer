@@ -113,11 +113,15 @@ def init() -> None:
 
     # Step 5: Optional Integrations
     console.print("\n[bold]Step 5: Optional Integrations[/bold]")
-    if Confirm.ask("Configure email?", default=False):
+    # The email tools use each identity's own mailbox, added in Settings; here
+    # only the company server they inherit and Pincer's own sender are set.
+    if Confirm.ask("Set the mail server for the email tools (each user adds their own mailbox later)?", default=False):
         env_lines.append(f"PINCER_EMAIL_IMAP_HOST={Prompt.ask('IMAP host', default='imap.gmail.com')}")
+        env_lines.append(f"PINCER_TOOLS__EMAIL__SMTP_HOST={Prompt.ask('SMTP host', default='smtp.gmail.com')}")
+    if Confirm.ask("Configure Pincer's own sender (for login credentials and alert emails)?", default=False):
         env_lines.append(f"PINCER_EMAIL_SMTP_HOST={Prompt.ask('SMTP host', default='smtp.gmail.com')}")
-        env_lines.append(f"PINCER_EMAIL_USERNAME={Prompt.ask('Email username')}")
-        env_lines.append(f"PINCER_EMAIL_PASSWORD={Prompt.ask('Email password', password=True)}")
+        env_lines.append(f"PINCER_EMAIL_USERNAME={Prompt.ask('Sender username')}")
+        env_lines.append(f"PINCER_EMAIL_PASSWORD={Prompt.ask('Sender password', password=True)}")
 
     if Confirm.ask("Add OpenWeatherMap key?", default=False):
         key = Prompt.ask("OpenWeatherMap API key", password=True)

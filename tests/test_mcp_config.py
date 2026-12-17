@@ -136,13 +136,6 @@ def _make_settings(**overrides: object) -> SimpleNamespace:
         shell_enabled=True,
         shell_timeout=30,
         shell_require_approval=True,
-        email_imap_host="",
-        email_imap_port=993,
-        email_smtp_host="",
-        email_smtp_port=587,
-        email_username="",
-        email_password=SecretStr(""),
-        email_from="",
         # MCPSettings fields — needed for PINCER_* interpolation vars
         newsapi_key=SecretStr(""),
         openweathermap_api_key=SecretStr(""),
@@ -157,7 +150,6 @@ def test_pincer_config_vars_data_dir() -> None:
 
 
 def test_pincer_config_vars_all_fields() -> None:
-    from pincer.config.channels import ChannelSettings
     from pincer.config.tools import ToolSettings
 
     settings = _make_settings(
@@ -167,10 +159,6 @@ def test_pincer_config_vars_all_fields() -> None:
         shell_enabled=False,
         shell_timeout=60,
         shell_require_approval=False,
-        email_imap_host="imap.example.com",
-        email_smtp_host="smtp.example.com",
-        email_username="user@example.com",
-        email_password=SecretStr("s3cr3t"),
     )
     result = _pincer_config_vars(settings)
     assert result["PINCER_DATA_DIR"] == "/tmp/data"
@@ -178,14 +166,11 @@ def test_pincer_config_vars_all_fields() -> None:
     assert result["PINCER_TIMEZONE"] == "UTC"
     assert result["PINCER_SHELL_ENABLED"] == "False"
     assert result["PINCER_SHELL_TIMEOUT"] == "60"
-    assert result["PINCER_EMAIL_IMAP_HOST"] == "imap.example.com"
-    assert result["PINCER_EMAIL_PASSWORD"] == "s3cr3t"
-    # All shell_* and email_* fields must be present (mirrors model_fields)
+    # The system mailbox is never handed to MCP servers.
+    assert not [name for name in result if name.startswith("PINCER_EMAIL_")]
+    # All shell_* fields must be present (mirrors model_fields)
     for field_name in ToolSettings.model_fields:
         if field_name.startswith("shell_"):
-            assert f"PINCER_{field_name.upper()}" in result
-    for field_name in ChannelSettings.model_fields:
-        if field_name.startswith("email_"):
             assert f"PINCER_{field_name.upper()}" in result
     # MCP credential vars Pincer's own tools also consume directly are present
     # for ${} interpolation in server env dicts

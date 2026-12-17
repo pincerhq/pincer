@@ -6,8 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from pydantic import SecretStr
 
 from pincer.scheduler.triggers import EventTriggerManager
+from pincer.services.settings import SettingsService
+from pincer.tools.builtin.email_tools import EmailAccount
 
 
 @pytest_asyncio.fixture
@@ -94,34 +97,26 @@ class TestStartStop:
         router = AsyncMock()
         mgr = EventTriggerManager(db_path=db, router=router)
 
-        fake_settings = MagicMock()
-        fake_settings.email_imap_host = ""
-        fake_settings.email_username = ""
-        fake_settings.default_user_id = "u1"
-
-        with patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings):
-            await mgr.start()
-            assert mgr._running is True
-            assert len(mgr._tasks) == 1  # only calendar loop (no email config)
-            await mgr.stop()
+        await mgr.start()
+        assert mgr._running is True
+        # The email loop always runs: each pass checks the owner's mailbox.
+        assert {t.get_name() for t in mgr._tasks} == {"trigger-email", "trigger-calendar"}
+        await mgr.stop()
 
         assert mgr._running is False
         assert len(mgr._tasks) == 0
 
-    async def test_start_with_email_creates_two_tasks(self, tmp_path):
-        db = tmp_path / "s2.db"
-        router = AsyncMock()
-        mgr = EventTriggerManager(db_path=db, router=router)
 
-        fake_settings = MagicMock()
-        fake_settings.email_imap_host = "imap.example.com"
-        fake_settings.email_username = "user@example.com"
-        fake_settings.default_user_id = "u1"
+_MAILBOX = EmailAccount(
+    imap_host="imap.example.com", smtp_host="smtp.example.com", username="u1@example.com", password=SecretStr("pw")
+)
 
-        with patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings):
-            await mgr.start()
-            assert len(mgr._tasks) == 2
-            await mgr.stop()
+
+@pytest.fixture
+def owner_mailbox():
+    """The trigger owner has a complete `primary` mailbox."""
+    with patch.object(SettingsService, "get_entry", AsyncMock(return_value=_MAILBOX)) as get_entry:
+        yield get_entry
 
 
 @pytest.mark.asyncio
@@ -134,43 +129,69 @@ class TestCheckNewEmails:
             await trigger_mgr._check_new_emails()
         trigger_mgr._router.send_to_user.assert_not_awaited()
 
-    async def test_error_result_skipped(self, trigger_mgr):
+    async def test_an_owner_without_a_mailbox_is_not_checked(self, trigger_mgr):
+        fake_settings = MagicMock()
+        fake_settings.default_user_id = "u1"  # no profile, so no mailbox
+
+        check = AsyncMock(return_value="- UID: 101 Subject: Hello")
+        with (
+            patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", check),
+        ):
+            await trigger_mgr._check_new_emails()
+        check.assert_not_awaited()
+        trigger_mgr._router.send_to_user.assert_not_awaited()
+
+    async def test_the_owners_mailbox_is_checked(self, trigger_mgr, owner_mailbox):
+        fake_settings = MagicMock()
+        fake_settings.default_user_id = "u1"
+
+        check = AsyncMock(return_value="No unread emails in INBOX.")
+        with (
+            patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", check),
+        ):
+            await trigger_mgr._check_new_emails()
+        assert owner_mailbox.await_args.args[1:] == ("u1",)
+        assert check.await_args.kwargs["account"] is _MAILBOX
+
+    async def test_error_result_skipped(self, trigger_mgr, owner_mailbox):
         fake_settings = MagicMock()
         fake_settings.default_user_id = "u1"
 
         with (
             patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
-            patch("pincer.tools.builtin.email_tool.email_check", return_value="Error: connection refused"),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", return_value="Error: connection refused"),
         ):
             await trigger_mgr._check_new_emails()
         trigger_mgr._router.send_to_user.assert_not_awaited()
 
-    async def test_no_unread_skipped(self, trigger_mgr):
+    async def test_no_unread_skipped(self, trigger_mgr, owner_mailbox):
         fake_settings = MagicMock()
         fake_settings.default_user_id = "u1"
 
         with (
             patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
-            patch("pincer.tools.builtin.email_tool.email_check", return_value="No unread messages"),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", return_value="No unread messages"),
         ):
             await trigger_mgr._check_new_emails()
         trigger_mgr._router.send_to_user.assert_not_awaited()
 
-    async def test_first_run_learns_uids(self, trigger_mgr):
+    async def test_first_run_learns_uids(self, trigger_mgr, owner_mailbox):
         fake_settings = MagicMock()
         fake_settings.default_user_id = "u1"
         email_result = "- UID: 101 Subject: Hello\n- UID: 102 Subject: World"
 
         with (
             patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
-            patch("pincer.tools.builtin.email_tool.email_check", return_value=email_result),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", return_value=email_result),
         ):
             await trigger_mgr._check_new_emails()
 
         assert trigger_mgr._seen_email_uids == {"101", "102"}
         trigger_mgr._router.send_to_user.assert_not_awaited()
 
-    async def test_new_uid_triggers_notification(self, trigger_mgr):
+    async def test_new_uid_triggers_notification(self, trigger_mgr, owner_mailbox):
         fake_settings = MagicMock()
         fake_settings.default_user_id = "u1"
 
@@ -179,7 +200,7 @@ class TestCheckNewEmails:
 
         with (
             patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
-            patch("pincer.tools.builtin.email_tool.email_check", return_value=email_result),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", return_value=email_result),
         ):
             await trigger_mgr._check_new_emails()
 

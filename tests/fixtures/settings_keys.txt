@@ -2,3 +2,19 @@
 # contract with operators, the API and stored rows. Generated from
 # `get_registry().key_lines()`; tests/test_runtime_settings_registry.py fails
 # when it differs. Changing a key needs a RENAMED entry and a data migration.
+system.mail.from_addr PINCER_SYSTEM__MAIL__FROM_ADDR,PINCER_EMAIL_FROM
+system.mail.password PINCER_SYSTEM__MAIL__PASSWORD,PINCER_EMAIL_PASSWORD
+system.mail.smtp_host PINCER_SYSTEM__MAIL__SMTP_HOST,PINCER_EMAIL_SMTP_HOST
+system.mail.smtp_port PINCER_SYSTEM__MAIL__SMTP_PORT,PINCER_EMAIL_SMTP_PORT
+system.mail.username PINCER_SYSTEM__MAIL__USERNAME,PINCER_EMAIL_USERNAME
+tools.email.accounts.*.from_addr
+tools.email.accounts.*.imap_host
+tools.email.accounts.*.imap_port
+tools.email.accounts.*.password
+tools.email.accounts.*.smtp_host
+tools.email.accounts.*.smtp_port
+tools.email.accounts.*.username
+tools.email.imap_host PINCER_TOOLS__EMAIL__IMAP_HOST,PINCER_EMAIL_IMAP_HOST
+tools.email.imap_port PINCER_TOOLS__EMAIL__IMAP_PORT,PINCER_EMAIL_IMAP_PORT
+tools.email.smtp_host PINCER_TOOLS__EMAIL__SMTP_HOST
+tools.email.smtp_port PINCER_TOOLS__EMAIL__SMTP_PORT

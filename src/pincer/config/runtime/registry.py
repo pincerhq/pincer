@@ -36,8 +36,26 @@ if typing.TYPE_CHECKING:
 
     from pydantic.fields import FieldInfo
 
-#: Every namespace Pincer has. Adding one here is what turns it on.
-NAMESPACES: tuple[type[RuntimeSettings], ...] = ()
+
+@lru_cache(maxsize=1)
+def _namespaces() -> tuple[type[RuntimeSettings], ...]:
+    """Every namespace Pincer has. Adding one here is what turns it on.
+
+    Read as `NAMESPACES`. A function, not a module-level tuple: each
+    `settings.py` imports `pincer.config.runtime`, so the models can only be
+    imported once this package has loaded.
+    """
+    from pincer.services.mail.settings import SystemMailSettings
+    from pincer.tools.builtin.email_tools.settings import EmailSettings
+
+    return (SystemMailSettings, EmailSettings)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "NAMESPACES":
+        return _namespaces()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 #: The only first segments a namespace may have. Adding one is a deliberate
 #: change to this list.
@@ -390,7 +408,7 @@ def build_registry(models: Sequence[type[RuntimeSettings]], renamed: dict[str, s
 
 @lru_cache(maxsize=1)
 def _built() -> Registry:
-    return build_registry(NAMESPACES)
+    return build_registry(_namespaces())
 
 
 _override: Registry | None = None

@@ -558,13 +558,10 @@ class ChannelSettings(BaseModel):
     )
 
     # ── Email ─────────────────────────────────────────────
-    email_imap_host: str = Field(default="", description="IMAP server host")
-    email_imap_port: int = Field(default=993, description="IMAP server port")
-    email_smtp_host: str = Field(default="", description="SMTP server host")
-    email_smtp_port: int = Field(default=587, description="SMTP port (587=STARTTLS, 465=TLS)")
-    email_username: str = Field(default="", description="Email account username")
-    email_password: SecretStr = Field(default=SecretStr(""), description="Email account password")
-    email_from: str = Field(default="", description="Override sender address")
+    # PINCER_EMAIL_* now set runtime settings: the SMTP ones the instance's
+    # sender (`system.mail`), the IMAP ones the server default of the email
+    # tools (`tools.email`). See pincer.services.mail and
+    # pincer.tools.builtin.email_tools.
 
     # ── Cross-Channel Identity ────────────────────────────
     # Identities are configured in the [identity] section of pincer.toml /
