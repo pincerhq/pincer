@@ -230,6 +230,40 @@ class TestCheckNewEmails:
         assert trigger_mgr._seen_email_uids == {"101"}
         assert trigger_mgr._seen_mailbox == _SEEN_MAILBOX
 
+    async def test_new_mail_after_an_empty_check_is_announced(self, trigger_mgr, owner_mailbox):
+        """A switch to a mailbox with nothing unread learns it as empty, so the
+        first unread mail that arrives later is new, not learned quietly."""
+        fake_settings = MagicMock()
+        fake_settings.default_user_id = "u1"
+        trigger_mgr._seen_email_uids = {"7"}
+        trigger_mgr._seen_mailbox = ("u1", "imap.old.example.com", 993, "u1@old.example.com")
+
+        check = AsyncMock(side_effect=["No unread emails in INBOX.", "- UID: 101 Subject: Hi"])
+        with (
+            patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", check),
+        ):
+            await trigger_mgr._check_new_emails()
+            assert trigger_mgr._seen_email_uids == set()
+            await trigger_mgr._check_new_emails()
+
+        trigger_mgr._router.send_to_user.assert_awaited_once()
+        assert "1 new email" in trigger_mgr._router.send_to_user.call_args[0][1]
+
+    async def test_a_failed_check_keeps_what_was_seen(self, trigger_mgr, owner_mailbox):
+        fake_settings = MagicMock()
+        fake_settings.default_user_id = "u1"
+        trigger_mgr._seen_email_uids = {"101"}
+        trigger_mgr._seen_mailbox = _SEEN_MAILBOX
+
+        with (
+            patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", return_value="Error checking email: timeout"),
+        ):
+            await trigger_mgr._check_new_emails()
+
+        assert trigger_mgr._seen_email_uids == {"101"}
+
     async def test_a_removed_mailbox_forgets_its_uids(self, trigger_mgr):
         fake_settings = MagicMock()
         fake_settings.default_user_id = "u1"  # no profile, so no mailbox

@@ -148,11 +148,14 @@ class EventTriggerManager:
             return
 
         result = await email_check(limit=10, account=account)
-        if not isinstance(result, str) or "Error" in result or "No unread" in result:
-            return
+        if not isinstance(result, str) or "Error" in result:
+            return  # a failed check says nothing about what is unread
 
-        current_uids = set(_UID_RE.findall(result))
+        current_uids = set() if "No unread" in result else set(_UID_RE.findall(result))
         if not current_uids:
+            # A successful check of an empty inbox: the mailbox is learned
+            # (nothing unread), so the next unread mail is announced as new.
+            self._seen_email_uids = set()
             return
 
         if self._seen_email_uids is None:

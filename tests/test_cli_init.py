@@ -44,3 +44,19 @@ def test_the_replaced_env_files_key_is_always_kept(tmp_path: Path, monkeypatch: 
     env.write_text(f"PINCER_LOG_LEVEL=INFO\n{SETTINGS_KEY_ENV}=the-old-key\n")
     assert settings_key_line(env, needed=False) == f"{SETTINGS_KEY_ENV}=the-old-key"
     assert settings_key_line(env, needed=True) == f"{SETTINGS_KEY_ENV}=the-old-key"
+
+
+def test_a_key_in_the_parent_env_file_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The new `.env` overrides `../.env`: a key only there must be carried
+    over, not replaced by a new one the stored secrets don't open with."""
+    from pincer.config.main import Settings
+
+    monkeypatch.delenv(SETTINGS_KEY_ENV, raising=False)
+    monkeypatch.setitem(Settings.model_config, "env_file", ("../.env", ".env"))
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (tmp_path / ".env").write_text(f"{SETTINGS_KEY_ENV}=the-parents-key\n")
+    (app_dir / ".env").write_text("PINCER_LOG_LEVEL=INFO\n")  # the file being replaced, without a key
+
+    assert settings_key_line(app_dir / ".env", needed=True) == f"{SETTINGS_KEY_ENV}=the-parents-key"
+    assert settings_key_line(app_dir / ".env", needed=False) == f"{SETTINGS_KEY_ENV}=the-parents-key"

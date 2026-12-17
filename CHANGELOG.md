@@ -267,12 +267,15 @@ Always on, without setting anything:
 - `pincer init` asks for the company mail server of the email tools and for
   Pincer's own sender separately; each identity adds its own mailbox in
   Settings. It writes a `PINCER_SETTINGS_ENCRYPTION_KEY` when either is set
-  up and none is exported, and always keeps the key of a `.env` it replaces.
+  up and no key is configured anywhere, and always keeps an existing one,
+  whether in the `.env` it replaces or in `../.env`.
 - `pincer identity` stops before changing a credential when the runtime
   settings cannot be built (e.g. an env var a field refuses), and credential
   delivery falls back to the console when the mail settings cannot be read.
 - The new-email trigger forgets the message ids it has seen when the owner's
-  mailbox changes or is removed, instead of announcing existing mail as new.
+  mailbox changes or is removed, instead of announcing existing mail as new,
+  and an empty inbox counts as learned, so the first unread mail after it is
+  announced.
 - Runtime settings env vars (and `pincer run`'s "no longer read" checks) now
   read `.env` before `../.env`, as `Settings` does; the parent file's value
   used to win.

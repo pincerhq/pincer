@@ -169,18 +169,24 @@ SETTINGS_KEY_ENV = "PINCER_SETTINGS_ENCRYPTION_KEY"
 def settings_key_line(env_path: Path, needed: bool) -> str | None:
     """The `PINCER_SETTINGS_ENCRYPTION_KEY=` line the new `.env` gets, if any.
 
-    The key of the `.env` being replaced is always kept: without it every
-    stored secret setting stops opening. Otherwise a new key is generated
-    when `needed` and none is exported in the environment.
+    A key that is already configured is always kept: without it every stored
+    secret setting stops opening. One in the `.env` being replaced, or in
+    another `.env` Settings reads (`../.env`, which the new `.env` would
+    otherwise override), is written into the new file; an exported one needs
+    no line. Only when none exists anywhere, and `needed`, is a new key
+    generated.
     """
     import os
 
     from dotenv import dotenv_values
 
+    from pincer.config.legacy_env import env_file_paths
     from pincer.config.runtime.crypto import generate_key
 
-    if env_path.is_file() and (existing := dotenv_values(env_path).get(SETTINGS_KEY_ENV)):
-        return f"{SETTINGS_KEY_ENV}={existing}"
+    sources = [env_path, *(path for path in env_file_paths(env_path.parent) if path.resolve() != env_path.resolve())]
+    for path in sources:
+        if path.is_file() and (existing := (dotenv_values(path).get(SETTINGS_KEY_ENV) or "").strip()):
+            return f"{SETTINGS_KEY_ENV}={existing}"
     if needed and not os.environ.get(SETTINGS_KEY_ENV, "").strip():
         console.print(
             f"[dim]Generated {SETTINGS_KEY_ENV} for encrypted settings (mailbox passwords). "
