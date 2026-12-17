@@ -51,6 +51,10 @@ class IdentityProfile(SQLModel, table=True):
     # Where it came from: "config" (the [identity] TOML), "cli" (`pincer
     # identity …`) or "auto" (a `usr_` id made for an unknown sender).
     source: str = Field(default="config", sa_column=Column(Text(), nullable=False, server_default="config"))
+    # True: the identity may read and change the app-level runtime settings
+    # (`/api/settings/app/…`). Set only with `pincer identity set --admin`;
+    # neither the [identity] TOML nor the API changes it.
+    is_admin: bool = Field(default=False, sa_column=Column(Boolean(), nullable=False, server_default=sa.text("FALSE")))
 
 
 class IdentityChannel(SQLModel, table=True):

@@ -32,11 +32,13 @@ from pincer.api.ops import router as ops_router
 from pincer.api.public_demo import router as public_demo_router
 from pincer.api.rate_limits import APIRateLimits, enforce_rate_limits
 from pincer.api.schedules import router as schedules_router
+from pincer.api.settings import router as settings_router
 from pincer.api.skills import router as skills_router
 from pincer.api.storage import router as storage_router
 from pincer.api.telephony import router as telephony_router
 from pincer.api.voice import router as voice_api_router
 from pincer.config import get_settings_relaxed
+from pincer.config.runtime import get_registry
 from pincer.core.ratelimit import RateLimitMiddleware
 from pincer.services.auth import AuthError, auth_service_for
 
@@ -163,6 +165,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings_relaxed()
+    # A broken runtime settings schema stops the app here, not on the first request.
+    get_registry()
     app = FastAPI(
         title="Pincer API",
         version="0.8.0",
@@ -301,6 +305,7 @@ def create_app() -> FastAPI:
     app.include_router(conversations_router)
     app.include_router(identity_router)
     app.include_router(schedules_router)
+    app.include_router(settings_router)
     app.include_router(skills_router)
     app.include_router(storage_router)
     app.include_router(integrations_router)

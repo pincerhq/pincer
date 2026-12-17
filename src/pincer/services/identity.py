@@ -26,9 +26,11 @@ from pincer.repositories.identity import (
 )
 from pincer.repositories.onboarding import OnboardingRepository
 from pincer.repositories.sessions import SessionRepository
+from pincer.repositories.settings import RuntimeSettingRepository
 from pincer.services.base import DatabaseService
 from pincer.services.onboarding import forget_user
 from pincer.services.sessions import forget_identity
+from pincer.services.settings import merge_identity_settings
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -111,6 +113,7 @@ def _with_channels(
         "created_at": profile.created_at,
         "active": bool(profile.active),
         "source": profile.source,
+        "is_admin": bool(profile.is_admin),
         "channels": [
             {"channel": channel, "channel_user_id": channel_user_id, "linked_at": linked_at}
             for channel, channel_user_id, linked_at in links
@@ -446,6 +449,8 @@ class IdentityService(DatabaseService):
                 # Before the old profile goes: on Postgres its deletion cascades
                 # to the credentials, and SQLite (foreign keys off) would strand them.
                 await IdentityCredentialRepository(session).move(old_id, new_id)
+                # Likewise: per namespace or entry, the target's own settings win.
+                await merge_identity_settings(session, old.id, target.id)
             kept = target or old
             await follow_profile(
                 session,
@@ -544,6 +549,7 @@ class IdentityService(DatabaseService):
             # After the profiles: a phone does not keep its identity alive, and
             # on SQLite nothing cascades to the numbers of a deleted profile.
             await IdentityPhoneRepository(session).delete_orphaned()
+            await RuntimeSettingRepository(session).delete_orphaned()
         return removed, orphaned
 
     async def prune_config_phones(self, keep: Iterable[str], *, owners: Iterable[str] | None = None) -> int:

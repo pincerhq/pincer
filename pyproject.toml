@@ -68,6 +68,8 @@ dependencies = [
     # Per-identity API auth: Argon2id password hashes and HS256 session JWTs.
     "argon2-cffi>=23.1.0",
     "PyJWT>=2.8.0",
+    # AES-GCM for the secret runtime settings in pincer_settings (pincer.config.runtime._crypto).
+    "cryptography>=46.0",
     "tzdata>=2026.4",
     "hishel[async,fastapi]>=2.0",
 ]

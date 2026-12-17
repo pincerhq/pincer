@@ -387,8 +387,10 @@ pincer whatsapp setup
 
 Manage who can sign in to the REST API and the dashboard. An identity signs in
 with a password (dashboard) or an API key (headless consumers such as the web
-chat widget). There are no roles: any identity with a password or a key has
-full API access.
+chat widget). Any identity with a password or a key has full API access, except
+the app-level runtime settings (`/api/settings/app/…`), which need an admin
+identity: `pincer identity set <name> --admin` (`--no-admin` takes it back).
+See [Runtime settings](settings.md).
 
 ```bash
 pincer identity list
@@ -431,7 +433,7 @@ one bare address.
 `pincer doctor` warns while no identity has a password or a key.
 
 **Managing the roster:** `pincer identity create … --channel telegram:123`,
-`add-channel`, `remove-channel`, `set` (profile fields and phones),
+`add-channel`, `remove-channel`, `set` (profile fields, phones and `--admin`),
 `deactivate` and `activate` work in every `PINCER_IDENTITY_MANAGEMENT` mode.
 A deactivated identity is a guest at once, also in a running app, and cannot
 sign in; its credentials are kept.

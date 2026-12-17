@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Runtime app and user settings (#500)
+
+- New `pincer_settings` table (migration `0040`) holding app-level and
+  per-identity overrides of settings described in code by
+  `pincer.config.runtime` and read through `pincer.services.settings`: each
+  field resolves from the user's row, the app's row, its env var
+  (`PINCER_<NAMESPACE>__<FIELD>`) and its default, in that order. No feature uses it yet; the email tools come next.
+- API: `GET/PATCH /api/settings/app/{namespace}` (admins),
+  `GET/PATCH /api/me/settings/{namespace}` (the signed-in identity) and
+  `GET /api/settings/schema?scope=app|user`.
+- Secret settings are encrypted with AES-GCM under the new
+  `PINCER_SETTINGS_ENCRYPTION_KEY` (32 bytes, urlsafe base64) and never
+  returned by the API. `cryptography` is now a core dependency.
+- `pincer identity set <name> --admin` / `--no-admin`: only admin identities
+  may read or change the app-level settings. Existing identities start as
+  non-admins.
+- Tool handlers get their settings by declaring a parameter typed as a
+  settings model; incomplete settings answer "not configured".
+- `pincer doctor` warns about stored settings no longer registered and about
+  secrets stored without the encryption key.
+- See `docs/core-components/settings.md`.
+
 #### `pincer identity` emails new credentials to the identity (#471)
 
 - `create`, `set-password` and `api-key` email the username and the new

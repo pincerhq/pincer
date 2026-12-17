@@ -7,10 +7,11 @@ The registry generates JSON schemas for the LLM and dispatches calls.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, get_type_hints
+from typing import TYPE_CHECKING, Any, get_args, get_type_hints
 
 from pincer.exceptions import ToolNotFoundError
 from pincer.tools.approval import ApprovalPolicy
@@ -18,10 +19,74 @@ from pincer.tools.approval import ApprovalPolicy
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
 
+    from pincer.config.runtime import RuntimeEntry
+
 logger = logging.getLogger(__name__)
 
 MAX_RESULT_CHARS = 8000
 """Longest tool result handed to the LLM; longer ones are cut by `cap_output`."""
+
+
+def _is_settings_model(hint: Any) -> bool:
+    from pincer.config.runtime import RuntimeEntry
+
+    return isinstance(hint, type) and issubclass(hint, RuntimeEntry)
+
+
+def _settings_parameters(fn: Callable[..., Any]) -> dict[str, type[RuntimeEntry]]:
+    from pincer.config.runtime import SettingsSchemaError
+
+    try:
+        hints = get_type_hints(fn)
+    except (NameError, TypeError) as e:
+        # An annotation that does not resolve at runtime (a TYPE_CHECKING-only
+        # import): such a handler takes no settings model, which must resolve.
+        logger.debug("Tool handler %r: type hints do not resolve (%s); no settings injected", fn, e)
+        return {}
+    found: dict[str, type[RuntimeEntry]] = {}
+    for name, hint in hints.items():
+        if name == "return":
+            continue
+        if _is_settings_model(hint):
+            found[name] = hint
+        elif any(_is_settings_model(arg) for arg in get_args(hint)):
+            # `Entry | None` would be neither injected nor hidden: the model
+            # would see a string parameter and the handler get that string.
+            raise SettingsSchemaError(
+                f"{getattr(fn, '__qualname__', fn)}: parameter '{name}' is typed {hint}; "
+                "a settings parameter is the model alone (it is always injected)"
+            )
+    return found
+
+
+_cached_settings_parameters = functools.cache(_settings_parameters)
+
+
+def settings_parameters(fn: Callable[..., Any]) -> dict[str, type[RuntimeEntry]]:
+    """The handler's parameters typed as a runtime settings model (a
+    `RuntimeSettings` namespace or a collection's `RuntimeEntry`): the registry
+    injects them, so they are not in the tool's schema. Cached per handler."""
+    try:
+        return _cached_settings_parameters(fn)
+    except TypeError:  # an unhashable callable
+        return _settings_parameters(fn)
+
+
+def _check_settings_parameters(tool: str, handler: Callable[..., Any]) -> None:
+    wanted = settings_parameters(handler)
+    if not wanted:
+        return
+    from pincer.config.runtime import RuntimeSettings, SettingsSchemaError, UnknownNamespaceError
+    from pincer.config.runtime.resolve import collection_for, namespace_spec
+
+    for param_name, model in wanted.items():
+        try:
+            if issubclass(model, RuntimeSettings):
+                namespace_spec(model)
+            else:
+                collection_for(model)
+        except UnknownNamespaceError as e:
+            raise SettingsSchemaError(f"tool {tool}: parameter '{param_name}': {e}") from e
 
 
 def cap_output(text: str) -> str:
@@ -88,7 +153,12 @@ class ToolRegistry:
         require_approval: bool = False,
         file_path_params: tuple[str, ...] = (),
     ) -> None:
-        """Register a tool. If parameters is None, auto-generates schema from type hints."""
+        """Register a tool. If parameters is None, auto-generates schema from type hints.
+
+        A handler's settings parameters must be registered models (a namespace
+        in `NAMESPACES`, or the entry model of one of its collections):
+        `SettingsSchemaError` here, not on the first call."""
+        _check_settings_parameters(name, handler)
         if parameters is None:
             parameters = self._schema_from_hints(handler)
 
@@ -189,17 +259,40 @@ class ToolRegistry:
         if "context" in sig.parameters:
             arguments = {**arguments, "context": context or {}}
 
+        # A parameter typed as a runtime settings model gets that model,
+        # resolved for the calling identity; incomplete settings answer
+        # "not configured" without calling the handler.
+        if wanted := settings_parameters(tool.handler):
+            from pincer.config.runtime import RuntimeSettings
+            from pincer.services.settings import SettingsService
+
+            settings = SettingsService()
+            user = (context or {}).get("pincer_user_id")
+            injected: dict[str, Any] = {}
+            for param_name, model in wanted.items():
+                value: RuntimeEntry
+                if issubclass(model, RuntimeSettings):
+                    value, needed = await settings.resolve(model, user)
+                else:
+                    value = await settings.get_entry(model, user)
+                    needed = value.missing()
+                if needed:
+                    return f"{name} is not configured: missing {', '.join(needed)}. Add them in Settings."
+                injected[param_name] = value
+            arguments = {**arguments, **injected}
+
         return cap_output(await tool.handler(**arguments))
 
     def _schema_from_hints(self, fn: Callable[..., Any]) -> dict[str, Any]:
         """Auto-generate JSON Schema from function type hints."""
         hints = get_type_hints(fn)
         sig = inspect.signature(fn)
+        injected = settings_parameters(fn)
         properties: dict[str, Any] = {}
         required: list[str] = []
 
         for param_name, param in sig.parameters.items():
-            if param_name in ("self", "cls", "context"):
+            if param_name in ("self", "cls", "context") or param_name in injected:
                 continue
             if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 continue  # *args / **kwargs name no argument the caller could send

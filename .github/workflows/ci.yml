@@ -170,7 +170,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16  # Docker Hub refuses or rate-limits anonymous pulls on hosted runners
         env:
           POSTGRES_PASSWORD: pincer
         ports:

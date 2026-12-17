@@ -25,6 +25,7 @@ from pincer.utils.csv_list import split_csv
 if TYPE_CHECKING:
     from pincer.config import Settings
     from pincer.config.llm import ReasoningEffort, ThinkingMode
+    from pincer.services.settings import StoredSettings
 
 
 #: The shared API tokens removed in favour of per-identity auth (issue #228).
@@ -116,6 +117,50 @@ def load_settings() -> tuple[Settings, Exception | None]:
         settings = _RelaxedSettings(storage_encryption_key=None)  # type: ignore[call-arg]
         settings.ensure_dirs()
         return settings, e
+
+
+def _listed(keys: list[str]) -> str:
+    """The first ten keys, and how many more."""
+    return ", ".join(keys[:10]) + (f" (+{len(keys) - 10} more)" if len(keys) > 10 else "")
+
+
+def _runtime_settings_result(status: CheckStatus, message: str, fix_hint: str = "") -> CheckResult:
+    return CheckResult("runtime_settings", status, message, fix_hint=fix_hint, category="runtime")
+
+
+def stored_settings_verdict(stored: StoredSettings, *, key_set: bool) -> tuple[CheckStatus, str, str]:
+    """(status, message, fix hint) of the runtime settings check for what is
+    stored, the first problem first."""
+    if not stored.table:
+        return CheckStatus.SKIPPED, "No pincer_settings table yet", "pincer db upgrade"
+    if stored.secrets and not key_set:
+        return (
+            CheckStatus.WARNING,
+            f"{stored.secrets} secret setting(s) are stored but PINCER_SETTINGS_ENCRYPTION_KEY is not set: "
+            "they cannot be read",
+            "Set PINCER_SETTINGS_ENCRYPTION_KEY to the key they were saved with",
+        )
+    if stored.unreadable:
+        return (
+            CheckStatus.WARNING,
+            f"{stored.unreadable} of {stored.secrets} stored secret setting(s) do not open with "
+            "PINCER_SETTINGS_ENCRYPTION_KEY: tools treat them as unset",
+            "Restore the key they were saved with, or save those secrets again (the key cannot be rotated yet)",
+        )
+    if stored.pending_renames:
+        return (
+            CheckStatus.WARNING,
+            f"Stored settings under renamed keys (ignored until migrated): {_listed(stored.pending_renames)}",
+            "pincer db upgrade",
+        )
+    if stored.orphans:
+        return (
+            CheckStatus.WARNING,
+            f"Stored settings no longer registered (ignored): {_listed(stored.orphans)}",
+            "A renamed field needs a RENAMED entry and a data migration; "
+            "a removed one can be deleted from pincer_settings",
+        )
+    return CheckStatus.PASS, "Runtime settings: every stored key is registered", ""
 
 
 class SecurityDoctor:
@@ -238,6 +283,7 @@ class SecurityDoctor:
         report.checks.append(self._check_skill_sandbox_enabled(settings))
         report.checks.append(self._check_tool_approval_mode(settings))
         report.checks.append(self._check_schedule_action_types(settings))
+        report.checks.append(self._check_runtime_settings(settings))
         # Google Workspace (1 check, issue #297)
         report.checks.append(self._check_google_workspace(settings))
         # LLM effort, thinking and endpoints (issue #345, #358)
@@ -822,6 +868,31 @@ class SecurityDoctor:
             message="No removed voice tool approval variables set",
             category="voice",
         )
+
+    def _check_runtime_settings(self, cfg: Settings | None = None) -> CheckResult:
+        """Issue #500: the runtime settings schema builds, every stored key is
+        still registered (or awaits its `RENAMED` migration), and the key opens
+        every stored secret."""
+        settings = self._cfg(cfg)
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from pincer.config.runtime import SettingsSchemaError, get_registry
+        from pincer.services.settings import stored_settings
+
+        try:
+            get_registry()
+        except SettingsSchemaError as e:
+            return _runtime_settings_result(CheckStatus.CRITICAL, f"Runtime settings schema is broken: {e}")
+        key = settings.settings_encryption_key.get_secret_value()
+        try:
+            stored = stored_settings(Path(settings.db_path), key)
+        except SQLAlchemyError as e:  # locked, unreachable, access denied…: not "nothing to check"
+            return _runtime_settings_result(
+                CheckStatus.WARNING, f"Could not read the stored settings: {type(e).__name__}"
+            )
+        if stored is None:
+            return _runtime_settings_result(CheckStatus.SKIPPED, "No database yet")
+        return _runtime_settings_result(*stored_settings_verdict(stored, key_set=bool(key)))
 
     def _check_voice_registered_phones(self, cfg: Settings | None = None) -> CheckResult:
         """#299: with no confirmed phone configured, every call party is a guest,

@@ -176,7 +176,7 @@ async def identity_list() -> None:
         summary = credentials.get(profile["pincer_user_id"])
         table.add_row(
             profile["pincer_user_id"],
-            "active" if profile["active"] else "[red]inactive[/red]",
+            ("active" if profile["active"] else "[red]inactive[/red]") + (", admin" if profile["is_admin"] else ""),
             profile["source"],
             profile["email"] or "",
             profile["display_name"] or "",
@@ -428,8 +428,12 @@ async def identity_set(
     remove_phone: Annotated[
         list[str] | None, typer.Option("--remove-phone", help="A phone to drop (repeatable)")
     ] = None,
+    admin: Annotated[
+        bool | None,
+        typer.Option("--admin/--no-admin", help="Allow (or stop) reading and changing the app-level settings"),
+    ] = None,
 ) -> None:
-    """Set an identity's profile fields and phones."""
+    """Set an identity's profile fields, phones and admin flag."""
     from pincer.channels.base import ChannelType
     from pincer.core.phone import normalize_e164
     from pincer.services.identity import PhoneTakenError
@@ -458,6 +462,7 @@ async def identity_set(
         "email": email,
         "timezone": timezone,
         "preferred_channel": preferred_channel,
+        "is_admin": admin,
     }
     if all(value is None for value in fields.values()) and not added and not removed:
         raise _fail("Nothing to set. See: pincer identity set --help")
