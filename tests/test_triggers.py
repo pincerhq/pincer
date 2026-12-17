@@ -112,6 +112,9 @@ _MAILBOX = EmailAccount(
 )
 
 
+_SEEN_MAILBOX = ("u1", _MAILBOX.imap_host, _MAILBOX.imap_port, _MAILBOX.username)
+
+
 @pytest.fixture
 def owner_mailbox():
     """The trigger owner has a complete `primary` mailbox."""
@@ -196,6 +199,7 @@ class TestCheckNewEmails:
         fake_settings.default_user_id = "u1"
 
         trigger_mgr._seen_email_uids = {"101"}
+        trigger_mgr._seen_mailbox = _SEEN_MAILBOX
         email_result = "- UID: 101 Subject: Old\n- UID: 103 Subject: New"
 
         with (
@@ -208,6 +212,35 @@ class TestCheckNewEmails:
         call_args = trigger_mgr._router.send_to_user.call_args
         assert call_args[0][0] == "u1"
         assert "1 new email" in call_args[0][1]
+
+    async def test_another_mailbox_is_learned_quietly(self, trigger_mgr, owner_mailbox):
+        fake_settings = MagicMock()
+        fake_settings.default_user_id = "u1"
+        # UIDs of the owner's previous mailbox: unrelated to the new one's.
+        trigger_mgr._seen_email_uids = {"7"}
+        trigger_mgr._seen_mailbox = ("u1", "imap.old.example.com", 993, "u1@old.example.com")
+
+        with (
+            patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", return_value="- UID: 101 Subject: Hi"),
+        ):
+            await trigger_mgr._check_new_emails()
+
+        trigger_mgr._router.send_to_user.assert_not_awaited()
+        assert trigger_mgr._seen_email_uids == {"101"}
+        assert trigger_mgr._seen_mailbox == _SEEN_MAILBOX
+
+    async def test_a_removed_mailbox_forgets_its_uids(self, trigger_mgr):
+        fake_settings = MagicMock()
+        fake_settings.default_user_id = "u1"  # no profile, so no mailbox
+        trigger_mgr._seen_email_uids = {"101"}
+        trigger_mgr._seen_mailbox = _SEEN_MAILBOX
+
+        with patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings):
+            await trigger_mgr._check_new_emails()
+
+        assert trigger_mgr._seen_email_uids is None
+        assert trigger_mgr._seen_mailbox is None
 
 
 @pytest.mark.asyncio

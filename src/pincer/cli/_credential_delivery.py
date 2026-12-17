@@ -70,7 +70,17 @@ async def _emailed(name: str, email: str, kind: SecretKind, secret: str) -> bool
         )
         return False
 
-    system = await system_mail()
+    try:
+        system = await system_mail()
+    except Exception as e:
+        # A broken settings schema (e.g. an env var the field refuses): the
+        # credential is already saved, so go on to the console fallback.
+        logger.debug("Reading system.mail failed", exc_info=True)
+        console.print(
+            f"[yellow]The mail settings cannot be read ({escape(str(e))}), "
+            "so the credentials were not emailed.[/yellow]"
+        )
+        return False
     missing = smtp_missing(system)
     if missing and len(missing) < len(SMTP_FIELDS):
         console.print(

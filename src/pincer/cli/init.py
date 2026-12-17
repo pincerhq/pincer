@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import typer
 
 from pincer.cli._shared import console
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def init() -> None:
@@ -115,13 +120,17 @@ def init() -> None:
     console.print("\n[bold]Step 5: Optional Integrations[/bold]")
     # The email tools use each identity's own mailbox, added in Settings; here
     # only the company server they inherit and Pincer's own sender are set.
+    # Mailbox passwords are saved encrypted, which needs a settings key.
+    needs_settings_key = False
     if Confirm.ask("Set the mail server for the email tools (each user adds their own mailbox later)?", default=False):
         env_lines.append(f"PINCER_EMAIL_IMAP_HOST={Prompt.ask('IMAP host', default='imap.gmail.com')}")
         env_lines.append(f"PINCER_TOOLS__EMAIL__SMTP_HOST={Prompt.ask('SMTP host', default='smtp.gmail.com')}")
+        needs_settings_key = True
     if Confirm.ask("Configure Pincer's own sender (for login credentials and alert emails)?", default=False):
         env_lines.append(f"PINCER_EMAIL_SMTP_HOST={Prompt.ask('SMTP host', default='smtp.gmail.com')}")
         env_lines.append(f"PINCER_EMAIL_USERNAME={Prompt.ask('Sender username')}")
         env_lines.append(f"PINCER_EMAIL_PASSWORD={Prompt.ask('Sender password', password=True)}")
+        needs_settings_key = True
 
     if Confirm.ask("Add OpenWeatherMap key?", default=False):
         key = Prompt.ask("OpenWeatherMap API key", password=True)
@@ -137,6 +146,8 @@ def init() -> None:
         console.print("[yellow]Aborted.[/yellow]")
         raise typer.Exit(0)
 
+    if key_line := settings_key_line(env_path, needs_settings_key):
+        env_lines.append(key_line)
     env_path.write_text("\n".join(env_lines) + "\n")
 
     console.print(
@@ -150,3 +161,30 @@ def init() -> None:
             expand=False,
         )
     )
+
+
+SETTINGS_KEY_ENV = "PINCER_SETTINGS_ENCRYPTION_KEY"
+
+
+def settings_key_line(env_path: Path, needed: bool) -> str | None:
+    """The `PINCER_SETTINGS_ENCRYPTION_KEY=` line the new `.env` gets, if any.
+
+    The key of the `.env` being replaced is always kept: without it every
+    stored secret setting stops opening. Otherwise a new key is generated
+    when `needed` and none is exported in the environment.
+    """
+    import os
+
+    from dotenv import dotenv_values
+
+    from pincer.config.runtime.crypto import generate_key
+
+    if env_path.is_file() and (existing := dotenv_values(env_path).get(SETTINGS_KEY_ENV)):
+        return f"{SETTINGS_KEY_ENV}={existing}"
+    if needed and not os.environ.get(SETTINGS_KEY_ENV, "").strip():
+        console.print(
+            f"[dim]Generated {SETTINGS_KEY_ENV} for encrypted settings (mailbox passwords). "
+            "Keep it: without it the stored secrets cannot be read.[/dim]"
+        )
+        return f"{SETTINGS_KEY_ENV}={generate_key()}"
+    return None

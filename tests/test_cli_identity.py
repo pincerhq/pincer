@@ -249,6 +249,24 @@ def test_create_makes_nothing_when_the_credential_is_refused() -> None:
     assert "No identities" in _run("list").output
 
 
+def test_a_broken_settings_schema_stops_before_any_credential_changes(
+    monkeypatch: pytest.MonkeyPatch, rebuild_runtime_registry: Callable[[], None]
+) -> None:
+    """Mailing a new credential reads `system.mail`: with a schema that cannot
+    be built, the command stops before saving one it could not deliver."""
+    monkeypatch.setenv("PINCER_EMAIL_IMAP_PORT", "not-a-port")
+    rebuild_runtime_registry()
+
+    result = _run("create", "tamias", PASSWORD, "--email", "tamias@example.com")
+    assert result.exit_code == 1
+    assert "Configuration error" in result.output
+    assert "PINCER_EMAIL_IMAP_PORT" in result.output
+
+    monkeypatch.delenv("PINCER_EMAIL_IMAP_PORT")
+    rebuild_runtime_registry()
+    assert "No identities" in _run("list").output
+
+
 def test_a_created_identity_survives_the_startup_pruning(tmp_path: Path) -> None:
     """`create` makes a CLI identity, which no sync of the TOML prunes."""
     import asyncio

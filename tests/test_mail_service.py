@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from pincer.config import get_settings_relaxed
+from pincer.config import Settings, get_settings_relaxed
+from pincer.config.main import _RelaxedSettings
 from pincer.config.runtime import APP
 from pincer.config.runtime.registry import override_registry
 from pincer.config.runtime.resolve import Layers, Resolved
@@ -220,3 +221,28 @@ async def test_system_mail_falls_back_to_the_env_when_the_database_cannot_be_rea
     assert (system.smtp_host, system.username) == ("smtp.example.com", "pincer@example.com")
     assert mail.smtp_missing(system) == []
     assert "using the env values only" in caplog.text
+
+
+def test_dotenv_beats_the_parent_dotenv_as_settings_does(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from pincer.config.legacy_env import find_env_setting
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (tmp_path / ".env").write_text(
+        "PINCER_EMAIL_SMTP_HOST=parent.example.com\nPINCER_EMAIL_USERNAME=parent@example.com\nPINCER_LOG_LEVEL=DEBUG\n"
+    )
+    (app_dir / ".env").write_text("PINCER_EMAIL_SMTP_HOST=app.example.com\nPINCER_LOG_LEVEL=WARNING\n")
+    monkeypatch.chdir(app_dir)
+    for config in (Settings.model_config, _RelaxedSettings.model_config):
+        monkeypatch.setitem(config, "env_file", ("../.env", ".env"))
+    monkeypatch.delenv("PINCER_LOG_LEVEL", raising=False)
+    get_settings_relaxed.cache_clear()
+
+    # Settings itself: the app's .env overrides the parent's.
+    assert get_settings_relaxed().log_level == "WARNING"
+    system = _settings(monkeypatch)
+    assert system.smtp_host == "app.example.com"
+    assert system.username == "parent@example.com"  # only in the parent's
+    found = find_env_setting("PINCER_EMAIL_SMTP_HOST")
+    assert found is not None
+    assert found.value == "app.example.com"

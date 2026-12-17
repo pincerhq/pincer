@@ -33,6 +33,11 @@ class Sealed:
     key_version: int
 
 
+def generate_key() -> str:
+    """A new `PINCER_SETTINGS_ENCRYPTION_KEY` value: 32 random bytes, urlsafe base64."""
+    return base64.urlsafe_b64encode(os.urandom(32)).decode()
+
+
 def decode_key(raw: str) -> bytes | None:
     """The key of a `PINCER_SETTINGS_ENCRYPTION_KEY` value; None when it is empty."""
     return base64.urlsafe_b64decode(raw.encode()) if raw else None

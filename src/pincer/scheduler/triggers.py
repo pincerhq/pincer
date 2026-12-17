@@ -65,6 +65,8 @@ class EventTriggerManager:
         self._running = False
         self._tasks: list[asyncio.Task[None]] = []
         self._seen_email_uids: set[str] | None = None
+        #: Which mailbox `_seen_email_uids` belongs to (owner, server, login).
+        self._seen_mailbox: tuple[str, str, int, str] | None = None
         self._dedupe: EventTriggerService | None = None
         self._calendar = CalendarSource("upcoming-event reminders")
         self._calendar_read_log = LogOnce(logger)
@@ -136,6 +138,12 @@ class EventTriggerManager:
 
         # The trigger owner's own mailbox; nothing to check while it is incomplete.
         account = await account_for(user_id, get_database_url(Path(self._db_path)))
+        mailbox = None if account is None else (user_id, account.imap_host, account.imap_port, account.username)
+        if mailbox != self._seen_mailbox:
+            # Another mailbox (or none): its UIDs mean nothing here, so learn
+            # the new one quietly instead of announcing its unread mail as new.
+            self._seen_email_uids = None
+            self._seen_mailbox = mailbox
         if account is None:
             return
 

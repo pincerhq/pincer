@@ -366,24 +366,51 @@ def _pincer_config_vars(settings: Settings) -> dict[str, str]:
     return result
 
 
+def _system_mail_env_names() -> frozenset[str]:
+    """Every env var name of the instance's own sender, `system.mail`
+    (`PINCER_SYSTEM__MAIL__*` and the old `PINCER_EMAIL_SMTP_*`,
+    `_USERNAME`, `_PASSWORD`, `_FROM`), upper-cased."""
+    from pincer.config.runtime import get_registry
+
+    registry = get_registry()
+    return frozenset(
+        name.upper()
+        for spec in registry.by_key.values()
+        if spec.key.startswith("system.mail.")
+        for name in spec.env_names
+    )
+
+
+def _refused(var: str) -> bool:
+    """A reference to the system mailbox: only Pincer's own mail may use it,
+    so an MCP server never gets it, whatever name its config gives it."""
+    upper = var.upper()
+    return upper.startswith("PINCER_SYSTEM__MAIL__") or upper in _system_mail_env_names()
+
+
 def _interpolate_env(value: str, extra: dict[str, str] | None = None) -> str:
     """Resolve ${VAR} and ${VAR:-$FALLBACK} references.
 
     Lookup order when extra is provided: extra (Pincer config) → os.environ → "".
     When extra is None (legacy callers): unresolved placeholders pass through unchanged.
+    A reference to the system mailbox (`system.mail`'s env vars) counts as
+    unset, as a plain reference or as a fallback, and never passes through.
     """
 
     def _replace(m: re.Match[str]) -> str:
         var, fallback_var = m.group(1), m.group(2)
-        if extra is not None and var in extra:
-            return extra[var]
-        if var in os.environ:
-            return os.environ[var]
-        if fallback_var is not None:
-            if extra is not None and fallback_var in extra:
-                return extra[fallback_var]
-            return os.environ.get(fallback_var, "" if extra is not None else m.group(0))
-        return "" if extra is not None else m.group(0)
+        names = [var] if fallback_var is None else [var, fallback_var]
+        refused = [name for name in names if _refused(name)]
+        for name in refused:
+            logger.warning("MCP config: ${%s} is the system mailbox's and is not handed to MCP servers", name)
+        for name in names:
+            if name in refused:
+                continue
+            if extra is not None and name in extra:
+                return extra[name]
+            if name in os.environ:
+                return os.environ[name]
+        return m.group(0) if extra is None and not refused else ""
 
     return re.sub(r"\$\{([^}:]+)(?::-\$([^}]+))?\}", _replace, value)
 

@@ -145,6 +145,27 @@ async def test_a_stored_address_list_is_never_mailed(
     assert "'a@x.com,evil@y.com' is not a single email address" in capsys.readouterr().out
 
 
+async def test_unreadable_mail_settings_still_offer_the_console(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The credential is already saved when it is mailed: a broken settings
+    schema must not skip the console fallback."""
+    from pincer.config.runtime import SettingsSchemaError
+
+    async def broken(url: str | None = None) -> mail.SystemMailSettings:
+        raise SettingsSchemaError("PINCER_EMAIL_IMAP_PORT: not a valid value for tools.email.imap_port")
+
+    monkeypatch.setattr(mail, "system_mail", broken)
+    asked = _answer(monkeypatch, True, delivery.PASSWORD)
+
+    await delivery.deliver("tamias", "tamias@example.com", delivery.PASSWORD, "s3cret-value")
+
+    out, _ = capsys.readouterr()
+    assert "The mail settings cannot be read (PINCER_EMAIL_IMAP_PORT" in out
+    assert asked
+    assert "s3cret-value" in out
+
+
 async def test_a_password_the_admin_typed_is_not_offered_in_the_console(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

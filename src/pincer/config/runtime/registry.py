@@ -238,17 +238,23 @@ def _alias_names(info: FieldInfo) -> tuple[str, ...]:
 
 def _read_env(names: Sequence[str]) -> tuple[bool, str | None, str | None]:
     """(found, the name found, its raw value): every name in the environment
-    first, then every name in the `.env` files, so an exported alias beats
-    the canonical name written in a file. Empty values count as unset."""
-    from pincer.config.legacy_env import find_env_setting
+    first, so an exported alias beats the canonical name written in a file;
+    then the `.env` files in Settings' precedence (`.env` over `../.env`),
+    any name in a file beating every name in the files below it. Empty
+    values count as unset."""
+    from dotenv import dotenv_values
+
+    from pincer.config.legacy_env import env_file_paths
 
     exported = {key.upper(): value for key, value in os.environ.items() if value.strip()}
     for name in names:
         if (value := exported.get(name.upper())) is not None:
             return True, name, value
-    for name in names:
-        if (hit := find_env_setting(name)) is not None:
-            return True, name, hit.value
+    for path in env_file_paths():
+        in_file = {key.upper(): value for key, value in dotenv_values(path).items() if value and value.strip()}
+        for name in names:
+            if (value := in_file.get(name.upper())) is not None:
+                return True, name, value
     return False, None, None
 
 

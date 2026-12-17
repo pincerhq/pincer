@@ -257,14 +257,25 @@ Always on, without setting anything:
   owner's own mailbox, and are skipped while it is incomplete. Ops alert
   emails go through `system.mail`. Credential delivery keeps its Gmail
   fallback.
-- MCP server configs can no longer interpolate `${PINCER_EMAIL_*}`: the system
-  mailbox is not handed to other processes.
+- MCP server configs can no longer interpolate the system mailbox: a
+  `${PINCER_EMAIL_SMTP_*}`, `_USERNAME`, `_PASSWORD`, `_FROM` or
+  `${PINCER_SYSTEM__MAIL__*}` reference (plain or as a `:-$` fallback) counts
+  as unset and logs a warning, even when the variable is exported or in `.env`.
 - **Pincer's MCP server: `email_check` (exposed by default) and `email_send`
   now answer "not configured".** An MCP call carries no Pincer identity, so
   there is no mailbox to use, and the system mailbox is never used instead.
 - `pincer init` asks for the company mail server of the email tools and for
   Pincer's own sender separately; each identity adds its own mailbox in
-  Settings.
+  Settings. It writes a `PINCER_SETTINGS_ENCRYPTION_KEY` when either is set
+  up and none is exported, and always keeps the key of a `.env` it replaces.
+- `pincer identity` stops before changing a credential when the runtime
+  settings cannot be built (e.g. an env var a field refuses), and credential
+  delivery falls back to the console when the mail settings cannot be read.
+- The new-email trigger forgets the message ids it has seen when the owner's
+  mailbox changes or is removed, instead of announcing existing mail as new.
+- Runtime settings env vars (and `pincer run`'s "no longer read" checks) now
+  read `.env` before `../.env`, as `Settings` does; the parent file's value
+  used to win.
 - When the database cannot be read, Pincer's own mail (ops alerts, credential
   delivery) falls back to the `system.mail` env values, so an alert about a
   database outage can still be emailed.

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Annotated
 
 import typer
 from async_typer import AsyncTyper
+from rich.markup import escape
 
 from pincer.cli._credential_delivery import API_KEY, PASSWORD, UNDELIVERED_EXIT, deliver
 from pincer.cli._shared import console
@@ -48,12 +49,26 @@ async def _services() -> tuple[IdentityService, AuthService]:
     from pincer.services.auth import build_auth_service
     from pincer.services.identity import IdentityService
 
+    _require_runtime_settings()
     try:
         identities = await IdentityService.for_path(get_settings_relaxed().db_path)
         return identities, build_auth_service()
     except Exception as e:
         logger.exception("Opening the identity store failed")
         console.print(f"[red]Could not open the identity store: {e}[/red]")
+        raise typer.Exit(code=1) from e
+
+
+def _require_runtime_settings() -> None:
+    """Stop before any credential changes when the runtime settings schema
+    is broken (an env var a field refuses, …): mailing the new credential
+    reads `system.mail`, and a credential saved but not delivered is lost."""
+    from pincer.config.runtime import SettingsSchemaError, get_registry
+
+    try:
+        get_registry()
+    except SettingsSchemaError as e:
+        console.print(f"[red]Configuration error:[/red] {escape(str(e))}")
         raise typer.Exit(code=1) from e
 
 

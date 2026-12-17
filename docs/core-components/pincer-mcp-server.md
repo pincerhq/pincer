@@ -83,7 +83,7 @@ All Pincer built-in tools can be exposed. Configure which ones via `expose_tools
 | `memory_search` | Search conversation memory | No |
 | `voice_call` | Make phone calls via Twilio | **Yes** |
 
-> **The email tools answer "not configured" over MCP.** They work on the calling identity's own mailbox, and an MCP call carries no Pincer identity, so the credentials (user-only settings) are never set. `email_check` stays in the default `expose_tools`, but until MCP calls carry an identity it returns *"email_check is not configured: missing username, password. Add them in Settings."* The instance's own sender (`PINCER_EMAIL_SMTP_HOST`, …) is never used instead.
+> **The email tools answer "not configured" over MCP.** They work on the calling identity's own mailbox, and an MCP call carries no Pincer identity, so the credentials (user-only settings) are never set. `email_check` stays in the default `expose_tools`, but until MCP calls carry an identity it returns *"email_check is not configured: missing username, password. Add them in Settings."* The instance's own sender (`PINCER_EMAIL_SMTP_HOST`, …) is never used instead, and a server's `env` or `headers` cannot reference it either: `${PINCER_EMAIL_PASSWORD}`, `${PINCER_SYSTEM__MAIL__USERNAME}` and the other `system.mail` names resolve to an empty value (with a warning), also as a `:-$` fallback.
 
 When an MCP client calls an approval-required tool, an approval prompt goes to a Telegram, WhatsApp or Teams chat before the tool executes. See [Approvals for MCP tool calls](#approvals-for-mcp-tool-calls).
 
