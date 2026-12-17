@@ -8,7 +8,10 @@ Each tool works on the calling identity's own mailbox: the tool registry
 injects its `EmailAccount` (`account`), resolved from the runtime settings,
 and answers "not configured" without calling the tool while the account is
 incomplete. Code that calls a tool itself gets the account from
-`account_for`. Registered in `pincer.tools.bootstrap`.
+`account_for`. While an admin has the temporary
+`tools.email.use_system_mailbox` switch on, an identity without a complete
+account of its own uses the system mailbox instead (`system_account`).
+Registered in `pincer.tools.bootstrap`.
 """
 
 from __future__ import annotations
@@ -22,15 +25,22 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from pincer.core.log_once import LogOnce
 from pincer.tools.attachments import (
     AttachmentError,
     attachment_names,
     load_attachments_async,
 )
-from pincer.tools.builtin.email_tools.settings import EmailAccount  # noqa: TC001  # the registry injects by type hint
+from pincer.tools.builtin.email_tools.settings import (  # noqa: TC001  # the registry injects by type hint
+    EmailAccount,
+    EmailSettings,
+)
 from pincer.utils.csv_list import split_csv
 
 logger = logging.getLogger(__name__)
+
+# Warned once while the temporary switch stays on; turning it off and on again warns again.
+_SYSTEM_MAILBOX_ON_LOG = LogOnce(logger)
 
 # Regex for parsing IMAP LIST response lines:  (\Flags) "delimiter" "FolderName"
 _LIST_RE = re.compile(rb'\(([^)]*)\)\s+"(.)"\s+"?([^"]*)"?')
@@ -49,12 +59,72 @@ _SPAM_FALLBACKS = ["[Gmail]/Spam", "Spam", "Junk", "Junk Email", "Bulk Mail"]
 
 async def account_for(pincer_user_id: str, url: str | None = None) -> EmailAccount | None:
     """`pincer_user_id`'s own `primary` mailbox, for code that calls a tool
-    without the tool registry (the briefing, the email trigger); None while
-    it is incomplete, as the registry would answer "not configured"."""
+    without the tool registry (the briefing, the email trigger). While it is
+    incomplete: the system mailbox when an admin turned on
+    `tools.email.use_system_mailbox`, else None, as the registry would answer
+    "not configured"."""
     from pincer.services.settings import SettingsService
 
     account = await SettingsService(url).get_entry(EmailAccount, pincer_user_id)
-    return None if account.missing() else account
+    if not account.missing():
+        return account
+    return await system_account(pincer_user_id=pincer_user_id, url=url)
+
+
+async def warn_if_system_mailbox_on(url: str | None = None) -> bool:
+    """Whether the temporary `tools.email.use_system_mailbox` switch is on;
+    warns while it is on. `pincer run` calls it at startup."""
+    from pincer.services.settings import SettingsService
+
+    return _system_mailbox_on(await SettingsService(url).get(EmailSettings))
+
+
+def _system_mailbox_on(email_settings: EmailSettings) -> bool:
+    """The switch, warned once while it stays on: at startup or its first
+    use, then again only after an admin turns it off and on."""
+    if not email_settings.use_system_mailbox:
+        _SYSTEM_MAILBOX_ON_LOG.clear()
+        return False
+    _SYSTEM_MAILBOX_ON_LOG.log(
+        "tools.email.use_system_mailbox is on: identities without a mailbox of their own share the "
+        "system mailbox. It is temporary; turn it off once each identity has added its own."
+    )
+    return True
+
+
+async def system_account(*, pincer_user_id: str | None, url: str | None = None) -> EmailAccount | None:
+    """The system mailbox as `pincer_user_id`'s account, while an admin has
+    the temporary `tools.email.use_system_mailbox` switch on (issue #504);
+    None while it is off, the system mailbox is incomplete, or there is no
+    identity (an MCP export): no identity never gets anyone's credentials.
+
+    It is the mailbox `PINCER_EMAIL_*` described before each identity had its
+    own: SMTP and the login from `system.mail`, the IMAP server from the app
+    values of `tools.email`. Only for an identity whose own account is
+    incomplete: the two accounts' fields are never mixed."""
+    from pincer.services.mail import system_mail
+    from pincer.services.settings import SettingsService
+
+    if not pincer_user_id:
+        return None
+    email_settings = await SettingsService(url).get(EmailSettings)
+    if not _system_mailbox_on(email_settings):
+        return None
+    system = await system_mail(url)
+    account = EmailAccount(
+        imap_host=email_settings.imap_host,
+        imap_port=email_settings.imap_port,
+        smtp_host=system.smtp_host,
+        smtp_port=system.smtp_port,
+        username=system.username,
+        password=system.password,
+        from_addr=system.from_addr,
+    )
+    if missing := account.missing():
+        logger.debug("The system mailbox is on but incomplete (missing %s)", ", ".join(missing))
+        return None
+    logger.debug("Identity %s has no complete mailbox of its own: using the system mailbox", pincer_user_id)
+    return account
 
 
 # ── IMAP Helpers ─────────────────────────────────

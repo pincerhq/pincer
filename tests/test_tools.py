@@ -177,6 +177,32 @@ async def test_incomplete_settings_answer_not_configured(settings_db: str) -> No
     assert seen == []
 
 
+async def test_an_entry_fallback_replaces_an_incomplete_entry(settings_db: str) -> None:
+    registry, seen = _mail_registry()
+    asked: list[str | None] = []
+    substitute: list[_Mailbox | None] = [None]
+
+    async def fallback(user: str | None) -> _Mailbox | None:
+        asked.append(user)
+        return substitute[0]
+
+    registry.set_entry_fallback(_Mailbox, fallback)
+
+    # The fallback has nothing: "not configured" names the identity's own fields.
+    result = await registry.execute("mail_check", {}, context={"pincer_user_id": "alice"})
+    assert result == "mail_check is not configured: missing host, username. Add them in Settings."
+
+    substitute[0] = _Mailbox(host="shared.example.com", username="shared")
+    assert await registry.execute("mail_check", {}, context={"pincer_user_id": "alice"}) == "shared@shared.example.com"
+    assert asked == ["alice", "alice"]
+
+    # A complete own entry never asks the fallback.
+    await SettingsService(settings_db).update(_MailSettings, APP, {"host": "mail.example.com"})
+    await SettingsService(settings_db).update(_MailSettings, USER, {"accounts.primary.username": "alice"}, user="alice")
+    assert await registry.execute("mail_check", {}, context={"pincer_user_id": "alice"}) == "alice@mail.example.com"
+    assert len(asked) == 2
+
+
 async def test_injected_settings_override_a_sent_argument(settings_db: str) -> None:
     await SettingsService(settings_db).update(_MailSettings, APP, {"host": "mail.example.com"})
     await SettingsService(settings_db).update(_MailSettings, USER, {"accounts.primary.username": "alice"}, user="alice")

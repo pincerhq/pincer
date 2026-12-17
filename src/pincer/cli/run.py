@@ -315,6 +315,19 @@ def _telemetry_provider_or_exit(settings: Settings) -> Provider | None:
     return setup.provider
 
 
+async def _warn_if_system_mailbox_on(settings: Settings) -> None:
+    """Warn at startup while the temporary `tools.email.use_system_mailbox`
+    switch is on (issue #504). Never stops startup: the email tools check
+    the switch again on each call."""
+    from pincer.db.engine import get_database_url
+    from pincer.tools.builtin.email_tools import warn_if_system_mailbox_on
+
+    try:
+        await warn_if_system_mailbox_on(get_database_url(settings.db_path))
+    except Exception:
+        logger.debug("Reading tools.email.use_system_mailbox at startup failed", exc_info=True)
+
+
 async def _build_core(settings: Settings) -> CoreComponents:
     from pincer.config.pricing import load_price_table
     from pincer.core.agent import Agent
@@ -329,6 +342,7 @@ async def _build_core(settings: Settings) -> CoreComponents:
     # One migration for the whole process; the stores' own checks are
     # process-cached and become a no-op after this.
     await init_database(settings.db_path)
+    await _warn_if_system_mailbox_on(settings)
 
     # Storage encryption: refuse encrypted storage the key does not open (so
     # skills and the workspace never use it half-working), and encrypt what

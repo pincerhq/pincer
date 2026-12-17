@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+type EntryFallback[E: RuntimeEntry] = Callable[[str | None], Awaitable[E | None]]
+"""What `ToolRegistry.set_entry_fallback` takes: the identity in, a complete entry or None out."""
+
 MAX_RESULT_CHARS = 8000
 """Longest tool result handed to the LLM; longer ones are cut by `cap_output`."""
 
@@ -131,6 +134,7 @@ class ToolRegistry:
         self._tools: dict[str, ToolDef] = {}
         self._approval_policy = approval_policy or ApprovalPolicy()
         self._companions: dict[str, tuple[str, ...]] = {}
+        self._entry_fallbacks: dict[type[RuntimeEntry], EntryFallback[RuntimeEntry]] = {}
 
     @property
     def has_tools(self) -> bool:
@@ -171,6 +175,13 @@ class ToolRegistry:
             file_path_params=file_path_params,
         )
         logger.info("Registered tool: %s", name)
+
+    def set_entry_fallback[E: RuntimeEntry](self, model: type[E], fallback: EntryFallback[E]) -> None:
+        """Have *fallback* supply *model* when the calling identity's own entry
+        is incomplete: it gets the identity (None without one) and returns a
+        complete *model*, or None to answer "not configured" as without it.
+        Asked on each call, so it may read settings that change at runtime."""
+        self._entry_fallbacks[model] = fallback  # type: ignore[assignment]  # keyed by its model
 
     def add_companions(self, tools: Iterable[str], companions: Sequence[str]) -> None:
         """Say that each of *tools* is used together with *companions*: a turn whose tool selection
@@ -276,6 +287,9 @@ class ToolRegistry:
                 else:
                     value = await settings.get_entry(model, user)
                     needed = value.missing()
+                    fallback = self._entry_fallbacks.get(model) if needed else None
+                    if fallback and (substitute := await fallback(user)) is not None:
+                        value, needed = substitute, []
                 if needed:
                     return f"{name} is not configured: missing {', '.join(needed)}. Add them in Settings."
                 injected[param_name] = value

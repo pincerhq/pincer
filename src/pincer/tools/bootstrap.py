@@ -199,6 +199,7 @@ def _register_builtins(tools: ToolRegistry, settings: Settings, report: dict[str
 def _register_email_tools(tools: ToolRegistry, report: dict[str, int]) -> None:
     from pincer.tools.attachments import ATTACHMENTS_HINT, attachments_param
     from pincer.tools.builtin.email_tools import (
+        EmailAccount,
         email_check,
         email_empty_folder,
         email_list_folders,
@@ -208,7 +209,13 @@ def _register_email_tools(tools: ToolRegistry, report: dict[str, int]) -> None:
         email_search,
         email_send,
         email_trash,
+        system_account,
     )
+
+    # Temporary (issue #504): an identity without a complete mailbox uses
+    # the system mailbox while an admin has `tools.email.use_system_mailbox`
+    # on. A call without an identity (an MCP export) still gets "not configured".
+    tools.set_entry_fallback(EmailAccount, lambda user: system_account(pincer_user_id=user))
 
     tools.register(
         name="email_check",
