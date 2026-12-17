@@ -37,6 +37,15 @@ _OLD_ENV = (
 )
 
 
+def _mail_env_names() -> set[str]:
+    """Every env var the registry reads for `tools.email` and `system.mail`:
+    the canonical `PINCER_TOOLS__EMAIL__*` / `PINCER_SYSTEM__MAIL__*` names and
+    the old `PINCER_EMAIL_*` aliases."""
+    registry = runtime_registry.get_registry()
+    specs = [*registry.by_key.values(), *registry.by_pattern.values()]
+    return {name for s in specs if s.key.startswith(("tools.email.", "system.mail.")) for name in s.env_names}
+
+
 @pytest.fixture
 def env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rebuild_runtime_registry: Callable[[], None]
@@ -45,7 +54,7 @@ def env(
     `rebuild()`: the registry reads the env once, when it is built."""
     monkeypatch.chdir(tmp_path)  # no .env of the developer's
     monkeypatch.setenv("PINCER_SETTINGS_ENCRYPTION_KEY", KEY)
-    for var in _OLD_ENV:
+    for var in _mail_env_names():
         monkeypatch.delenv(var, raising=False)
     get_settings_relaxed.cache_clear()
     rebuild_runtime_registry()

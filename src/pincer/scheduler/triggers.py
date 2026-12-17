@@ -32,7 +32,11 @@ from pincer.integrations.google.quota import is_google_outage
 from pincer.integrations.google.tools_calendar import fetch_events
 from pincer.services.scheduler import EventTriggerService
 
-_UID_RE = re.compile(r"UID:\s*(\d+)")
+# email_check's listing: one "- UID: <n>" line per mail, under a header line.
+# Anchored to the line start, so a Subject or From holding "UID: 5" is not read.
+_UID_RE = re.compile(r"^- UID:\s*(\d+)", re.MULTILINE)
+# email_check's answer for an inbox with nothing unread.
+_EMPTY_INBOX = "No unread emails"
 
 # Upcoming-event reminder (Q11): checked every tick, one message per event.
 CALENDAR_TICK_S = 60
@@ -148,15 +152,18 @@ class EventTriggerManager:
             return
 
         result = await email_check(limit=10, account=account)
-        if not isinstance(result, str) or "Error" in result:
-            return  # a failed check says nothing about what is unread
-
-        current_uids = set() if "No unread" in result else set(_UID_RE.findall(result))
-        if not current_uids:
+        if not isinstance(result, str):
+            return
+        # Match email_check's own sentinels as prefixes only: the listing holds
+        # sender-controlled Subject and From text.
+        if result.startswith(_EMPTY_INBOX):
             # A successful check of an empty inbox: the mailbox is learned
             # (nothing unread), so the next unread mail is announced as new.
             self._seen_email_uids = set()
             return
+        current_uids = set(_UID_RE.findall(result))
+        if not current_uids:
+            return  # a failed check (or one we cannot read) says nothing about what is unread
 
         if self._seen_email_uids is None:
             self._seen_email_uids = current_uids

@@ -11,6 +11,8 @@ from pincer.cli._shared import console
 if TYPE_CHECKING:
     from pathlib import Path
 
+SETTINGS_KEY_ENV = "PINCER_SETTINGS_ENCRYPTION_KEY"
+
 
 def init() -> None:
     """Interactive setup wizard — zero to running in 5 minutes."""
@@ -161,9 +163,6 @@ def init() -> None:
             expand=False,
         )
     )
-
-
-SETTINGS_KEY_ENV = "PINCER_SETTINGS_ENCRYPTION_KEY"
 
 
 def settings_key_line(env_path: Path, needed: bool) -> str | None:

@@ -12,6 +12,11 @@ from pincer.scheduler.triggers import EventTriggerManager
 from pincer.services.settings import SettingsService
 from pincer.tools.builtin.email_tools import EmailAccount
 
+_MAILBOX = EmailAccount(
+    imap_host="imap.example.com", smtp_host="smtp.example.com", username="u1@example.com", password=SecretStr("pw")
+)
+_SEEN_MAILBOX = ("u1", _MAILBOX.imap_host, _MAILBOX.imap_port, _MAILBOX.username)
+
 
 @pytest_asyncio.fixture
 async def trigger_mgr(tmp_path):
@@ -105,14 +110,6 @@ class TestStartStop:
 
         assert mgr._running is False
         assert len(mgr._tasks) == 0
-
-
-_MAILBOX = EmailAccount(
-    imap_host="imap.example.com", smtp_host="smtp.example.com", username="u1@example.com", password=SecretStr("pw")
-)
-
-
-_SEEN_MAILBOX = ("u1", _MAILBOX.imap_host, _MAILBOX.imap_port, _MAILBOX.username)
 
 
 @pytest.fixture
@@ -263,6 +260,46 @@ class TestCheckNewEmails:
             await trigger_mgr._check_new_emails()
 
         assert trigger_mgr._seen_email_uids == {"101"}
+
+    async def test_a_failed_search_keeps_what_was_seen(self, trigger_mgr, owner_mailbox):
+        """`IMAP search failed: NO` has no UIDs but is no empty inbox: resetting
+        the seen set would announce every still-unread mail as new next pass."""
+        fake_settings = MagicMock()
+        fake_settings.default_user_id = "u1"
+        trigger_mgr._seen_email_uids = {"101"}
+        trigger_mgr._seen_mailbox = _SEEN_MAILBOX
+
+        with (
+            patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", return_value="IMAP search failed: NO"),
+        ):
+            await trigger_mgr._check_new_emails()
+
+        assert trigger_mgr._seen_email_uids == {"101"}
+
+    @pytest.mark.parametrize("subject", ["No unread notices", "Error: build failed", "re: UID: 999"])
+    async def test_a_subject_is_not_read_as_a_sentinel(self, trigger_mgr, owner_mailbox, subject):
+        """Subject and From are the sender's text: only email_check's own header
+        and UID lines count, so this new mail is announced like any other."""
+        fake_settings = MagicMock()
+        fake_settings.default_user_id = "u1"
+        trigger_mgr._seen_email_uids = {"101"}
+        trigger_mgr._seen_mailbox = _SEEN_MAILBOX
+        email_result = (
+            "Unread: 2 email(s) in INBOX. Showing 2:\n\n"
+            f"- UID: 103\n  From: a@example.com\n  Subject: {subject}\n  Date: today\n"
+            "- UID: 101\n  From: b@example.com\n  Subject: Old\n  Date: today"
+        )
+
+        with (
+            patch("pincer.scheduler.triggers.get_settings", return_value=fake_settings),
+            patch("pincer.tools.builtin.email_tools.tools.email_check", return_value=email_result),
+        ):
+            await trigger_mgr._check_new_emails()
+
+        trigger_mgr._router.send_to_user.assert_awaited_once()
+        assert "1 new email" in trigger_mgr._router.send_to_user.call_args[0][1]
+        assert trigger_mgr._seen_email_uids == {"101", "103"}
 
     async def test_a_removed_mailbox_forgets_its_uids(self, trigger_mgr):
         fake_settings = MagicMock()
