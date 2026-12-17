@@ -365,10 +365,10 @@ async def _set_use_system_mailbox(url: str, on: bool) -> None:
 @pytest.fixture(autouse=True)
 def fresh_system_mailbox_log(monkeypatch: pytest.MonkeyPatch) -> None:
     """The switch's warning is logged once per process: give each test a fresh process's state."""
-    from pincer.core.log_once import LogOnce
+    from pincer.core.log_once import LogOncePerKey
     from pincer.tools.builtin.email_tools import tools
 
-    monkeypatch.setattr(tools, "_SYSTEM_MAILBOX_ON_LOG", LogOnce(tools.logger))
+    monkeypatch.setattr(tools, "_SYSTEM_MAILBOX_ON_LOG", LogOncePerKey(tools.logger))
 
 
 def test_the_switch_is_off_by_default_and_has_an_env_var() -> None:
@@ -529,3 +529,50 @@ async def test_pincer_run_warns_at_startup_while_the_switch_is_on(db: str, caplo
     await _set_use_system_mailbox(db, True)
     await _warn_if_system_mailbox_on(settings)
     assert "use_system_mailbox is on" in caplog.text
+
+
+@pytest.mark.parametrize("caller", ["slack:U999", "carol"])
+async def test_a_guest_or_a_deactivated_identity_never_gets_the_system_mailbox(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str, imap_logins: list[EmailAccount], caller: str
+) -> None:
+    """A guest under the identity roster gate reaches the tools as a
+    channel-scoped stand-in id with no profile; a deactivated identity
+    keeps its profile but is not active."""
+    from pincer.tools.builtin.email_tools import account_for
+
+    _system_mailbox_env(env, rebuild)
+    await _set_use_system_mailbox(db, True)
+    identities = IdentityService(db)
+    await identities.create_profile("carol")
+    await identities.set_active("carol", False)
+
+    result = await _tools().execute("email_check", {}, context={"pincer_user_id": caller})
+    assert result.startswith("email_check is not configured: missing")
+    assert await account_for(caller, db) is None
+    assert imap_logins == []
+
+
+async def test_turning_the_switch_on_again_warns_again_without_a_call_in_between(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from pincer.tools.builtin.email_tools import account_for
+
+    _system_mailbox_env(env, rebuild)
+
+    def warnings() -> int:
+        return sum(
+            1 for r in caplog.records if r.levelno == logging.WARNING and "use_system_mailbox is on" in r.getMessage()
+        )
+
+    await _set_use_system_mailbox(db, True)
+    assert await account_for("bob", db) is not None
+    assert await account_for("bob", db) is not None
+    assert warnings() == 1  # once while it stays on
+
+    # Off and on again with no email call in between.
+    await _set_use_system_mailbox(db, False)
+    await _set_use_system_mailbox(db, True)
+    assert await account_for("bob", db) is not None
+    assert warnings() == 2
