@@ -349,7 +349,7 @@ def require_foreign_key_aware_rename(bind: sa.Connection) -> None:
 
 
 def rename_settings(bind: sa.Connection, renamed: Mapping[str, str]) -> None:
-    """Apply a frozen copy of `pincer.config.runtime._registry.RENAMED` to the
+    """Apply a frozen copy of `pincer.config.runtime.registry.RENAMED` to the
     stored runtime settings: each old key becomes its new key, for the app row
     and every identity's.
 

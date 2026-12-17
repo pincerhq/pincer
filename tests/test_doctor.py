@@ -2778,7 +2778,7 @@ def test_runtime_settings_warn_on_secrets_without_the_key(tmp_path):
 
 def test_runtime_settings_name_keys_awaiting_their_rename(tmp_path):
     from pincer.config.runtime import APP, RuntimeSettings
-    from pincer.config.runtime._registry import override_registry
+    from pincer.config.runtime.registry import override_registry
 
     class Renamed(RuntimeSettings, namespace="tools.renamed", scopes={APP}):
         host: str = ""
@@ -2801,6 +2801,52 @@ def test_runtime_settings_skip_without_the_table(tmp_path):
     assert result.status == CheckStatus.SKIPPED
 
 
+def test_runtime_settings_warn_on_secrets_the_key_does_not_open(tmp_path, monkeypatch):
+    """A changed key fails every stored secret, and tools then say "not
+    configured": doctor opens each one with the key it is given."""
+    import base64
+    import os
+    import sqlite3
+
+    from pincer.config import get_settings_relaxed
+    from pincer.config.runtime import crypto
+
+    saved_with = base64.urlsafe_b64encode(os.urandom(32)).decode()
+    monkeypatch.setenv("PINCER_SETTINGS_ENCRYPTION_KEY", saved_with)
+    get_settings_relaxed.cache_clear()
+    row_id = "01890000-0000-7000-8000-0000000000aa"
+    sealed = crypto.seal("pw", row_id=row_id, key="tools.gone.password")
+    get_settings_relaxed.cache_clear()
+    cfg = _settings_db(tmp_path)
+    with sqlite3.connect(cfg.db_path) as conn:
+        conn.execute(
+            "INSERT INTO pincer_settings (id, key, secret, key_version, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (row_id, "tools.gone.password", sealed.value, sealed.key_version, "2026-12-17T00:00:00.000+00:00"),
+        )
+    doctor = SecurityDoctor(config_dir=tmp_path, data_dir=tmp_path)
+
+    cfg.settings_encryption_key = SecretStr(saved_with)
+    assert "do not open" not in doctor._check_runtime_settings(cfg).message
+
+    cfg.settings_encryption_key = SecretStr(base64.urlsafe_b64encode(os.urandom(32)).decode())
+    result = doctor._check_runtime_settings(cfg)
+    assert result.status == CheckStatus.WARNING
+    assert result.message.startswith("1 of 1 stored secret setting(s) do not open")
+
+
+def test_stored_settings_verdict_reports_the_first_problem():
+    from pincer.security.doctor import stored_settings_verdict
+    from pincer.services.settings import StoredSettings
+
+    assert stored_settings_verdict(StoredSettings(table=False), key_set=True)[0] == CheckStatus.SKIPPED
+    assert stored_settings_verdict(StoredSettings(table=True), key_set=False)[0] == CheckStatus.PASS
+    both = StoredSettings(table=True, orphans=["tools.x.y"], secrets=2, unreadable=2)
+    assert "not set" in stored_settings_verdict(both, key_set=False)[1]
+    assert "2 of 2" in stored_settings_verdict(both, key_set=True)[1]
+    many = StoredSettings(table=True, orphans=[f"tools.x.k{i:02}" for i in range(12)])
+    assert stored_settings_verdict(many, key_set=True)[1].endswith("tools.x.k09 (+2 more)")
+
+
 @pytest.mark.parametrize("error", ["OperationalError", "ProgrammingError"])
 def test_runtime_settings_warn_when_the_stored_rows_cannot_be_read(tmp_path, monkeypatch, error):
     """A locked or unreachable database is not "no table yet": it warns."""
@@ -2808,7 +2854,7 @@ def test_runtime_settings_warn_when_the_stored_rows_cannot_be_read(tmp_path, mon
 
     import pincer.services.settings as service
 
-    def fail(_path):
+    def fail(*_args):
         raise getattr(exc, error)("SELECT", {}, Exception("database is locked"))
 
     monkeypatch.setattr(service, "stored_settings", fail)

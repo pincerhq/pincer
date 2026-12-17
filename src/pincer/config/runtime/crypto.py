@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from pincer.config.runtime._model import SettingsError
+from pincer.config.runtime.model import SettingsError
 
 KEY_VERSION = 1
 _NONCE = 12
@@ -33,11 +33,15 @@ class Sealed:
     key_version: int
 
 
+def decode_key(raw: str) -> bytes | None:
+    """The key of a `PINCER_SETTINGS_ENCRYPTION_KEY` value; None when it is empty."""
+    return base64.urlsafe_b64decode(raw.encode()) if raw else None
+
+
 def _key() -> bytes | None:
     from pincer.config import get_settings_relaxed
 
-    raw = get_settings_relaxed().settings_encryption_key.get_secret_value()
-    return base64.urlsafe_b64decode(raw.encode()) if raw else None
+    return decode_key(get_settings_relaxed().settings_encryption_key.get_secret_value())
 
 
 def has_key() -> bool:
@@ -58,9 +62,10 @@ def seal(plaintext: str, *, row_id: str, key: str) -> Sealed:
     return Sealed(base64.urlsafe_b64encode(nonce + sealed).decode(), KEY_VERSION)
 
 
-def open_sealed(sealed: Sealed, *, row_id: str) -> str | None:
-    """The plaintext, or None when the key is missing, of another version, or does not open it."""
-    secret = _key()
+def open_sealed(sealed: Sealed, *, row_id: str, key: bytes | None = None) -> str | None:
+    """The plaintext, or None when the key is missing, of another version, or
+    does not open it. `key` defaults to the configured one."""
+    secret = key if key is not None else _key()
     if secret is None or sealed.key_version != KEY_VERSION:
         return None
     try:

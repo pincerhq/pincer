@@ -16,11 +16,17 @@ resolution rules and the encryption of secrets. It touches no database, as
 config sits below the data layer; reading and writing the rows is
 `pincer.services.settings` (`SettingsService.get`, `explain`, `update`).
 See docs/core-components/settings.md.
+
+The names below are the API for writing and using settings. The modules
+are a second-level API for the layers that store them (services,
+repositories, the tool registry, migrations): `model` (the base classes and
+errors), `registry` (the registered namespaces), `resolve` (the resolution
+and change rules over stored rows) and `crypto` (sealing secrets).
 """
 
 from __future__ import annotations
 
-from pincer.config.runtime._model import (
+from pincer.config.runtime.model import (
     APP,
     USER,
     AppOnly,
@@ -33,8 +39,8 @@ from pincer.config.runtime._model import (
     UnknownNamespaceError,
     UserOnly,
 )
-from pincer.config.runtime._registry import get_registry
-from pincer.config.runtime._resolve import flatten, namespace_named, schema
+from pincer.config.runtime.registry import get_registry
+from pincer.config.runtime.resolve import flatten, namespace_named, schema
 
 __all__ = [
     "APP",

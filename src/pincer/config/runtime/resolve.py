@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import structlog
 from pydantic import SecretStr
 
-from pincer.config.runtime import _crypto
-from pincer.config.runtime._model import (
+from pincer.config.runtime import crypto
+from pincer.config.runtime.model import (
     APP,
     USER,
     RuntimeEntry,
@@ -20,12 +20,12 @@ from pincer.config.runtime._model import (
     SettingsError,
     UnknownNamespaceError,
 )
-from pincer.config.runtime._registry import get_registry
+from pincer.config.runtime.registry import get_registry
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from pincer.config.runtime._registry import CollectionSpec, FieldSpec, NamespaceSpec
+    from pincer.config.runtime.registry import CollectionSpec, FieldSpec, NamespaceSpec
 
 logger = structlog.get_logger(__name__)
 
@@ -73,22 +73,26 @@ def collection_for(entry: type[RuntimeEntry]) -> tuple[NamespaceSpec, Collection
 
 
 @dataclass
-class Layers:
-    """One namespace's stored rows, by scope and key. For the app view the
-    user layer is empty."""
+class Layers[R: StoredRow]:
+    """One namespace's stored rows, by scope and key, typed as the caller's
+    rows (the service's are `RuntimeSetting`). For the app view the user
+    layer is empty."""
 
-    app: dict[str, StoredRow] = field(default_factory=dict)
-    user: dict[str, StoredRow] = field(default_factory=dict)
+    app: dict[str, R] = field(default_factory=dict)
+    user: dict[str, R] = field(default_factory=dict)
 
     @classmethod
-    def of(cls, rows: Iterable[StoredRow]) -> Layers:
-        layers = cls()
+    def of(cls, rows: Iterable[R]) -> Layers[R]:
+        layers: Layers[R] = cls()
         for row in rows:
             (layers.app if row.profile_id is None else layers.user)[row.key] = row
         return layers
 
-    def layer(self, scope: Scope) -> dict[str, StoredRow]:
+    def layer(self, scope: Scope) -> dict[str, R]:
         return self.user if scope == USER else self.app
+
+    def keys_by_scope(self) -> dict[Scope, Iterable[str]]:
+        return {APP: self.app.keys(), USER: self.user.keys()}
 
 
 def entry_ids(coll: CollectionSpec, keys_by_scope: dict[Scope, Iterable[str]]) -> set[str]:
@@ -109,7 +113,7 @@ def _decode(spec: FieldSpec, row: StoredRow) -> Any:
     if spec.secret:
         if row.secret is None:
             return _ABSENT
-        plain = _crypto.open_sealed(_crypto.Sealed(row.secret, row.key_version or 0), row_id=row.id)
+        plain = crypto.open_sealed(crypto.Sealed(row.secret, row.key_version or 0), row_id=row.id)
         if plain is None:
             logger.warning("settings_secret_unreadable", key=row.key)
             return _ABSENT
@@ -127,7 +131,7 @@ class Resolved:
     rows loaded once: its model, each field's source, what is missing."""
 
     ns: NamespaceSpec
-    layers: Layers
+    layers: Layers[Any]
 
     def _resolve(self, spec: FieldSpec, key: str) -> tuple[Any, Source]:
         """user row → app row → (an entry field: its namespace-level field) → env → default."""
@@ -142,8 +146,7 @@ class Resolved:
         return spec.default, "default"
 
     def ids(self, coll: CollectionSpec) -> list[str]:
-        layers = {APP: self.layers.app.keys(), USER: self.layers.user.keys()}
-        return sorted(entry_ids(coll, layers))  # type: ignore[arg-type]
+        return sorted(entry_ids(coll, self.layers.keys_by_scope()))
 
     def _entry_values(self, coll: CollectionSpec, entry_id: str) -> dict[str, tuple[Any, Source]]:
         return {name: self._resolve(spec, coll.entry_key(entry_id, name)) for name, spec in coll.fields.items()}
@@ -159,18 +162,28 @@ class Resolved:
             values[name] = {entry_id: self.entry(coll, entry_id) for entry_id in self.ids(coll)}
         return self.ns.model.model_validate(values)
 
-    def explain(self) -> dict[str, Any]:
+    def explain(self, scope: Scope | None = None) -> dict[str, Any]:
         """Each field's value and source; a secret's value is `{"set": bool}`.
-        Collections list the entries that exist."""
+        Collections list the entries that exist. With `scope`, only the fields
+        that scope may set, as `schema(scope)` shows: an identity does not see
+        the values (or env-derived sources) of app-only fields."""
+
+        def shown(spec: FieldSpec) -> bool:
+            return scope is None or scope in spec.scopes
+
         out: dict[str, Any] = {}
         for name, spec in self.ns.fields.items():
-            value, source = self._resolve(spec, spec.key)
-            out[name] = {"value": _shown(spec, value), "source": source}
+            if shown(spec):
+                value, source = self._resolve(spec, spec.key)
+                out[name] = {"value": _shown(spec, value), "source": source}
         for name, coll in self.ns.collections.items():
+            if not any(shown(spec) for spec in coll.fields.values()):
+                continue
             out[name] = {
                 entry_id: {
                     field: {"value": _shown(coll.fields[field], value), "source": source}
                     for field, (value, source) in self._entry_values(coll, entry_id).items()
+                    if shown(coll.fields[field])
                 }
                 for entry_id in self.ids(coll)
             }
@@ -241,7 +254,11 @@ def _field_for(ns: NamespaceSpec, rel: str) -> tuple[FieldSpec | None, str]:
 def plan_changes(ns: NamespaceSpec, scope: Scope, changes: dict[str, Any]) -> dict[str, tuple[FieldSpec, Any]]:
     """Each change as (its field, its validated value; None to reset), keyed
     by full key. Every key is checked against its scopes and every value
-    validated first; any refusal raises `SettingsError` naming each key."""
+    validated first; any refusal raises `SettingsError` naming each key.
+
+    An empty secret (`""`) leaves the stored one as it is: the API never
+    returns a secret, so a form that sends every field sends `""` for an
+    untouched password. `None` is how a secret is reset."""
     errors: dict[str, str] = {}
     planned: dict[str, tuple[FieldSpec, Any]] = {}
     for rel, value in changes.items():
@@ -252,6 +269,8 @@ def plan_changes(ns: NamespaceSpec, scope: Scope, changes: dict[str, Any]) -> di
             errors[rel] = f"cannot be set in the {scope} scope"
         elif value is None:
             planned[f"{ns.namespace}.{rel}"] = (spec, None)
+        elif spec.secret and _empty_secret(value):
+            continue
         else:
             try:
                 planned[f"{ns.namespace}.{rel}"] = (spec, spec.validate(value))
@@ -262,8 +281,13 @@ def plan_changes(ns: NamespaceSpec, scope: Scope, changes: dict[str, Any]) -> di
     return planned
 
 
+def _empty_secret(value: Any) -> bool:
+    raw = value.get_secret_value() if isinstance(value, SecretStr) else value
+    return isinstance(raw, str) and not raw
+
+
 def check_entry_limits(
-    ns: NamespaceSpec, layers: Layers, scope: Scope, planned: dict[str, tuple[FieldSpec, Any]]
+    ns: NamespaceSpec, layers: Layers[Any], scope: Scope, planned: dict[str, tuple[FieldSpec, Any]]
 ) -> None:
     """Refuse a change after which a view (`layers`: the app's alone, or an
     identity's over the app's) would see more entries than a collection
@@ -272,7 +296,7 @@ def check_entry_limits(
     written = set(layers.layer(scope))
     for key, (_, value) in planned.items():
         (written.discard if value is None else written.add)(key)
-    before: dict[Scope, Iterable[str]] = {APP: layers.app.keys(), USER: layers.user.keys()}
+    before = layers.keys_by_scope()
     after: dict[Scope, Iterable[str]] = {**before, scope: written}
     for name, coll in ns.collections.items():
         limit = coll.collection.max_entries

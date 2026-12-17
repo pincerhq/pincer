@@ -148,8 +148,11 @@ InteractiveIdentity = Annotated[AuthIdentity, Depends(require_interactive)]
 
 
 async def require_admin(identity: CurrentIdentity, identities: IdentityServiceDep) -> AuthIdentity:
-    """Only an active identity marked admin (`pincer identity set <name> --admin`)
-    may do this: read or change the app-level settings."""
+    """Only an active identity marked admin (`pincer identity set <name> --admin`),
+    in a signed-in session, may do this: read or change the app-level settings.
+    An admin's API key cannot: it is long-lived and often embedded somewhere,
+    and app settings hold shared hosts and credentials."""
+    require_interactive(identity)
     profile = await identities.profile(identity.pincer_user_id)
     if profile is None or not profile.get("active") or not profile.get("is_admin"):
         raise HTTPException(status_code=403, detail="This action requires an admin identity")

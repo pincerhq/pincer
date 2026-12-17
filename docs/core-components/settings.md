@@ -71,7 +71,7 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
 ```
 
 - **Scopes.** `scopes=` gives the default scopes of every field in the model. `AppOnly` or `UserOnly` in a field's `Annotated` metadata overrides them. A field allowed in both scopes is inherited: with no user row, the app row applies.
-- **Secrets.** A `SecretStr` field is a secret. It is encrypted when stored, and the API never returns it (see below).
+- **Secrets.** A `SecretStr` field (or `SecretStr | None`) is a secret. It is encrypted when stored, and the API never returns it (see below). A `SecretStr` inside another type (`dict[str, SecretStr]`, `list[SecretStr]`) is refused when the registry is built: it would be stored as its mask, `**********`.
 - **Defaults.** Every field needs a default.
 - **Validation.** Use ordinary pydantic types, constraints and field validators. A field validator checks one value. Rules that span several fields belong in `missing()`.
 - **Completeness is separate from validity.** Saving checks each value but never refuses a partial setup: a user can save a username before the server is set. `missing()` returns the fields still needed before the namespace can be used. A namespace's missing list is its own `missing()` plus the `missing()` of each collection entry that exists, as `<collection>.<id>.<field>`. Whether an entry must exist at all is the namespace's own rule. A tool that needs one entry takes the entry model, and the entry says what it lacks.
@@ -90,7 +90,7 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
 
 ### The registry
 
-Defining a class does not turn the namespace on. Each namespace is listed in `NAMESPACES` in `src/pincer/config/runtime/_registry.py`, so whether a namespace exists never depends on which modules a process happened to import.
+Defining a class does not turn the namespace on. Each namespace is listed in `NAMESPACES` in `src/pincer/config/runtime/registry.py`, so whether a namespace exists never depends on which modules a process happened to import.
 
 The registry is built once per process. A broken schema stops `pincer run` and the API at startup, in these cases:
 
@@ -150,6 +150,10 @@ For each call, `ToolRegistry`:
 
 The parameter is not part of the tool's schema, so the model cannot pass it. Tests call the handler with a model directly.
 
+- **A namespace or one entry.** A parameter typed as the namespace model gets the whole namespace. A parameter typed as a collection's entry model gets that collection's `default` entry, with its fallbacks filled in, even before the entry has a row (its `missing()` then names what to set). A tool that works on another entry reads it through `SettingsService.get_entry(..., entry_id=...)`.
+- **Checked at registration.** The parameter's type must be the model alone: `EmailAccount | None` is refused, since it would be neither injected nor hidden. The model must be registered (a namespace in `NAMESPACES`, or the entry model of one of its collections). Either mistake raises `SettingsSchemaError` when the tool is registered, not on its first call.
+- **No identity means the app's values.** When the context has no `pincer_user_id` (an MCP export, for example), or the name has no profile, the tool resolves with the app layer alone: the app settings are the shared default for everyone. A value that must belong to one identity, such as a mailbox password, goes in a user-only field (`UserOnly`, or an entry model with `scopes={USER}`). With no identity that field is unset, so `missing()` names it and the tool answers "not configured" instead of using anyone's credentials.
+
 ---
 
 ## Secrets
@@ -164,6 +168,8 @@ The parameter is not part of the tool's schema, so the model cannot pass it. Tes
 - Each sealed value is bound to its row's id. A ciphertext copied into another row, whether another field's or another identity's, does not open. The row itself can change its key (a rename) or its profile (a merge) without being sealed again.
 - `key_version` records which key sealed a value. There is one key today, and a value sealed with another version is treated as unreadable.
 - The API never returns a secret, not even part of one. A read shows only `{"set": true}`.
+- Since a form never gets the secret back, an empty secret (`""`) in a change leaves the stored one as it is. Send `null` to reset it.
+- **The key cannot be rotated yet.** Changing `PINCER_SETTINGS_ENCRYPTION_KEY` makes every stored secret unreadable: tools report them as not configured, and `pincer doctor` warns with how many do not open. Restore the old key, or save the secrets again under the new one.
 
 ---
 
@@ -176,14 +182,15 @@ The parameter is not part of the tool's schema, so the model cannot pass it. Tes
 | `GET`, `PATCH /api/settings/app/{namespace}` | Admins |
 | `GET`, `PATCH /api/me/settings/{namespace}` | The signed-in identity, for its own settings |
 
-**`GET`** returns each field's value and source, and what is still missing:
+**`GET`** returns the value and source of each field the view's scope may set (the user scope for `/api/me/…`, the app scope for `/api/settings/app/…`, as in the schema), and everything still missing. An identity does not see the values of app-only fields:
 
 ```json
 {
   "namespace": "tools.email",
   "values": {
-    "imap_host": {"value": "mail.example.com", "source": "app"},
-    "accounts": {"primary": {"username": {"value": "alice", "source": "user"},
+    "signature": {"value": "Alice", "source": "user"},
+    "accounts": {"primary": {"imap_host": {"value": "mail.example.com", "source": "app"},
+                             "username": {"value": "alice", "source": "user"},
                              "password": {"value": {"set": true}, "source": "user"}}}
   },
   "missing": []
@@ -204,7 +211,7 @@ The parameter is not part of the tool's schema, so the model cannot pass it. Tes
 
 ### Admins
 
-Only admin identities may read or change app-level settings. To make an identity an admin, or take it back:
+Only admin identities, in a signed-in session, may read or change app-level settings. An admin's API key gets **403** on these routes: it is long-lived and often embedded somewhere, and app settings hold shared hosts and credentials. It can still reach the identity's own settings under `/api/me/settings/…`. To make an identity an admin, or take it back:
 
 ```bash
 pincer identity set alice --admin
@@ -232,11 +239,11 @@ Changes to one namespace run one at a time: a change holds a write lock on its n
 
 ## `pincer doctor`
 
-The `runtime_settings` check is **critical** when the schema does not build. It **warns** in three cases about the stored rows:
-
-- **Renamed keys:** stored keys listed in `RENAMED` whose data migration has not run yet. These rows are ignored until it runs.
-- **Unregistered keys:** stored keys that no registered field claims anymore. These rows are ignored when reading. A renamed field needs a `RENAMED` entry; rows of a removed field can be deleted.
+The `runtime_settings` check is **critical** when the schema does not build. It **warns** in four cases about the stored rows:
 
 - **Missing key:** secret rows are stored but `PINCER_SETTINGS_ENCRYPTION_KEY` is not set.
+- **Wrong key:** stored secrets that the key does not open, typically after the key changed. The check opens each one and reports how many fail.
+- **Renamed keys:** stored keys listed in `RENAMED` whose data migration has not run yet. These rows are ignored until it runs.
+- **Unregistered keys:** stored keys that no registered field claims anymore. These rows are ignored when reading. A renamed field needs a `RENAMED` entry; rows of a removed field can be deleted.
 
 It also warns when the stored rows cannot be read, for example when the database is locked or unreachable. It is skipped only when the database, or its `pincer_settings` table, does not exist yet.

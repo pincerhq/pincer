@@ -1,13 +1,14 @@
 """Runtime settings API: the app-level settings (admins) and the caller's own.
 
-- `GET/PATCH /api/settings/app/{namespace}`: admin identities only.
+- `GET/PATCH /api/settings/app/{namespace}`: admin identities, signed in (not an API key).
 - `GET/PATCH /api/me/settings/{namespace}`: the signed-in identity's own.
 - `GET /api/settings/schema?scope=app|user`: the forms, as JSON Schema.
 
-`GET` returns each field's value and where it came from (`default`, `env`,
-`app`, `user`), and what is still missing. A secret only says whether it is
-set. `PATCH` takes the changed fields, nested like the values
-(`{"accounts": {"primary": {"username": "x"}}}`); `null` resets a field. An
+`GET` returns the value of each field the view's scope may set and where it
+came from (`default`, `env`, `app`, `user`), and what is still missing. A
+secret only says whether it is set. `PATCH` takes the changed fields, nested
+like the values (`{"accounts": {"primary": {"username": "x"}}}`); `null`
+resets a field, and an empty secret leaves the stored one as it is. An
 unknown namespace is 404; an unknown field, a field outside the caller's
 scope or an invalid value is 422, and nothing is saved.
 """

@@ -18,9 +18,9 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, get_args, get_origin
 
-from pydantic import AliasChoices, SecretStr, ValidationError
+from pydantic import AliasChoices, SecretBytes, SecretStr, ValidationError
 
-from pincer.config.runtime._model import (
+from pincer.config.runtime.model import (
     APP,
     SEGMENT,
     Collection,
@@ -190,11 +190,20 @@ class Registry:
 
 
 def _is_secret(annotation: Any) -> bool:
+    """A secret field is `SecretStr`, or `SecretStr | None`."""
     if annotation is SecretStr:
         return True
     if get_origin(annotation) in (typing.Union, types.UnionType):
-        return SecretStr in get_args(annotation)
+        return {arg for arg in get_args(annotation) if arg is not type(None)} == {SecretStr}
     return False
+
+
+def _mentions_secret(annotation: Any) -> bool:
+    """`SecretStr` or `SecretBytes` anywhere in the type (`dict[str, SecretStr]`,
+    `SecretStr | int`, …)."""
+    if annotation in (SecretStr, SecretBytes):
+        return True
+    return any(_mentions_secret(arg) for arg in get_args(annotation))
 
 
 def _marker(info: FieldInfo, kind: type[Any]) -> Any:
@@ -245,6 +254,13 @@ def _field_spec(
     scopes = marker.scopes if marker is not None else owner.settings_scopes
     if not scopes:
         raise SettingsSchemaError(f"{key}: the field has no scope; give the model `scopes=` or mark it")
+    secret = _is_secret(info.annotation)
+    if not secret and _mentions_secret(info.annotation):
+        # Only a whole secret field is sealed; elsewhere `model_dump(mode="json")`
+        # would store the mask ("**********") and lose the value.
+        raise SettingsSchemaError(
+            f"{key}: a secret field is SecretStr or SecretStr | None; split {info.annotation} into such fields"
+        )
     env_names: tuple[str, ...] = ()
     if APP in scopes and env_base is not None:
         env_names = (f"{env_base}__{name}".upper(), *_alias_names(info))
@@ -255,7 +271,7 @@ def _field_spec(
         name=name,
         owner=owner,
         scopes=scopes,
-        secret=_is_secret(info.annotation),
+        secret=secret,
         default=info.get_default(call_default_factory=True),
         env_names=env_names,
         fallback=fallback,

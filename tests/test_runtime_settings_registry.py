@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Annotated
 
 import pytest
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, SecretBytes, SecretStr
 
 import pincer
 from pincer.config.runtime import APP, USER, Collection, RuntimeEntry, RuntimeSettings, SettingsSchemaError
-from pincer.config.runtime._registry import NAMESPACES, build_registry, get_registry
+from pincer.config.runtime.registry import NAMESPACES, build_registry, get_registry
 
 KEYS_FILE = Path(__file__).parent / "fixtures" / "settings_keys.txt"
 
@@ -23,6 +23,15 @@ def _model(namespace: str, **fields: object) -> type[RuntimeSettings]:
     name = f"M_{namespace.replace('.', '_')}"
     model: type[RuntimeSettings] = type(RuntimeSettings)(
         name, (RuntimeSettings,), body, namespace=namespace, scopes={APP}
+    )
+    return model
+
+
+def _typed(namespace: str, **annotations: object) -> type[RuntimeSettings]:
+    """Like `_model`, with each field's type given and None as its default."""
+    body = {"__annotations__": annotations, **dict.fromkeys(annotations)}
+    model: type[RuntimeSettings] = type(RuntimeSettings)(
+        f"T_{namespace.replace('.', '_')}", (RuntimeSettings,), body, namespace=namespace, scopes={APP}
     )
     return model
 
@@ -181,6 +190,20 @@ def test_an_exported_alias_beats_the_canonical_name_in_a_dotenv_file(
     assert spec.env_value == "from-file.example.com"
 
 
+@pytest.mark.parametrize("annotation", [dict[str, SecretStr], list[SecretStr], SecretStr | int, SecretBytes], ids=str)
+def test_a_secret_is_a_whole_field(annotation: object) -> None:
+    """`model_dump(mode="json")` masks a SecretStr nested in another type: the
+    stored value would be "**********", so such a field is refused."""
+    model = _typed("tools.nestedsecret", keys=annotation)
+    with pytest.raises(SettingsSchemaError, match="a secret field is SecretStr"):
+        build_registry([model])
+
+
+def test_an_optional_secret_is_a_secret() -> None:
+    model = _typed("tools.optsecret", password=SecretStr | None)
+    assert build_registry([model]).by_key["tools.optsecret.password"].secret
+
+
 def test_the_shipped_registry_builds() -> None:
     get_registry()
 
@@ -206,7 +229,7 @@ def _settings_subclasses() -> set[type[RuntimeSettings]]:
 
 def test_every_settings_model_in_src_is_registered() -> None:
     forgotten = _settings_subclasses() - set(NAMESPACES)
-    assert not forgotten, f"add to NAMESPACES in pincer/config/runtime/_registry.py: {sorted(map(str, forgotten))}"
+    assert not forgotten, f"add to NAMESPACES in pincer/config/runtime/registry.py: {sorted(map(str, forgotten))}"
 
 
 def test_registered_keys_match_the_committed_list() -> None:
@@ -220,11 +243,11 @@ def test_pincer_run_refuses_a_broken_schema(monkeypatch: pytest.MonkeyPatch) -> 
     import typer
 
     from pincer.cli.run import _refuse_broken_runtime_settings
-    from pincer.config.runtime import _registry
+    from pincer.config.runtime import registry
 
-    def broken() -> _registry.Registry:
+    def broken() -> registry.Registry:
         raise SettingsSchemaError("tools.x: claimed by both A and B")
 
-    monkeypatch.setattr(_registry, "_built", broken)
+    monkeypatch.setattr(registry, "_built", broken)
     with pytest.raises(typer.Exit):
         _refuse_broken_runtime_settings()

@@ -159,7 +159,7 @@ class RuntimeSettings(RuntimeEntry):
 
     `class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP})`.
     Defining the class does not register it: it is turned on by listing it in
-    `pincer.config.runtime._registry.NAMESPACES`.
+    `pincer.config.runtime.registry.NAMESPACES`.
     """
 
     settings_namespace: ClassVar[str] = ""

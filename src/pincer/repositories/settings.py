@@ -1,5 +1,5 @@
-"""Runtime settings rows: `pincer_settings`. Only `pincer.services.settings`
-uses this repository."""
+"""Runtime settings rows: `pincer_settings`. Used by the services layer
+(`pincer.services.settings`, and `pincer.services.identity` when it prunes)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy import ColumnElement
 
-    from pincer.config.runtime._crypto import Sealed
+    from pincer.config.runtime.crypto import Sealed
 
 
 def _in_namespace(namespace: str) -> ColumnElement[bool]:
@@ -109,6 +109,8 @@ class RuntimeSettingRepository(BaseRepository[RuntimeSetting, str]):
     async def keys(self) -> list[str]:
         return [str(key) for key in (await self.session.exec(select(col(RuntimeSetting.key)).distinct())).all()]
 
-    async def count_secrets(self) -> int:
-        query = select(func.count()).select_from(RuntimeSetting).where(col(RuntimeSetting.secret).is_not(None))
-        return int((await self.session.exec(query)).one())
+    async def secrets(self) -> list[RuntimeSetting]:
+        """Every row holding a sealed secret."""
+        return list(
+            (await self.session.exec(select(RuntimeSetting).where(col(RuntimeSetting.secret).is_not(None)))).all()
+        )

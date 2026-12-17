@@ -88,7 +88,7 @@ class _MailSettings(RuntimeSettings, namespace="tools.mailtest", scopes={APP}):
 
 @pytest.fixture
 async def settings_db(migrated_db: str, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
-    from pincer.config.runtime._registry import override_registry
+    from pincer.config.runtime.registry import override_registry
     from pincer.db import engine
     from pincer.services.identity import IdentityService
 
@@ -116,10 +116,44 @@ def _mail_registry() -> tuple[ToolRegistry, list[object]]:
 
 
 def test_settings_parameters_stay_out_of_the_schema() -> None:
-    registry, _ = _mail_registry()
+    from pincer.config.runtime.registry import override_registry
+
+    with override_registry([_MailSettings]):
+        registry, _ = _mail_registry()
     schemas = {s["name"]: s["input_schema"] for s in registry.get_schemas()}
     assert set(schemas["mail_check"]["properties"]) == {"limit"}
     assert schemas["mail_status"]["properties"] == {}
+
+
+def test_a_settings_parameter_of_an_unregistered_model_fails_at_registration() -> None:
+    from pincer.config.runtime import SettingsSchemaError
+    from pincer.config.runtime.registry import override_registry
+
+    async def check(*, account: _Mailbox) -> str:
+        return account.host
+
+    with override_registry([]), pytest.raises(SettingsSchemaError, match="tool mail_check: parameter 'account'"):
+        ToolRegistry().register("mail_check", "Check mail", check)
+
+
+def test_an_optional_settings_parameter_is_refused_at_registration() -> None:
+    from pincer.config.runtime import SettingsSchemaError
+    from pincer.config.runtime.registry import override_registry
+
+    async def check(*, account: _Mailbox | None = None) -> str:
+        return ""
+
+    with override_registry([_MailSettings]), pytest.raises(SettingsSchemaError, match="the model alone"):
+        ToolRegistry().register("mail_check", "Check mail", check, {"type": "object", "properties": {}})
+
+
+def test_a_handler_whose_hints_do_not_resolve_registers_without_settings() -> None:
+    async def handler(when: Unresolvable) -> str:  # type: ignore[name-defined]  # noqa: F821
+        return ""
+
+    registry = ToolRegistry()
+    registry.register("odd", "d", handler, {"type": "object", "properties": {"when": {"type": "string"}}})
+    assert registry.get("odd") is not None
 
 
 async def test_a_settings_parameter_gets_the_callers_settings(settings_db: str) -> None:

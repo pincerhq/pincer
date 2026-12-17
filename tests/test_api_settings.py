@@ -13,7 +13,7 @@ from pydantic import SecretStr
 
 from pincer.config import get_settings_relaxed
 from pincer.config.runtime import APP, USER, AppOnly, Collection, RuntimeEntry, RuntimeSettings
-from pincer.config.runtime._registry import override_registry
+from pincer.config.runtime.registry import override_registry
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -59,6 +59,34 @@ def test_app_settings_need_an_admin(api: AuthedApp) -> None:
         assert response.status_code == 403
     assert api.client.get("/api/settings/schema?scope=app", headers=api.jwt_headers).status_code == 403
     assert api.client.get("/api/settings/app/tools.mailapi").status_code == 401
+
+
+def test_an_admins_api_key_cannot_administer_settings(api: AuthedApp) -> None:
+    _make_admin(api)
+    assert api.client.get("/api/settings/app/tools.mailapi", headers=api.jwt_headers).status_code == 200
+    for method in ("get", "patch"):
+        kwargs = {"json": {"host": "x"}} if method == "patch" else {}
+        response = getattr(api.client, method)("/api/settings/app/tools.mailapi", headers=api.api_key_headers, **kwargs)
+        assert response.status_code == 403
+    assert api.client.get("/api/settings/schema?scope=app", headers=api.api_key_headers).status_code == 403
+    # Its own settings stay reachable with the key.
+    assert api.client.get("/api/me/settings/tools.mailapi", headers=api.api_key_headers).status_code == 200
+
+
+def test_each_view_shows_only_the_fields_its_scope_may_set(api: AuthedApp) -> None:
+    """The user view hides app-only fields (their values and env sources), as
+    `schema(scope=user)` does; what is missing is still reported in full."""
+    _make_admin(api)
+    api.client.patch("/api/settings/app/tools.mailapi", json={"host": "mail.internal"}, headers=api.jwt_headers)
+
+    mine = api.client.get("/api/me/settings/tools.mailapi", headers=api.jwt_headers).json()
+    assert "host" not in mine["values"]
+    assert "signature" in mine["values"]
+    assert mine["missing"] == ["signature"]
+
+    app = api.client.get("/api/settings/app/tools.mailapi", headers=api.jwt_headers).json()
+    assert app["values"]["host"] == {"value": "mail.internal", "source": "app"}
+    assert "accounts" not in app["values"]  # its fields are user-only
 
 
 def test_an_admin_changes_app_settings(api: AuthedApp) -> None:

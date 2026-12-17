@@ -11,7 +11,7 @@ import functools
 import inspect
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, get_type_hints
+from typing import TYPE_CHECKING, Any, get_args, get_type_hints
 
 from pincer.exceptions import ToolNotFoundError
 from pincer.tools.approval import ApprovalPolicy
@@ -27,18 +27,36 @@ MAX_RESULT_CHARS = 8000
 """Longest tool result handed to the LLM; longer ones are cut by `cap_output`."""
 
 
-def _settings_parameters(fn: Callable[..., Any]) -> dict[str, type[RuntimeEntry]]:
+def _is_settings_model(hint: Any) -> bool:
     from pincer.config.runtime import RuntimeEntry
+
+    return isinstance(hint, type) and issubclass(hint, RuntimeEntry)
+
+
+def _settings_parameters(fn: Callable[..., Any]) -> dict[str, type[RuntimeEntry]]:
+    from pincer.config.runtime import SettingsSchemaError
 
     try:
         hints = get_type_hints(fn)
-    except Exception:  # an unresolvable annotation: no settings parameter can be told apart
+    except (NameError, TypeError) as e:
+        # An annotation that does not resolve at runtime (a TYPE_CHECKING-only
+        # import): such a handler takes no settings model, which must resolve.
+        logger.debug("Tool handler %r: type hints do not resolve (%s); no settings injected", fn, e)
         return {}
-    return {
-        name: hint
-        for name, hint in hints.items()
-        if name != "return" and isinstance(hint, type) and issubclass(hint, RuntimeEntry)
-    }
+    found: dict[str, type[RuntimeEntry]] = {}
+    for name, hint in hints.items():
+        if name == "return":
+            continue
+        if _is_settings_model(hint):
+            found[name] = hint
+        elif any(_is_settings_model(arg) for arg in get_args(hint)):
+            # `Entry | None` would be neither injected nor hidden: the model
+            # would see a string parameter and the handler get that string.
+            raise SettingsSchemaError(
+                f"{getattr(fn, '__qualname__', fn)}: parameter '{name}' is typed {hint}; "
+                "a settings parameter is the model alone (it is always injected)"
+            )
+    return found
 
 
 _cached_settings_parameters = functools.cache(_settings_parameters)
@@ -52,6 +70,23 @@ def settings_parameters(fn: Callable[..., Any]) -> dict[str, type[RuntimeEntry]]
         return _cached_settings_parameters(fn)
     except TypeError:  # an unhashable callable
         return _settings_parameters(fn)
+
+
+def _check_settings_parameters(tool: str, handler: Callable[..., Any]) -> None:
+    wanted = settings_parameters(handler)
+    if not wanted:
+        return
+    from pincer.config.runtime import RuntimeSettings, SettingsSchemaError, UnknownNamespaceError
+    from pincer.config.runtime.resolve import collection_for, namespace_spec
+
+    for param_name, model in wanted.items():
+        try:
+            if issubclass(model, RuntimeSettings):
+                namespace_spec(model)
+            else:
+                collection_for(model)
+        except UnknownNamespaceError as e:
+            raise SettingsSchemaError(f"tool {tool}: parameter '{param_name}': {e}") from e
 
 
 def cap_output(text: str) -> str:
@@ -118,7 +153,12 @@ class ToolRegistry:
         require_approval: bool = False,
         file_path_params: tuple[str, ...] = (),
     ) -> None:
-        """Register a tool. If parameters is None, auto-generates schema from type hints."""
+        """Register a tool. If parameters is None, auto-generates schema from type hints.
+
+        A handler's settings parameters must be registered models (a namespace
+        in `NAMESPACES`, or the entry model of one of its collections):
+        `SettingsSchemaError` here, not on the first call."""
+        _check_settings_parameters(name, handler)
         if parameters is None:
             parameters = self._schema_from_hints(handler)
 

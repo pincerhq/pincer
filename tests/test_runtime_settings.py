@@ -31,7 +31,7 @@ from pincer.config.runtime import (
     UserOnly,
     schema,
 )
-from pincer.config.runtime._registry import override_registry
+from pincer.config.runtime.registry import override_registry
 from pincer.db.session import session_scope
 from pincer.models.audit import AuditLog
 from pincer.models.settings import RuntimeSetting
@@ -314,6 +314,23 @@ async def test_a_secret_does_not_open_in_another_row(url: str) -> None:
         a.secret, b.secret = b.secret, a.secret
         session.add_all([a, b])
     assert (await SettingsService(url).get(Demo, "alice")).token.get_secret_value() == ""
+
+
+async def test_an_empty_secret_leaves_the_stored_one(url: str) -> None:
+    """A form never gets the secret back, so it sends "" for an untouched
+    password: that changes nothing. `None` resets it."""
+    service = SettingsService(url)
+    await service.update(Demo, USER, {"token": "t0ken", "accounts.primary.password": "pw"}, user="alice")
+    changed = await service.update(
+        Demo, USER, {"token": "", "accounts.primary.password": "", "greeting": "yo"}, user="alice"
+    )
+    assert changed == ["greeting"]
+    settings = await service.get(Demo, "alice")
+    assert settings.token.get_secret_value() == "t0ken"
+    assert settings.accounts["primary"].password.get_secret_value() == "pw"
+
+    await service.update(Demo, USER, {"token": None}, user="alice")
+    assert (await service.get(Demo, "alice")).token.get_secret_value() == ""
 
 
 async def test_a_secret_needs_the_encryption_key(url: str, monkeypatch: pytest.MonkeyPatch) -> None:

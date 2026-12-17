@@ -9,14 +9,14 @@ written in.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
 
 import sqlalchemy as sa
 from fastapi import Depends
 
-from pincer.config.runtime import APP, USER, RuntimeEntry, RuntimeSettings, Scope, SettingsError, _crypto, get_registry
-from pincer.config.runtime._resolve import (
+from pincer.config.runtime import APP, USER, RuntimeEntry, RuntimeSettings, Scope, SettingsError, crypto, get_registry
+from pincer.config.runtime.resolve import (
     Layers,
     Resolved,
     check_entry_limits,
@@ -34,11 +34,13 @@ from pincer.services.audit import to_row
 from pincer.services.base import DatabaseService
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
     from pathlib import Path
 
     from sqlmodel.ext.asyncio.session import AsyncSession
 
-    from pincer.config.runtime._registry import NamespaceSpec
+    from pincer.config.runtime.registry import CollectionSpec, FieldSpec, NamespaceSpec, Registry
+    from pincer.config.runtime.resolve import StoredRow
 
 
 class SettingsService(DatabaseService):
@@ -77,10 +79,12 @@ class SettingsService(DatabaseService):
         return (await self._resolved(namespace_spec(model), user)).explain()
 
     async def view(self, model: type[RuntimeSettings], user: str | None = None) -> dict[str, Any]:
-        """What the settings API shows, from one read: the values with their
-        sources, and what is still missing."""
+        """What the settings API shows, from one read: the values of the
+        fields the view's scope may set (the user scope for `user`, else the
+        app scope) with their sources, and everything still missing."""
         resolved = await self._resolved(namespace_spec(model), user)
-        return {"namespace": model.settings_namespace, "values": resolved.explain(), "missing": resolved.missing()}
+        values = resolved.explain(USER if user is not None else APP)
+        return {"namespace": model.settings_namespace, "values": values, "missing": resolved.missing()}
 
     async def update(
         self,
@@ -123,33 +127,50 @@ class SettingsService(DatabaseService):
                 check_entry_limits(ns, view, scope, planned)
             layers = Layers.of(await repo.rows(ns.namespace, profile_id=profile_id))
 
-            existing = layers.layer(scope)
-            prefix = len(ns.namespace) + 1
-            audited: dict[str, Any] = {}
-            for key, (spec, value) in planned.items():
-                row = existing.get(key)
-                if value is None:
-                    if row is not None:
-                        await repo.remove([row])  # type: ignore[list-item]
-                        audited[key[prefix:]] = None
-                    continue
-                target = repo.stage(row, profile_id=profile_id, key=key)  # type: ignore[arg-type]
-                if spec.secret:
-                    sealed = _crypto.seal(value.get_secret_value(), row_id=target.id, key=key)
-                    repo.write(target, sealed=sealed, actor=actor)
-                    audited[key[prefix:]] = "<redacted>"
-                    continue
-                stored = spec.to_json(value)
-                if row is not None and row.secret is None and row.value == stored:
-                    continue
-                repo.write(target, value=stored, actor=actor)
-                audited[key[prefix:]] = stored
+            audited = await _apply(
+                repo, planned, layers.layer(scope), profile_id=profile_id, actor=actor, prefix=len(ns.namespace) + 1
+            )
             if audited:
                 await _audit(session, ns, scope, user, actor, audited)
         return list(audited)
 
 
-async def _views(repo: RuntimeSettingRepository, ns: NamespaceSpec, profile_id: str | None) -> list[Layers]:
+async def _apply(
+    repo: RuntimeSettingRepository,
+    planned: dict[str, tuple[FieldSpec, Any]],
+    existing: dict[str, RuntimeSetting],
+    *,
+    profile_id: str | None,
+    actor: str | None,
+    prefix: int,
+) -> dict[str, Any]:
+    """Write the planned changes over the scope's `existing` rows: delete a
+    reset, seal a secret, skip a value already stored. Returns what the audit
+    records, by key relative to the namespace (`prefix` cut), secrets
+    redacted."""
+    audited: dict[str, Any] = {}
+    for key, (spec, value) in planned.items():
+        row = existing.get(key)
+        if value is None:
+            if row is not None:
+                await repo.remove([row])
+                audited[key[prefix:]] = None
+            continue
+        if not spec.secret and row is not None and row.secret is None and row.value == spec.to_json(value):
+            continue
+        target = repo.stage(row, profile_id=profile_id, key=key)
+        if spec.secret:
+            repo.write(target, sealed=crypto.seal(value.get_secret_value(), row_id=target.id, key=key), actor=actor)
+            audited[key[prefix:]] = "<redacted>"
+        else:
+            repo.write(target, value=(stored := spec.to_json(value)), actor=actor)
+            audited[key[prefix:]] = stored
+    return audited
+
+
+async def _views(
+    repo: RuntimeSettingRepository, ns: NamespaceSpec, profile_id: str | None
+) -> list[Layers[RuntimeSetting]]:
     """The views a change to one scope can alter: one identity's for a user
     change; for an app change, the app's own and every identity's over it."""
     if profile_id is not None:
@@ -191,41 +212,58 @@ async def merge_identity_settings(session: AsyncSession, from_profile_id: str, t
     for namespace in sorted(registry.by_namespace):
         await repo.lock(namespace)
     rows = await repo.owned([from_profile_id, to_profile_id])
+    drop, move = plan_merge(registry, rows, await repo.app_rows(), from_profile_id, to_profile_id)
+    await repo.remove(drop)
+    await repo.move([row.id for row in move], to_profile_id)
+
+
+def plan_merge[R: StoredRow](
+    registry: Registry, rows: Sequence[R], app_rows: Sequence[R], from_profile_id: str, to_profile_id: str
+) -> tuple[list[R], list[R]]:
+    """(the rows to delete, the rows to move) of an identity merge, from both
+    identities' rows and the app's. See `merge_identity_settings`."""
     kept = {registry.group_of(row.key) for row in rows if row.profile_id == to_profile_id}
-    moving: dict[str, list[RuntimeSetting]] = {}
+    moving: dict[str, list[R]] = {}
     for row in rows:
         if row.profile_id == from_profile_id:
             moving.setdefault(registry.group_of(row.key), []).append(row)
+    seen = _entries_seen(registry, [*rows, *app_rows], exclude=from_profile_id)
 
-    # The entries the target sees today, per collection: its own and the app's.
-    seen: dict[str, set[str]] = {}
-    for row in [*rows, *await repo.app_rows()]:
-        if row.profile_id != from_profile_id and (entry := registry.entry_of(row.key)) is not None:
-            coll, entry_id = entry
-            if (USER if row.profile_id else APP) in coll.fields[row.key.rsplit(".", 1)[1]].scopes:
-                seen.setdefault(coll.prefix, set()).add(entry_id)
+    def entry_of(group: str) -> tuple[CollectionSpec, str] | None:
+        return registry.entry_of(moving[group][0].key)
 
     def order(group: str) -> tuple[int, str]:
-        entry = registry.entry_of(moving[group][0].key)
+        entry = entry_of(group)
         return (0 if entry is not None and entry[1] == entry[0].collection.default else 1, group)
 
-    drop: list[RuntimeSetting] = []
-    move: list[str] = []
+    def fits(entry: tuple[CollectionSpec, str]) -> bool:
+        coll, entry_id = entry
+        return len(seen.get(coll.prefix, set()) | {entry_id}) <= coll.collection.max_entries
+
+    drop: list[R] = []
+    move: list[R] = []
     for group in sorted(moving, key=order):
-        group_rows = moving[group]
-        entry = registry.entry_of(group_rows[0].key)
-        if (
-            group in kept
-            or entry is not None
-            and len(seen.setdefault(entry[0].prefix, set()) | {entry[1]}) > (entry[0].collection.max_entries)
-        ):
-            drop += group_rows
-        else:
-            if entry is not None:
-                seen[entry[0].prefix].add(entry[1])
-            move += [row.id for row in group_rows]
-    await repo.remove(drop)
-    await repo.move(move, to_profile_id)
+        entry = entry_of(group)
+        if group in kept or (entry is not None and not fits(entry)):
+            drop += moving[group]
+            continue
+        if entry is not None:
+            seen.setdefault(entry[0].prefix, set()).add(entry[1])
+        move += moving[group]
+    return drop, move
+
+
+def _entries_seen(registry: Registry, rows: Iterable[StoredRow], *, exclude: str) -> dict[str, set[str]]:
+    """The entries the merge target sees today, per collection prefix: from
+    the rows not owned by `exclude`, in a scope the field allows."""
+    seen: dict[str, set[str]] = {}
+    for row in rows:
+        if row.profile_id == exclude or (entry := registry.entry_of(row.key)) is None:
+            continue
+        coll, entry_id = entry
+        if (USER if row.profile_id else APP) in coll.fields[row.key.rsplit(".", 1)[1]].scopes:
+            seen.setdefault(coll.prefix, set()).add(entry_id)
+    return seen
 
 
 @dataclass(frozen=True)
@@ -236,29 +274,46 @@ class StoredSettings:
     table: bool
 
     #: Keys no registered field claims and `RENAMED` does not cover.
-    orphans: list[str]
+    orphans: list[str] = field(default_factory=list)
     #: Old keys of `RENAMED` still stored: their data migration has not run.
-    pending_renames: list[str]
-    secrets: int
+    pending_renames: list[str] = field(default_factory=list)
+    secrets: int = 0
+    #: Sealed secrets the given key does not open (all of them without a key).
+    unreadable: int = 0
 
 
-def stored_settings(db_path: Path) -> StoredSettings | None:
-    """For `pincer doctor`; None when there is no database yet."""
+def stored_settings(db_path: Path, encryption_key: str) -> StoredSettings | None:
+    """For `pincer doctor`; None when there is no database yet. Every stored
+    secret is opened with `encryption_key` (a `PINCER_SETTINGS_ENCRYPTION_KEY`
+    value) to count the ones it does not open: a changed key fails them all,
+    and tools then report them as not configured."""
     from pincer.services.base import query_sync
 
     registry = get_registry()
+    secret_key = crypto.decode_key(encryption_key)
 
     async def read(session: AsyncSession) -> StoredSettings:
         def has_table(sync: Any) -> bool:
             return bool(sa.inspect(sync.connection()).has_table(RuntimeSetting.__tablename__))
 
         if not await session.run_sync(has_table):
-            return StoredSettings(False, [], [], 0)
+            return StoredSettings(table=False)
         repo = RuntimeSettingRepository(session)
         keys = sorted(key for key in await repo.keys() if registry.lookup(key) is None)
-        renamed = [key for key in keys if key in registry.renamed]
-        orphans = [key for key in keys if key not in registry.renamed]
-        return StoredSettings(True, orphans, renamed, await repo.count_secrets())
+        secrets = await repo.secrets()
+        unreadable = sum(
+            secret_key is None
+            or crypto.open_sealed(crypto.Sealed(row.secret or "", row.key_version or 0), row_id=row.id, key=secret_key)
+            is None
+            for row in secrets
+        )
+        return StoredSettings(
+            table=True,
+            orphans=[key for key in keys if key not in registry.renamed],
+            pending_renames=[key for key in keys if key in registry.renamed],
+            secrets=len(secrets),
+            unreadable=unreadable,
+        )
 
     return query_sync(db_path, read)
 
