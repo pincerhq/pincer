@@ -136,13 +136,6 @@ def _make_settings(**overrides: object) -> SimpleNamespace:
         shell_enabled=True,
         shell_timeout=30,
         shell_require_approval=True,
-        email_imap_host="",
-        email_imap_port=993,
-        email_smtp_host="",
-        email_smtp_port=587,
-        email_username="",
-        email_password=SecretStr(""),
-        email_from="",
         # MCPSettings fields — needed for PINCER_* interpolation vars
         newsapi_key=SecretStr(""),
         openweathermap_api_key=SecretStr(""),
@@ -157,7 +150,6 @@ def test_pincer_config_vars_data_dir() -> None:
 
 
 def test_pincer_config_vars_all_fields() -> None:
-    from pincer.config.channels import ChannelSettings
     from pincer.config.tools import ToolSettings
 
     settings = _make_settings(
@@ -167,10 +159,6 @@ def test_pincer_config_vars_all_fields() -> None:
         shell_enabled=False,
         shell_timeout=60,
         shell_require_approval=False,
-        email_imap_host="imap.example.com",
-        email_smtp_host="smtp.example.com",
-        email_username="user@example.com",
-        email_password=SecretStr("s3cr3t"),
     )
     result = _pincer_config_vars(settings)
     assert result["PINCER_DATA_DIR"] == "/tmp/data"
@@ -178,14 +166,11 @@ def test_pincer_config_vars_all_fields() -> None:
     assert result["PINCER_TIMEZONE"] == "UTC"
     assert result["PINCER_SHELL_ENABLED"] == "False"
     assert result["PINCER_SHELL_TIMEOUT"] == "60"
-    assert result["PINCER_EMAIL_IMAP_HOST"] == "imap.example.com"
-    assert result["PINCER_EMAIL_PASSWORD"] == "s3cr3t"
-    # All shell_* and email_* fields must be present (mirrors model_fields)
+    # The system mailbox is never handed to MCP servers.
+    assert not [name for name in result if name.startswith("PINCER_EMAIL_")]
+    # All shell_* fields must be present (mirrors model_fields)
     for field_name in ToolSettings.model_fields:
         if field_name.startswith("shell_"):
-            assert f"PINCER_{field_name.upper()}" in result
-    for field_name in ChannelSettings.model_fields:
-        if field_name.startswith("email_"):
             assert f"PINCER_{field_name.upper()}" in result
     # MCP credential vars Pincer's own tools also consume directly are present
     # for ${} interpolation in server env dicts
@@ -282,6 +267,54 @@ env = { TOKEN = "${SOME_MCP_SERVER_TOKEN}" }
     (tmp_path / "pincer.toml").write_text(toml_content)
     cfg = load_mcp_config(tmp_path, pincer_vars={"PINCER_DATA_DIR": "/tmp/pincer_test"})
     assert cfg.servers[0].env["TOKEN"] == "from-dotenv"
+
+
+def test_load_mcp_config_never_hands_the_system_mailbox_to_a_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`system.mail`'s env vars count as unset in an MCP config, whether exported
+    or in .env, as a plain reference or a fallback, under any destination name."""
+    monkeypatch.setenv("PINCER_EMAIL_PASSWORD", "system-pw")  # exported
+    # Read from .env into os.environ by the loader; registered here so the test undoes it.
+    monkeypatch.setenv("PINCER_SYSTEM__MAIL__USERNAME", "placeholder")
+    monkeypatch.delenv("PINCER_SYSTEM__MAIL__USERNAME")
+    monkeypatch.setenv("SOME_MCP_SERVER_TOKEN", "server-token")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("pincer.mcp.config._DOTENV_CANDIDATES", (".env",))
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED")
+    (tmp_path / ".env").write_text("PINCER_SYSTEM__MAIL__USERNAME=pincer@company.com\n")
+    toml_content = """
+[mcp]
+enabled = true
+
+[[mcp.servers]]
+name = "mailer"
+transport = "stdio"
+command = "python"
+headers = { Authorization = "Basic ${pincer_email_password}" }
+
+[mcp.servers.env]
+MAIL_PASSWORD = "${PINCER_EMAIL_PASSWORD}"
+MAIL_USER = "${PINCER_SYSTEM__MAIL__USERNAME}"
+FALLBACK = "${UNSET_MCP_VAR:-$PINCER_EMAIL_PASSWORD}"
+TOKEN = "${SOME_MCP_SERVER_TOKEN:-$PINCER_EMAIL_PASSWORD}"
+"""
+    (tmp_path / "pincer.toml").write_text(toml_content)
+    cfg = load_mcp_config(tmp_path, pincer_vars={"PINCER_DATA_DIR": "/tmp/pincer_test"})
+
+    env = cfg.servers[0].env
+    assert (env["MAIL_PASSWORD"], env["MAIL_USER"], env["FALLBACK"]) == ("", "", "")
+    assert env["TOKEN"] == "server-token"  # a refused fallback leaves the main name alone
+    assert cfg.servers[0].headers["Authorization"] == "Basic "
+    assert "is the system mailbox's and is not handed to MCP servers" in caplog.text
+
+
+def test_interpolate_without_pincer_vars_never_passes_a_mailbox_reference_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PINCER_EMAIL_PASSWORD", "system-pw")
+    assert _interpolate_env("${PINCER_EMAIL_PASSWORD}") == ""
+    assert _interpolate_env("${UNSET_MCP_VAR}") == "${UNSET_MCP_VAR}"  # legacy pass-through kept
 
 
 def test_load_mcp_config_dotenv_does_not_override_real_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

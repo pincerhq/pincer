@@ -4,7 +4,7 @@ Proactive agent — morning briefing and custom actions.
 Generates a daily briefing with:
 1. Weather (OpenWeatherMap API)
 2. Calendar (today's events through the Google service factory, in the calendar's zone)
-3. Email (reuses tools/builtin/email_tool.py)
+3. Email (the owner's own mailbox, through the email tools; left out without one)
 4. News (NewsAPI)
 
 Users customize via briefing_configs table.
@@ -75,7 +75,7 @@ class ProactiveAgent:
         section_builders: dict[str, Callable[[], Awaitable[str]]] = {
             "weather": lambda: self._weather(config.get("weather_location", "Berlin,DE")),
             "calendar": self._calendar,
-            "email": self._email,
+            "email": lambda: self._email(pincer_user_id),
             "news": lambda: self._news(
                 json.loads(config.get("news_topics", '["technology"]')),
             ),
@@ -129,11 +129,16 @@ class ProactiveAgent:
             logger.exception("Briefing calendar failed")
             return "Calendar: Unavailable\n"
 
-    async def _email(self) -> str:
+    async def _email(self, pincer_user_id: str) -> str:
+        """The owner's unread mail from their own `primary` mailbox; nothing
+        while that mailbox is incomplete."""
         try:
-            from pincer.tools.builtin.email_tool import email_check
+            from pincer.tools.builtin.email_tools.tools import account_for, email_check
 
-            result = await email_check(limit=3)
+            account = await account_for(pincer_user_id, get_database_url(Path(self._db_path)))
+            if account is None:
+                return ""
+            result = await email_check(limit=3, account=account)
             if isinstance(result, str):
                 return f"Email\n{result}\n"
             return "Email: No data\n"

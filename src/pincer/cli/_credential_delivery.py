@@ -1,7 +1,8 @@
 """Hand a new password or API key to the identity it belongs to (issue #471).
 
 The secret is emailed to the identity's address through `services.mail`:
-SMTP from the env, else the Google Workspace integration's Gmail. Without an
+SMTP through the instance's own sender (`system.mail`, from the app settings
+or the env), else the Google Workspace integration's Gmail. Without an
 address, a way to send, or a successful send, the admin is asked whether to
 show the credentials in the console instead.
 """
@@ -60,8 +61,7 @@ def _body(name: str, kind: SecretKind, secret: str) -> str:
 
 async def _emailed(name: str, email: str, kind: SecretKind, secret: str) -> bool:
     """Email the credentials to the one address `email` holds; True when they were sent."""
-    from pincer.config import get_settings_relaxed
-    from pincer.services.mail import SMTP_FIELDS, outgoing_mail, single_address, smtp_env, smtp_missing
+    from pincer.services.mail import SMTP_FIELDS, outgoing_mail, single_address, smtp_env, smtp_missing, system_mail
 
     address = single_address(email)
     if address is None:
@@ -70,19 +70,28 @@ async def _emailed(name: str, email: str, kind: SecretKind, secret: str) -> bool
         )
         return False
 
-    # Relaxed: the CLI runs without the LLM keys the full settings demand.
-    settings = get_settings_relaxed()
-    missing = smtp_missing(settings)
+    try:
+        system = await system_mail()
+    except Exception as e:
+        # A broken settings schema (e.g. an env var the field refuses): the
+        # credential is already saved, so go on to the console fallback.
+        logger.debug("Reading system.mail failed", exc_info=True)
+        console.print(
+            f"[yellow]The mail settings cannot be read ({escape(str(e))}), "
+            "so the credentials were not emailed.[/yellow]"
+        )
+        return False
+    missing = smtp_missing(system)
     if missing and len(missing) < len(SMTP_FIELDS):
         console.print(
             f"[yellow]SMTP is only partly configured, so it is not used: {', '.join(missing)} unset.[/yellow]"
         )
 
-    transport = outgoing_mail(settings)
+    transport = outgoing_mail(system)
     if transport is None:
         names = ", ".join(smtp_env(field) for field in SMTP_FIELDS)
         console.print(
-            f"[yellow]No mail is configured ({names}, or Google Workspace), "
+            f"[yellow]No mail is configured (system.mail in the app settings, {names}, or Google Workspace), "
             f"so the credentials were not emailed to {escape(address)}.[/yellow]"
         )
         return False

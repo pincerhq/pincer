@@ -21,6 +21,7 @@ from pincer.services.auth import build_auth_service
 from pincer.services.identity import IdentityService
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 runner = CliRunner()
@@ -29,7 +30,7 @@ PASSWORD = "correct horse battery"
 
 
 @pytest.fixture(autouse=True)
-def _scratch_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def _scratch_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rebuild_runtime_registry: Callable[[], None]):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PINCER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("PINCER_JWT_SECRET", "j" * 48)
@@ -43,6 +44,9 @@ def _scratch_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     for var in map(mail.smtp_env, mail.SMTP_FIELDS):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(mail, "outgoing_mail", lambda settings: None)
+    # `system.mail` reads its env vars when the registry is built: rebuild it
+    # without the developer's.
+    rebuild_runtime_registry()
     get_settings_relaxed.cache_clear()
     yield
     get_settings_relaxed.cache_clear()
@@ -242,6 +246,24 @@ def test_create_makes_nothing_when_the_credential_is_refused() -> None:
     assert both.exit_code == 1
     assert "Give one of a password, --api-key or --no-password" in both.output
 
+    assert "No identities" in _run("list").output
+
+
+def test_a_broken_settings_schema_stops_before_any_credential_changes(
+    monkeypatch: pytest.MonkeyPatch, rebuild_runtime_registry: Callable[[], None]
+) -> None:
+    """Mailing a new credential reads `system.mail`: with a schema that cannot
+    be built, the command stops before saving one it could not deliver."""
+    monkeypatch.setenv("PINCER_EMAIL_IMAP_PORT", "not-a-port")
+    rebuild_runtime_registry()
+
+    result = _run("create", "tamias", PASSWORD, "--email", "tamias@example.com")
+    assert result.exit_code == 1
+    assert "Configuration error" in result.output
+    assert "PINCER_EMAIL_IMAP_PORT" in result.output
+
+    monkeypatch.delenv("PINCER_EMAIL_IMAP_PORT")
+    rebuild_runtime_registry()
     assert "No identities" in _run("list").output
 
 

@@ -563,3 +563,15 @@ async def test_pruned_identities_lose_their_settings(url: str) -> None:
     assert await identities.profile("usr_gone") is None
     assert [row.key for row in await _rows(url)] == ["tools.demo.greeting"]
     assert (await SettingsService(url).get(Demo, "alice")).greeting == "stay"
+
+
+def test_unset_lists_the_empty_fields_in_order() -> None:
+    class Box(RuntimeEntry, scopes={USER}):
+        host: str = ""
+        port: int | None = None
+        password: SecretStr = SecretStr("")
+        note: str = "  "
+
+    assert Box().unset("password", "host", "port", "note") == ["password", "host", "port", "note"]
+    full = Box(host="h", port=1, password=SecretStr("p"), note="n")
+    assert full.unset("host", "port", "password", "note") == []

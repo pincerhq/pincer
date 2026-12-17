@@ -74,7 +74,7 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
 - **Secrets.** A `SecretStr` field (or `SecretStr | None`) is a secret. It is encrypted when stored, and the API never returns it (see below). A `SecretStr` inside another type (`dict[str, SecretStr]`, `list[SecretStr]`) is refused when the registry is built: it would be stored as its mask, `**********`.
 - **Defaults.** Every field needs a default.
 - **Validation.** Use ordinary pydantic types, constraints and field validators. A field validator checks one value. Rules that span several fields belong in `missing()`.
-- **Completeness is separate from validity.** Saving checks each value but never refuses a partial setup: a user can save a username before the server is set. `missing()` returns the fields still needed before the namespace can be used. A namespace's missing list is its own `missing()` plus the `missing()` of each collection entry that exists, as `<collection>.<id>.<field>`. Whether an entry must exist at all is the namespace's own rule. A tool that needs one entry takes the entry model, and the entry says what it lacks.
+- **Completeness is separate from validity.** Saving checks each value but never refuses a partial setup: a user can save a username before the server is set. `missing()` returns the fields still needed before the namespace can be used; `self.unset("host", "password")` lists those of the named fields that are empty (`None`, a blank string or an empty secret). A namespace's missing list is its own `missing()` plus the `missing()` of each collection entry that exists, as `<collection>.<id>.<field>`. Whether an entry must exist at all is the namespace's own rule. A tool that needs one entry takes the entry model, and the entry says what it lacks.
 - **Collections.** A `dict[str, SomeEntry]` field marked `Collection(ids=..., max_entries=..., default=...)` holds keyed entries, stored as `<namespace>.<field>.<id>.<entry field>`.
   - Only the listed ids are allowed.
   - At most `max_entries` entries may exist at once, counted on what each identity sees: its own entries plus the app's. A change that would add entries beyond that is refused. An app change counts every identity's view. A view that is already over the limit can still be edited.
@@ -90,7 +90,7 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
 
 ### The registry
 
-Defining a class does not turn the namespace on. Each namespace is listed in `NAMESPACES` in `src/pincer/config/runtime/registry.py`, so whether a namespace exists never depends on which modules a process happened to import.
+Defining a class does not turn the namespace on. Each namespace is listed in `NAMESPACES` in `src/pincer/config/runtime/registry.py` (a function, `_namespaces()`, read as that name: the models import `pincer.config.runtime`, so they are imported only once it has loaded), so whether a namespace exists never depends on which modules a process happened to import.
 
 The registry is built once per process. A broken schema stops `pincer run` and the API at startup, in these cases:
 

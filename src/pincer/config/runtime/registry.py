@@ -36,8 +36,26 @@ if typing.TYPE_CHECKING:
 
     from pydantic.fields import FieldInfo
 
-#: Every namespace Pincer has. Adding one here is what turns it on.
-NAMESPACES: tuple[type[RuntimeSettings], ...] = ()
+
+@lru_cache(maxsize=1)
+def _namespaces() -> tuple[type[RuntimeSettings], ...]:
+    """Every namespace Pincer has. Adding one here is what turns it on.
+
+    Read as `NAMESPACES`. A function, not a module-level tuple: each
+    `settings.py` imports `pincer.config.runtime`, so the models can only be
+    imported once this package has loaded.
+    """
+    from pincer.services.mail.settings import SystemMailSettings
+    from pincer.tools.builtin.email_tools.settings import EmailSettings
+
+    return (SystemMailSettings, EmailSettings)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "NAMESPACES":
+        return _namespaces()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 #: The only first segments a namespace may have. Adding one is a deliberate
 #: change to this list.
@@ -220,17 +238,23 @@ def _alias_names(info: FieldInfo) -> tuple[str, ...]:
 
 def _read_env(names: Sequence[str]) -> tuple[bool, str | None, str | None]:
     """(found, the name found, its raw value): every name in the environment
-    first, then every name in the `.env` files, so an exported alias beats
-    the canonical name written in a file. Empty values count as unset."""
-    from pincer.config.legacy_env import find_env_setting
+    first, so an exported alias beats the canonical name written in a file;
+    then the `.env` files in Settings' precedence (`.env` over `../.env`),
+    any name in a file beating every name in the files below it. Empty
+    values count as unset."""
+    from dotenv import dotenv_values
+
+    from pincer.config.legacy_env import env_file_paths
 
     exported = {key.upper(): value for key, value in os.environ.items() if value.strip()}
     for name in names:
         if (value := exported.get(name.upper())) is not None:
             return True, name, value
-    for name in names:
-        if (hit := find_env_setting(name)) is not None:
-            return True, name, hit.value
+    for path in env_file_paths():
+        in_file = {key.upper(): value for key, value in dotenv_values(path).items() if value and value.strip()}
+        for name in names:
+            if (value := in_file.get(name.upper())) is not None:
+                return True, name, value
     return False, None, None
 
 
@@ -390,7 +414,7 @@ def build_registry(models: Sequence[type[RuntimeSettings]], renamed: dict[str, s
 
 @lru_cache(maxsize=1)
 def _built() -> Registry:
-    return build_registry(NAMESPACES)
+    return build_registry(_namespaces())
 
 
 _override: Registry | None = None

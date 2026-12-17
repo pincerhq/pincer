@@ -106,7 +106,7 @@ def test_an_env_var_claimed_by_two_fields() -> None:
 
 def test_an_env_var_claimed_by_a_level1_setting() -> None:
     class Clash(RuntimeSettings, namespace="tools.clash", scopes={APP}):
-        host: str = Field(default="", validation_alias=AliasChoices("host", "PINCER_EMAIL_SMTP_HOST"))
+        host: str = Field(default="", validation_alias=AliasChoices("host", "PINCER_DEFAULT_USER_ID"))
 
     with pytest.raises(SettingsSchemaError, match="level-1"):
         build_registry([Clash])

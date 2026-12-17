@@ -71,8 +71,8 @@ All Pincer built-in tools can be exposed. Configure which ones via `expose_tools
 | Tool name | What it does | Approval required? |
 |-----------|-------------|-------------------|
 | `web_browse` | Navigate URLs and extract content | No |
-| `email_check` | Read Gmail inbox | No |
-| `email_send` | Draft and send email | **Yes** |
+| `email_check` | Read a mailbox's inbox (see the note below) | No |
+| `email_send` | Draft and send email (see the note below) | **Yes** |
 | `calendar_today` | Today's Google Calendar events (MCP-only alias over `google__list_events`; "today" is the calendar's own day) | No |
 | `google__list_events` / `google__search_events` / `google__get_event` | Read Google Calendar | No |
 | `google__create_event` / `google__update_event` | Create or change calendar events (a time overlapping busy events is refused unless `allow_overlap` is set) | **Yes** |
@@ -82,6 +82,8 @@ All Pincer built-in tools can be exposed. Configure which ones via `expose_tools
 | `file_write` | Write local files | **Yes** |
 | `memory_search` | Search conversation memory | No |
 | `voice_call` | Make phone calls via Twilio | **Yes** |
+
+> **The email tools answer "not configured" over MCP.** They work on the calling identity's own mailbox, and an MCP call carries no Pincer identity, so the credentials (user-only settings) are never set. `email_check` stays in the default `expose_tools`, but until MCP calls carry an identity it returns *"email_check is not configured: missing username, password. Add them in Settings."* The instance's own sender (`PINCER_EMAIL_SMTP_HOST`, …) is never used instead, and a server's `env` or `headers` cannot reference it either: `${PINCER_EMAIL_PASSWORD}`, `${PINCER_SYSTEM__MAIL__USERNAME}` and the other `system.mail` names resolve to an empty value (with a warning), also as a `:-$` fallback.
 
 When an MCP client calls an approval-required tool, an approval prompt goes to a Telegram, WhatsApp or Teams chat before the tool executes. See [Approvals for MCP tool calls](#approvals-for-mcp-tool-calls).
 

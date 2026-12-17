@@ -32,7 +32,11 @@ from pincer.integrations.google.quota import is_google_outage
 from pincer.integrations.google.tools_calendar import fetch_events
 from pincer.services.scheduler import EventTriggerService
 
-_UID_RE = re.compile(r"UID:\s*(\d+)")
+# email_check's listing: one "- UID: <n>" line per mail, under a header line.
+# Anchored to the line start, so a Subject or From holding "UID: 5" is not read.
+_UID_RE = re.compile(r"^- UID:\s*(\d+)", re.MULTILINE)
+# email_check's answer for an inbox with nothing unread.
+_EMPTY_INBOX = "No unread emails"
 
 # Upcoming-event reminder (Q11): checked every tick, one message per event.
 CALENDAR_TICK_S = 60
@@ -65,6 +69,8 @@ class EventTriggerManager:
         self._running = False
         self._tasks: list[asyncio.Task[None]] = []
         self._seen_email_uids: set[str] | None = None
+        #: Which mailbox `_seen_email_uids` belongs to (owner, server, login).
+        self._seen_mailbox: tuple[str, str, int, str] | None = None
         self._dedupe: EventTriggerService | None = None
         self._calendar = CalendarSource("upcoming-event reminders")
         self._calendar_read_log = LogOnce(logger)
@@ -83,11 +89,11 @@ class EventTriggerManager:
         await self.ensure_table()
         self._running = True
 
-        settings = get_settings()
-        if settings.email_imap_host and settings.email_username:
-            self._tasks.append(
-                asyncio.create_task(self._email_loop(), name="trigger-email"),
-            )
+        # Always started: each pass checks whether the owner has a mailbox
+        # (see _check_new_emails), so one added later is picked up.
+        self._tasks.append(
+            asyncio.create_task(self._email_loop(), name="trigger-email"),
+        )
 
         self._tasks.append(
             asyncio.create_task(self._calendar_loop(), name="trigger-calendar"),
@@ -128,20 +134,36 @@ class EventTriggerManager:
             await asyncio.sleep(120)
 
     async def _check_new_emails(self) -> None:
-        from pincer.tools.builtin.email_tool import email_check
+        from pincer.tools.builtin.email_tools.tools import account_for, email_check
 
-        settings = get_settings()
-        user_id = settings.default_user_id
+        user_id = get_settings().default_user_id
         if not user_id:
             return
 
-        result = await email_check(limit=10)
-        if not isinstance(result, str) or "Error" in result or "No unread" in result:
+        # The trigger owner's own mailbox; nothing to check while it is incomplete.
+        account = await account_for(user_id, get_database_url(Path(self._db_path)))
+        mailbox = None if account is None else (user_id, account.imap_host, account.imap_port, account.username)
+        if mailbox != self._seen_mailbox:
+            # Another mailbox (or none): its UIDs mean nothing here, so learn
+            # the new one quietly instead of announcing its unread mail as new.
+            self._seen_email_uids = None
+            self._seen_mailbox = mailbox
+        if account is None:
             return
 
+        result = await email_check(limit=10, account=account)
+        if not isinstance(result, str):
+            return
+        # Match email_check's own sentinels as prefixes only: the listing holds
+        # sender-controlled Subject and From text.
+        if result.startswith(_EMPTY_INBOX):
+            # A successful check of an empty inbox: the mailbox is learned
+            # (nothing unread), so the next unread mail is announced as new.
+            self._seen_email_uids = set()
+            return
         current_uids = set(_UID_RE.findall(result))
         if not current_uids:
-            return
+            return  # a failed check (or one we cannot read) says nothing about what is unread
 
         if self._seen_email_uids is None:
             self._seen_email_uids = current_uids

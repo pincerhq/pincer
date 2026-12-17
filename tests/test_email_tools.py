@@ -1,10 +1,23 @@
-"""Tests for email tool."""
+"""The email tools: each call works on the `EmailAccount` it is given (the
+tool registry injects the caller's own, or answers "not configured"; see
+tests/test_email_tools_settings.py)."""
 
 import email
 import email.policy
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import SecretStr
+
+from pincer.tools.builtin.email_tools import EmailAccount
+
+ACCOUNT = EmailAccount(
+    imap_host="imap.example.com",
+    smtp_host="smtp.example.com",
+    username="test@example.com",
+    password=SecretStr("pass"),
+    from_addr="test@example.com",
+)
 
 
 def _make_imap_client(**overrides):
@@ -32,10 +45,10 @@ class TestEmailCheck:
         mock_client = _make_imap_client()
         mock_client.uid_search = AsyncMock(return_value=("OK", [b""]))
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_check
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_check
 
-            result = await email_check()
+            result = await email_check(account=ACCOUNT)
             assert "No unread" in result
 
     async def test_returns_uids(self):
@@ -52,10 +65,10 @@ class TestEmailCheck:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_check
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_check
 
-            result = await email_check()
+            result = await email_check(account=ACCOUNT)
             assert "UID: 200" in result or "UID: 100" in result
             assert "alice@example.com" in result
 
@@ -73,10 +86,10 @@ class TestEmailCheck:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_check
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_check
 
-            result = await email_check(folder="[Gmail]/Spam", status="ALL")
+            result = await email_check(folder="[Gmail]/Spam", status="ALL", account=ACCOUNT)
             mock_client.uid_search.assert_called_once_with("ALL")
             mock_client.select.assert_called_once_with('"[Gmail]/Spam"')
             assert "Total: 3 email(s)" in result
@@ -86,21 +99,21 @@ class TestEmailCheck:
         mock_client = _make_imap_client()
         mock_client.uid_search = AsyncMock(return_value=("OK", [b""]))
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_check
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_check
 
-            result = await email_check(folder="[Gmail]/Trash", status="ALL")
+            result = await email_check(folder="[Gmail]/Trash", status="ALL", account=ACCOUNT)
             assert "No emails" in result
             assert "ALL" in result
 
     async def test_error_handling(self):
         with patch(
-            "pincer.tools.builtin.email_tool._get_imap_client",
+            "pincer.tools.builtin.email_tools.tools._get_imap_client",
             side_effect=Exception("Connection failed"),
         ):
-            from pincer.tools.builtin.email_tool import email_check
+            from pincer.tools.builtin.email_tools import email_check
 
-            result = await email_check()
+            result = await email_check(account=ACCOUNT)
             assert "Error" in result
 
 
@@ -110,51 +123,22 @@ class TestEmailCheck:
 @pytest.mark.asyncio
 class TestEmailSend:
     async def test_send_success(self):
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings") as mock_settings,
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            s = MagicMock()
-            s.email_from = "test@example.com"
-            s.email_username = "test@example.com"
-            s.email_smtp_host = "smtp.example.com"
-            s.email_smtp_port = 587
-            s.email_password.get_secret_value.return_value = "pass"
-            mock_settings.return_value = s
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            from pincer.tools.builtin.email_tool import email_send
-
-            result = await email_send("user@example.com", "Test", "Hello")
+            result = await email_send("user@example.com", "Test", "Hello", account=ACCOUNT)
             assert "sent" in result.lower()
             mock_send.assert_called_once()
+        assert mock_send.call_args.kwargs["hostname"] == "smtp.example.com"
+        assert mock_send.call_args.kwargs["username"] == "test@example.com"
+        assert mock_send.call_args.kwargs["password"] == "pass"
 
     async def test_send_error(self):
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings") as mock_settings,
-            patch("aiosmtplib.send", side_effect=Exception("SMTP error")),
-        ):
-            s = MagicMock()
-            s.email_from = "test@example.com"
-            s.email_username = "test@example.com"
-            s.email_smtp_host = "smtp.example.com"
-            s.email_smtp_port = 587
-            s.email_password.get_secret_value.return_value = "pass"
-            mock_settings.return_value = s
+        with patch("aiosmtplib.send", side_effect=Exception("SMTP error")):
+            from pincer.tools.builtin.email_tools import email_send
 
-            from pincer.tools.builtin.email_tool import email_send
-
-            result = await email_send("user@example.com", "Test", "Hello")
+            result = await email_send("user@example.com", "Test", "Hello", account=ACCOUNT)
             assert "Error" in result
-
-
-def _smtp_settings():
-    s = MagicMock()
-    s.email_from = "test@example.com"
-    s.email_username = "test@example.com"
-    s.email_smtp_host = "smtp.example.com"
-    s.email_smtp_port = 587
-    s.email_password.get_secret_value.return_value = "pass"
-    return s
 
 
 @pytest.fixture
@@ -173,13 +157,12 @@ def pincer_downloads(tmp_path, monkeypatch):
 class TestEmailSendAttachments:
     async def test_attachment_builds_multipart(self, pincer_downloads):
         (pincer_downloads / "report.pdf").write_bytes(b"%PDF-1.4 test")
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings", return_value=_smtp_settings()),
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            from pincer.tools.builtin.email_tool import email_send
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            result = await email_send("user@example.com", "Report", "See attached", attachments=["report.pdf"])
+            result = await email_send(
+                "user@example.com", "Report", "See attached", attachments=["report.pdf"], account=ACCOUNT
+            )
 
         assert "report.pdf" in result
         raw = mock_send.call_args.args[0]
@@ -198,13 +181,10 @@ class TestEmailSendAttachments:
 
     async def test_eml_embedded_as_message(self, pincer_downloads):
         (pincer_downloads / "fwd.eml").write_bytes(b"Subject: inner\r\nFrom: x@y.z\r\n\r\ninner body\r\n")
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings", return_value=_smtp_settings()),
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            from pincer.tools.builtin.email_tool import email_send
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            result = await email_send("user@example.com", "Fwd", "see below", attachments=["fwd.eml"])
+            result = await email_send("user@example.com", "Fwd", "see below", attachments=["fwd.eml"], account=ACCOUNT)
 
         assert "fwd.eml" in result
         message = email.message_from_bytes(mock_send.call_args.args[0], policy=email.policy.default)
@@ -216,40 +196,32 @@ class TestEmailSendAttachments:
 
     async def test_cc_recipients_and_display_names(self, pincer_downloads):
         (pincer_downloads / "a.txt").write_bytes(b"hi")
-        s = _smtp_settings()
-        s.email_from = "Me <me@example.com>"
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings", return_value=s),
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            from pincer.tools.builtin.email_tool import email_send
+        account = ACCOUNT.model_copy(update={"from_addr": "Me <me@example.com>"})
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            await email_send("Ann <ann@x.com>, bob@x.com", "s", "b", cc="cat@x.com", attachments=["a.txt"])
+            await email_send(
+                "Ann <ann@x.com>, bob@x.com", "s", "b", cc="cat@x.com", attachments=["a.txt"], account=account
+            )
 
         assert mock_send.call_args.kwargs["sender"] == "me@example.com"
         assert mock_send.call_args.kwargs["recipients"] == ["ann@x.com", "bob@x.com", "cat@x.com"]
 
     async def test_without_attachments_sends_message_object(self):
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings", return_value=_smtp_settings()),
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            from pincer.tools.builtin.email_tool import email_send
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            await email_send("user@example.com", "s", "b")
+            await email_send("user@example.com", "s", "b", account=ACCOUNT)
 
         message = mock_send.call_args.args[0]
         assert message.get_content_type() == "text/plain"
         assert "recipients" not in mock_send.call_args.kwargs
 
     async def test_disallowed_path_rejected(self, pincer_downloads):
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings", return_value=_smtp_settings()),
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            from pincer.tools.builtin.email_tool import email_send
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            result = await email_send("user@example.com", "x", "y", attachments=["/etc/passwd"])
+            result = await email_send("user@example.com", "x", "y", attachments=["/etc/passwd"], account=ACCOUNT)
 
         assert "NOT sent" in result
         mock_send.assert_not_called()
@@ -259,13 +231,10 @@ class TestEmailSendAttachments:
 
         monkeypatch.setattr(att, "MAX_ATTACHMENT_BYTES", 4)
         (pincer_downloads / "big.bin").write_bytes(b"12345")
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings", return_value=_smtp_settings()),
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            from pincer.tools.builtin.email_tool import email_send
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            result = await email_send("user@example.com", "x", "y", attachments="big.bin")
+            result = await email_send("user@example.com", "x", "y", attachments="big.bin", account=ACCOUNT)
 
         assert "limit is" in result
         mock_send.assert_not_called()
@@ -277,13 +246,12 @@ class TestEmailSendAttachments:
             "Subject: inner\r\nContent-Type: text/plain; charset=utf-8\r\n"
             "Content-Transfer-Encoding: 8bit\r\n\r\nпривіт\r\n".encode()
         )
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings", return_value=_smtp_settings()),
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            from pincer.tools.builtin.email_tool import email_send
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            await email_send("Тарас <t@x.com>", "тема", "тело письма", attachments=["a.pdf", "fwd.eml"])
+            await email_send(
+                "Тарас <t@x.com>", "тема", "тело письма", attachments=["a.pdf", "fwd.eml"], account=ACCOUNT
+            )
 
         raw = mock_send.call_args.args[0]
         assert raw.isascii()
@@ -294,13 +262,10 @@ class TestEmailSendAttachments:
         assert inner.get_content().strip() == "привіт"
 
     async def test_bad_attachments_argument_rejected(self, pincer_downloads):
-        with (
-            patch("pincer.tools.builtin.email_tool.get_settings", return_value=_smtp_settings()),
-            patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send,
-        ):
-            from pincer.tools.builtin.email_tool import email_send
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            from pincer.tools.builtin.email_tools import email_send
 
-            result = await email_send("user@example.com", "x", "y", attachments=5)
+            result = await email_send("user@example.com", "x", "y", attachments=5, account=ACCOUNT)
 
         assert result.startswith("Email NOT sent:")
         assert "list of file paths" in result
@@ -316,10 +281,10 @@ class TestEmailSearch:
         mock_client = _make_imap_client()
         mock_client.uid_search = AsyncMock(return_value=("OK", [b""]))
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_search
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_search
 
-            result = await email_search("test query")
+            result = await email_search("test query", account=ACCOUNT)
             assert "No emails" in result
 
     async def test_search_returns_uids(self):
@@ -336,10 +301,10 @@ class TestEmailSearch:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_search
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_search
 
-            result = await email_search("Report")
+            result = await email_search("Report", account=ACCOUNT)
             assert "UID: 500" in result
             assert "bob@example.com" in result
 
@@ -357,10 +322,10 @@ class TestEmailSearch:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_search
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_search
 
-            result = await email_search("prize", folder="[Gmail]/Spam")
+            result = await email_search("prize", folder="[Gmail]/Spam", account=ACCOUNT)
             mock_client.select.assert_called_once_with('"[Gmail]/Spam"')
             assert "UID: 777" in result
             assert "spammer@example.com" in result
@@ -393,10 +358,10 @@ class TestEmailRead:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_read
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_read
 
-            result = await email_read("12345")
+            result = await email_read("12345", account=ACCOUNT)
             assert "UID: 12345" in result
             assert "alice@example.com" in result
             assert "Test Email" in result
@@ -410,20 +375,20 @@ class TestEmailRead:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_read
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_read
 
-            result = await email_read("99999")
+            result = await email_read("99999", account=ACCOUNT)
             assert "not found" in result.lower() or "empty" in result.lower()
 
     async def test_read_error(self):
         with patch(
-            "pincer.tools.builtin.email_tool._get_imap_client",
+            "pincer.tools.builtin.email_tools.tools._get_imap_client",
             side_effect=Exception("IMAP error"),
         ):
-            from pincer.tools.builtin.email_tool import email_read
+            from pincer.tools.builtin.email_tools import email_read
 
-            result = await email_read("12345")
+            result = await email_read("12345", account=ACCOUNT)
             assert "Error" in result
 
     async def test_read_body_truncation(self):
@@ -445,10 +410,10 @@ class TestEmailRead:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_read
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_read
 
-            result = await email_read("1", max_chars=100)
+            result = await email_read("1", max_chars=100, account=ACCOUNT)
             assert "..." in result
             assert len(result) < 5000
 
@@ -467,10 +432,10 @@ class TestEmailListFolders:
         mock_client = _make_imap_client()
         mock_client.list = AsyncMock(return_value=("OK", folder_data))
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_list_folders
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_list_folders
 
-            result = await email_list_folders()
+            result = await email_list_folders(account=ACCOUNT)
             assert "INBOX" in result
             assert "[Gmail]/Trash" in result
             assert "[Gmail]/Spam" in result
@@ -480,20 +445,20 @@ class TestEmailListFolders:
         mock_client = _make_imap_client()
         mock_client.list = AsyncMock(return_value=("OK", []))
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_list_folders
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_list_folders
 
-            result = await email_list_folders()
+            result = await email_list_folders(account=ACCOUNT)
             assert "No folders" in result
 
     async def test_list_error(self):
         with patch(
-            "pincer.tools.builtin.email_tool._get_imap_client",
+            "pincer.tools.builtin.email_tools.tools._get_imap_client",
             side_effect=Exception("Connection failed"),
         ):
-            from pincer.tools.builtin.email_tool import email_list_folders
+            from pincer.tools.builtin.email_tools import email_list_folders
 
-            result = await email_list_folders()
+            result = await email_list_folders(account=ACCOUNT)
             assert "Error" in result
 
 
@@ -515,10 +480,10 @@ class TestEmailMark:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_mark
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_mark
 
-            result = await email_mark("100,200", "read")
+            result = await email_mark("100,200", "read", account=ACCOUNT)
             assert "2/2" in result
             assert "read" in result
             assert len(store_calls) == 2
@@ -538,10 +503,10 @@ class TestEmailMark:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_mark
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_mark
 
-            result = await email_mark("100", "unread")
+            result = await email_mark("100", "unread", account=ACCOUNT)
             assert "1/1" in result
             assert store_calls[0][1] == "-FLAGS"
 
@@ -558,10 +523,10 @@ class TestEmailMark:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_mark
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_mark
 
-            result = await email_mark("300", "flag")
+            result = await email_mark("300", "flag", account=ACCOUNT)
             assert "1/1" in result
             assert "\\Flagged" in store_calls[0][2]
 
@@ -577,36 +542,36 @@ class TestEmailMark:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_mark
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_mark
 
-            result = await email_mark("1,,2,", "read")
+            result = await email_mark("1,,2,", "read", account=ACCOUNT)
             assert "2/2" in result
             assert [call[0] for call in store_calls] == ["1", "2"]
 
     @pytest.mark.parametrize("uids", ["", " , ,"])
     async def test_mark_no_uids_skips_imap(self, uids):
-        with patch("pincer.tools.builtin.email_tool._get_imap_client") as get_client:
-            from pincer.tools.builtin.email_tool import email_mark
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client") as get_client:
+            from pincer.tools.builtin.email_tools import email_mark
 
-            result = await email_mark(uids, "read")
+            result = await email_mark(uids, "read", account=ACCOUNT)
             assert result == "No UIDs given."
             get_client.assert_not_called()
 
     async def test_mark_invalid_action(self):
-        from pincer.tools.builtin.email_tool import email_mark
+        from pincer.tools.builtin.email_tools import email_mark
 
-        result = await email_mark("100", "delete")
+        result = await email_mark("100", "delete", account=ACCOUNT)
         assert "Invalid action" in result
 
     async def test_mark_error(self):
         with patch(
-            "pincer.tools.builtin.email_tool._get_imap_client",
+            "pincer.tools.builtin.email_tools.tools._get_imap_client",
             side_effect=Exception("IMAP error"),
         ):
-            from pincer.tools.builtin.email_tool import email_mark
+            from pincer.tools.builtin.email_tools import email_mark
 
-            result = await email_mark("100", "read")
+            result = await email_mark("100", "read", account=ACCOUNT)
             assert "Error" in result
 
 
@@ -626,10 +591,10 @@ class TestEmailMove:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_move
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_move
 
-            result = await email_move("100", "Archive")
+            result = await email_move("100", "Archive", account=ACCOUNT)
             assert "1/1" in result
             assert "Archive" in result
 
@@ -647,20 +612,20 @@ class TestEmailMove:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_move
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_move
 
-            result = await email_move("100,200,300", "Archive")
+            result = await email_move("100,200,300", "Archive", account=ACCOUNT)
             assert "3/3" in result
 
     async def test_move_error(self):
         with patch(
-            "pincer.tools.builtin.email_tool._get_imap_client",
+            "pincer.tools.builtin.email_tools.tools._get_imap_client",
             side_effect=Exception("IMAP error"),
         ):
-            from pincer.tools.builtin.email_tool import email_move
+            from pincer.tools.builtin.email_tools import email_move
 
-            result = await email_move("100", "Archive")
+            result = await email_move("100", "Archive", account=ACCOUNT)
             assert "Error" in result
 
 
@@ -683,10 +648,10 @@ class TestEmailTrash:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_trash
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_trash
 
-            result = await email_trash("100")
+            result = await email_trash("100", account=ACCOUNT)
             assert "1/1" in result
             assert "[Gmail]/Trash" in result
 
@@ -704,20 +669,20 @@ class TestEmailTrash:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_trash
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_trash
 
-            result = await email_trash("100")
+            result = await email_trash("100", account=ACCOUNT)
             assert "Trash" in result
 
     async def test_trash_error(self):
         with patch(
-            "pincer.tools.builtin.email_tool._get_imap_client",
+            "pincer.tools.builtin.email_tools.tools._get_imap_client",
             side_effect=Exception("IMAP error"),
         ):
-            from pincer.tools.builtin.email_tool import email_trash
+            from pincer.tools.builtin.email_tools import email_trash
 
-            result = await email_trash("100")
+            result = await email_trash("100", account=ACCOUNT)
             assert "Error" in result
 
 
@@ -738,10 +703,10 @@ class TestEmailEmptyFolder:
 
         mock_client.uid = mock_uid
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_empty_folder
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_empty_folder
 
-            result = await email_empty_folder("[Gmail]/Spam")
+            result = await email_empty_folder("[Gmail]/Spam", account=ACCOUNT)
             assert "3/3 message(s)" in result
             assert "deleted" in result
 
@@ -754,42 +719,42 @@ class TestEmailEmptyFolder:
         mock_client = _make_imap_client()
         mock_client.uid_search = AsyncMock(return_value=("OK", [b""]))
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_empty_folder
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_empty_folder
 
-            result = await email_empty_folder("[Gmail]/Trash")
+            result = await email_empty_folder("[Gmail]/Trash", account=ACCOUNT)
             assert "already empty" in result
 
     async def test_empty_inbox_refused(self):
-        from pincer.tools.builtin.email_tool import email_empty_folder
+        from pincer.tools.builtin.email_tools import email_empty_folder
 
-        result = await email_empty_folder("INBOX")
+        result = await email_empty_folder("INBOX", account=ACCOUNT)
         assert "Refusing" in result
 
     async def test_empty_inbox_case_insensitive(self):
-        from pincer.tools.builtin.email_tool import email_empty_folder
+        from pincer.tools.builtin.email_tools import email_empty_folder
 
-        result = await email_empty_folder("inbox")
+        result = await email_empty_folder("inbox", account=ACCOUNT)
         assert "Refusing" in result
 
     async def test_empty_bad_folder(self):
         mock_client = _make_imap_client()
         mock_client.select = AsyncMock(return_value=("NO", [b"folder not found"]))
 
-        with patch("pincer.tools.builtin.email_tool._get_imap_client", return_value=mock_client):
-            from pincer.tools.builtin.email_tool import email_empty_folder
+        with patch("pincer.tools.builtin.email_tools.tools._get_imap_client", return_value=mock_client):
+            from pincer.tools.builtin.email_tools import email_empty_folder
 
-            result = await email_empty_folder("NonExistent")
+            result = await email_empty_folder("NonExistent", account=ACCOUNT)
             assert "Could not select" in result
 
     async def test_empty_error(self):
         with patch(
-            "pincer.tools.builtin.email_tool._get_imap_client",
+            "pincer.tools.builtin.email_tools.tools._get_imap_client",
             side_effect=Exception("IMAP error"),
         ):
-            from pincer.tools.builtin.email_tool import email_empty_folder
+            from pincer.tools.builtin.email_tools import email_empty_folder
 
-            result = await email_empty_folder("[Gmail]/Spam")
+            result = await email_empty_folder("[Gmail]/Spam", account=ACCOUNT)
             assert "Error" in result
 
 
@@ -798,7 +763,7 @@ class TestEmailEmptyFolder:
 
 class TestParseListResponse:
     def test_parse_gmail_folders(self):
-        from pincer.tools.builtin.email_tool import _parse_list_response
+        from pincer.tools.builtin.email_tools.tools import _parse_list_response
 
         data = [
             b'(\\HasNoChildren) "/" "INBOX"',
@@ -812,20 +777,20 @@ class TestParseListResponse:
         assert "\\Trash" in parsed[1][0]
 
     def test_parse_empty_data(self):
-        from pincer.tools.builtin.email_tool import _parse_list_response
+        from pincer.tools.builtin.email_tools.tools import _parse_list_response
 
         assert _parse_list_response([]) == []
         assert _parse_list_response([b""]) == []
 
     def test_parse_non_bytes_skipped(self):
-        from pincer.tools.builtin.email_tool import _parse_list_response
+        from pincer.tools.builtin.email_tools.tools import _parse_list_response
 
         result = _parse_list_response(["not bytes", 42, None])  # type: ignore[list-item]
         assert result == []
 
     def test_parse_list_literal_folder_name(self):
         """LIST response with folder name as LITERAL+ (line ending {n}, next element bytearray)."""
-        from pincer.tools.builtin.email_tool import _parse_list_response
+        from pincer.tools.builtin.email_tools.tools import _parse_list_response
 
         data = [
             b'(\\HasNoChildren) "/" "INBOX"',
@@ -840,7 +805,7 @@ class TestParseListResponse:
 
     def test_parse_list_standalone_bytearray(self):
         """Standalone bytearray (no LIST line) treated as folder name with empty attrs."""
-        from pincer.tools.builtin.email_tool import _parse_list_response
+        from pincer.tools.builtin.email_tools.tools import _parse_list_response
 
         data = [bytearray(b"Spam")]
         parsed = _parse_list_response(data)
@@ -853,25 +818,25 @@ class TestParseListResponse:
 
 class TestParseSearchUids:
     def test_numeric_tokens_only(self):
-        from pincer.tools.builtin.email_tool import _parse_search_uids
+        from pincer.tools.builtin.email_tools.tools import _parse_search_uids
 
         # Full * SEARCH line (robust parsing)
         result = _parse_search_uids([b"* SEARCH 1 2 3 4 5"])
         assert result == ["1", "2", "3", "4", "5"]
 
     def test_uid_only_line(self):
-        from pincer.tools.builtin.email_tool import _parse_search_uids
+        from pincer.tools.builtin.email_tools.tools import _parse_search_uids
 
         result = _parse_search_uids([b"100 200 300"])
         assert result == ["100", "200", "300"]
 
     def test_empty_data(self):
-        from pincer.tools.builtin.email_tool import _parse_search_uids
+        from pincer.tools.builtin.email_tools.tools import _parse_search_uids
 
         assert _parse_search_uids([]) == []
 
     def test_bytearray_first_line(self):
-        from pincer.tools.builtin.email_tool import _parse_search_uids
+        from pincer.tools.builtin.email_tools.tools import _parse_search_uids
 
         result = _parse_search_uids([bytearray(b"7 8 9")])
         assert result == ["7", "8", "9"]
@@ -882,12 +847,12 @@ class TestParseSearchUids:
 
 class TestQuoteMailbox:
     def test_simple_folder_unquoted(self):
-        from pincer.tools.builtin.email_tool import _quote_mailbox
+        from pincer.tools.builtin.email_tools.tools import _quote_mailbox
 
         assert _quote_mailbox("INBOX") == "INBOX"
 
     def test_folder_with_special_chars_quoted(self):
-        from pincer.tools.builtin.email_tool import _quote_mailbox
+        from pincer.tools.builtin.email_tools.tools import _quote_mailbox
 
         assert _quote_mailbox("[Gmail]/Spam") == '"[Gmail]/Spam"'
 
@@ -898,7 +863,7 @@ class TestQuoteMailbox:
 @pytest.mark.asyncio
 class TestFindFolderByAttr:
     async def test_find_by_attribute(self):
-        from pincer.tools.builtin.email_tool import (
+        from pincer.tools.builtin.email_tools.tools import (
             _TRASH_ATTRS,
             _TRASH_FALLBACKS,
             _find_folder_by_attr,
@@ -918,7 +883,7 @@ class TestFindFolderByAttr:
         assert result == "[Gmail]/Trash"
 
     async def test_fallback_by_name(self):
-        from pincer.tools.builtin.email_tool import (
+        from pincer.tools.builtin.email_tools.tools import (
             _TRASH_ATTRS,
             _TRASH_FALLBACKS,
             _find_folder_by_attr,
@@ -938,7 +903,7 @@ class TestFindFolderByAttr:
         assert result == "Trash"
 
     async def test_no_match_returns_first_fallback(self):
-        from pincer.tools.builtin.email_tool import (
+        from pincer.tools.builtin.email_tools.tools import (
             _TRASH_ATTRS,
             _TRASH_FALLBACKS,
             _find_folder_by_attr,

@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-identity overrides of settings described in code by
   `pincer.config.runtime` and read through `pincer.services.settings`: each
   field resolves from the user's row, the app's row, its env var
-  (`PINCER_<NAMESPACE>__<FIELD>`) and its default, in that order. No feature uses it yet; the email tools come next.
+  (`PINCER_<NAMESPACE>__<FIELD>`) and its default, in that order. The email
+  tools are the first to use it (#501).
 - API: `GET/PATCH /api/settings/app/{namespace}` (admins),
   `GET/PATCH /api/me/settings/{namespace}` (the signed-in identity) and
   `GET /api/settings/schema?scope=app|user`.
@@ -232,6 +233,58 @@ Always on, without setting anything:
   session resumes without re-pairing.
 
 ### Changed
+
+#### Email tools: a mailbox per identity (#501)
+
+- **The email tools no longer use the `PINCER_EMAIL_*` mailbox; each identity
+  must add its own.** An identity sets its `primary` account in Settings
+  (`PATCH /api/me/settings/tools.email`: `username`, `password`, optionally
+  `from_addr` and its own servers), and every `email_*` call uses only that
+  account. The tools are always listed; without a complete mailbox they answer
+  "not configured".
+- The company mail server is set once by an admin
+  (`PATCH /api/settings/app/tools.email`: `imap_host`, `imap_port`,
+  `smtp_host`, `smtp_port`) and inherited by every account. Credentials are
+  never inherited and have no env var.
+- `PINCER_EMAIL_IMAP_HOST` and `PINCER_EMAIL_IMAP_PORT` now set the default
+  IMAP server (`tools.email`). `PINCER_EMAIL_SMTP_HOST`, `_SMTP_PORT`,
+  `_USERNAME`, `_PASSWORD` and `_FROM` now set the instance's own sender,
+  `system.mail`, which only Pincer's transactional mail uses (identity
+  credentials, ops alert emails), never the email tools. **The SMTP server of
+  the identities' mailboxes is not taken from `PINCER_EMAIL_SMTP_HOST`**: set
+  `PINCER_TOOLS__EMAIL__SMTP_HOST` (and `_SMTP_PORT`) or the admin setting.
+- The morning briefing's email section and the new-email trigger read the
+  owner's own mailbox, and are skipped while it is incomplete. Ops alert
+  emails go through `system.mail`. Credential delivery keeps its Gmail
+  fallback.
+- MCP server configs can no longer interpolate the system mailbox: a
+  `${PINCER_EMAIL_SMTP_*}`, `_USERNAME`, `_PASSWORD`, `_FROM` or
+  `${PINCER_SYSTEM__MAIL__*}` reference (plain or as a `:-$` fallback) counts
+  as unset and logs a warning, even when the variable is exported or in `.env`.
+- **Pincer's MCP server: `email_check` (exposed by default) and `email_send`
+  now answer "not configured".** An MCP call carries no Pincer identity, so
+  there is no mailbox to use, and the system mailbox is never used instead.
+- `pincer init` asks for the company mail server of the email tools and for
+  Pincer's own sender separately; each identity adds its own mailbox in
+  Settings. It writes a `PINCER_SETTINGS_ENCRYPTION_KEY` when either is set
+  up and no key is configured anywhere, and always keeps an existing one,
+  whether in the `.env` it replaces or in `../.env`.
+- `pincer identity` stops before changing a credential when the runtime
+  settings cannot be built (e.g. an env var a field refuses), and credential
+  delivery falls back to the console when the mail settings cannot be read.
+- The new-email trigger forgets the message ids it has seen when the owner's
+  mailbox changes or is removed, instead of announcing existing mail as new,
+  and an empty inbox counts as learned, so the first unread mail after it is
+  announced.
+- Runtime settings env vars (and `pincer run`'s "no longer read" checks) now
+  read `.env` before `../.env`, as `Settings` does; the parent file's value
+  used to win.
+- When the database cannot be read, Pincer's own mail (ops alerts, credential
+  delivery) falls back to the `system.mail` env values, so an alert about a
+  database outage can still be emailed.
+- `pincer.tools.builtin.email_tool` moved to the package
+  `pincer.tools.builtin.email_tools`, and `pincer.services.mail` to a package
+  with `SystemMailSettings`; the old module re-exports the tools.
 
 #### Google Workspace: one shared session per process (#317)
 

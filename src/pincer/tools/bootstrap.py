@@ -191,13 +191,14 @@ def _register_builtins(tools: ToolRegistry, settings: Settings, report: dict[str
     )
     report["builtins"] += 1
 
-    if settings.email_imap_host and settings.email_username:
-        _register_email_tools(tools, report)
+    # Always registered: each identity's own mailbox is injected per call,
+    # and an identity without one gets "not configured".
+    _register_email_tools(tools, report)
 
 
 def _register_email_tools(tools: ToolRegistry, report: dict[str, int]) -> None:
     from pincer.tools.attachments import ATTACHMENTS_HINT, attachments_param
-    from pincer.tools.builtin.email_tool import (
+    from pincer.tools.builtin.email_tools import (
         email_check,
         email_empty_folder,
         email_list_folders,

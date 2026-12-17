@@ -9,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 Scope = Literal["app", "user"]
 APP: Final[Scope] = "app"
@@ -149,9 +149,20 @@ class RuntimeEntry(BaseModel, metaclass=_SettingsMeta):
 
         Saving never checks this: a partial setup can always be saved.
         Override it with the completeness rules, including rules that span
-        several fields.
+        several fields; `unset` covers the plain "these must be filled" rule.
         """
         return []
+
+    def unset(self, *names: str) -> list[str]:
+        """Those of `names` with no value: None, a blank string or an empty
+        secret, in the order given."""
+
+        def empty(value: Any) -> bool:
+            if isinstance(value, SecretStr):
+                value = value.get_secret_value()
+            return value is None or (isinstance(value, str) and not value.strip())
+
+        return [name for name in names if empty(getattr(self, name))]
 
 
 class RuntimeSettings(RuntimeEntry):
