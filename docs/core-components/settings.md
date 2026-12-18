@@ -85,6 +85,7 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
   - `await SettingsService().get(EmailSettings, user)` returns the resolved model;
   - `resolve(...)` returns the model and its missing list from one read;
   - `get_entry(EmailAccount, user)` returns one collection entry with its fallbacks filled in, whether it exists yet or not.
+  - `write_stamp(EmailSettings, "use_system_mailbox", user)` returns a marker of the stored write that sets a field (the identity's row, else the app's), changing with every write; None while the env or the default supplies it. A caller can tell one change from the next without reading `pincer_settings` itself.
 
   `pincer.config.runtime` is the schema half: the models, the registry, the resolution rules and the encryption. It touches no database, because config sits below the data layer.
 

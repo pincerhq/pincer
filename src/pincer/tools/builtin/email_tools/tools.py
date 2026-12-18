@@ -41,7 +41,6 @@ logger = logging.getLogger(__name__)
 
 # Warned once per time the temporary switch is turned on (see `_switch_write`).
 _SYSTEM_MAILBOX_ON_LOG = LogOncePerKey(logger)
-_SWITCH_KEY = "tools.email.use_system_mailbox"
 
 # Regex for parsing IMAP LIST response lines:  (\Flags) "delimiter" "FolderName"
 _LIST_RE = re.compile(rb'\(([^)]*)\)\s+"(.)"\s+"?([^"]*)"?')
@@ -95,16 +94,12 @@ async def _system_mailbox_on(email_settings: EmailSettings, url: str | None) -> 
 
 
 async def _switch_write(url: str | None) -> str:
-    """Which write turned the switch on: its app row's id and time (each
-    admin write changes the time), or `env` when the env var sets it (that
-    changes only with a restart)."""
-    from pincer.db.session import session_scope
-    from pincer.repositories.settings import RuntimeSettingRepository
+    """Which write turned the switch on: the settings service's stamp of its
+    app value (each admin write changes it), or `env` when the env var sets
+    it (that changes only with a restart)."""
+    from pincer.services.settings import SettingsService
 
-    async with session_scope(url) as session:
-        rows = await RuntimeSettingRepository(session).rows(EmailSettings.settings_namespace)
-    row = next((r for r in rows if r.key == _SWITCH_KEY and r.profile_id is None), None)
-    return "env" if row is None else f"{row.id}@{row.updated_at.isoformat()}"
+    return await SettingsService(url).write_stamp(EmailSettings, "use_system_mailbox") or "env"
 
 
 async def _is_active_identity(pincer_user_id: str, url: str | None) -> bool:

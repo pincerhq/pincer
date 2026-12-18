@@ -137,6 +137,29 @@ async def test_user_row_beats_app_row_beats_env(url: str) -> None:
     assert (await SettingsService(url).explain(Demo, "bob"))["greeting"]["source"] == "app"
 
 
+async def test_write_stamp_changes_with_each_write(url: str) -> None:
+    service = SettingsService(url)
+    assert await service.write_stamp(Demo, "greeting") is None  # the env value: no row
+
+    await service.update(Demo, APP, {"greeting": "app"})
+    first = await service.write_stamp(Demo, "greeting")
+    assert first is not None
+    assert await service.write_stamp(Demo, "greeting") == first  # a read changes nothing
+    assert await service.write_stamp(Demo, "greeting", "bob") == first  # bob inherits the app row
+
+    await service.update(Demo, APP, {"greeting": "again"})
+    second = await service.write_stamp(Demo, "greeting")
+    assert second not in (None, first)
+
+    await service.update(Demo, USER, {"greeting": "alice's"}, user="alice")
+    assert await service.write_stamp(Demo, "greeting", "alice") not in (None, second)  # her own row wins
+
+    await service.update(Demo, APP, {"greeting": None})
+    assert await service.write_stamp(Demo, "greeting") is None
+    with pytest.raises(SettingsError, match="not a field"):
+        await service.write_stamp(Demo, "accounts")
+
+
 async def test_an_unknown_user_gets_app_values(url: str) -> None:
     await SettingsService(url).update(Demo, APP, {"greeting": "app"})
     assert (await SettingsService(url).get(Demo, "telegram:123")).greeting == "app"
