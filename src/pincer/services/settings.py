@@ -96,10 +96,16 @@ class SettingsService(DatabaseService):
     async def view(self, model: type[RuntimeSettings], user: str | None = None) -> dict[str, Any]:
         """What the settings API shows, from one read: the values of the
         fields the view's scope may set (the user scope for `user`, else the
-        app scope) with their sources, and everything still missing."""
+        app scope) with their sources, what each would be without the view's
+        own rows (`inherited`), and everything still missing."""
         resolved = await self._resolved(namespace_spec(model), user)
-        values = resolved.explain(USER if user is not None else APP)
-        return {"namespace": model.settings_namespace, "values": values, "missing": resolved.missing()}
+        scope = USER if user is not None else APP
+        return {
+            "namespace": model.settings_namespace,
+            "values": resolved.explain(scope),
+            "inherited": resolved.inherited(scope),
+            "missing": resolved.missing(),
+        }
 
     async def update(
         self,

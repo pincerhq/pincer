@@ -133,14 +133,17 @@ class Resolved:
     ns: NamespaceSpec
     layers: Layers[Any]
 
-    def _resolve(self, spec: FieldSpec, key: str) -> tuple[Any, Source]:
-        """user row → app row → (an entry field: its namespace-level field) → env → default."""
+    def _resolve(self, spec: FieldSpec, key: str, skip: frozenset[Scope] = frozenset()) -> tuple[Any, Source]:
+        """user row → app row → (an entry field: its namespace-level field) → env → default.
+        Rows of the scopes in `skip` are passed over: what the field inherits."""
         for scope in (USER, APP):
+            if scope in skip:
+                continue
             row = self.layers.layer(scope).get(key)
             if scope in spec.scopes and row is not None and (value := _decode(spec, row)) is not _ABSENT:
                 return value, scope
         if spec.fallback is not None:
-            return self._resolve(self.ns.fields[spec.fallback.rsplit(".", 1)[1]], spec.fallback)
+            return self._resolve(self.ns.fields[spec.fallback.rsplit(".", 1)[1]], spec.fallback, skip)
         if spec.env_set:
             return spec.env_value, "env"
         return spec.default, "default"
@@ -186,6 +189,35 @@ class Resolved:
                     if shown(coll.fields[field])
                 }
                 for entry_id in self.ids(coll)
+            }
+        return out
+
+    def inherited(self, scope: Scope) -> dict[str, Any]:
+        """What each field of the `scope` view would be without that scope's
+        own rows, the way `explain(scope)` nests it: the value a reset falls
+        back to. An app field inherits its env var or default; a user field
+        also the app value. Collections list their entries and, whether it
+        exists yet or not, the default entry, so a client can show what a new
+        entry starts from."""
+        skip = frozenset({USER}) if scope == USER else frozenset({USER, APP})
+        out: dict[str, Any] = {}
+        for name, spec in self.ns.fields.items():
+            if scope in spec.scopes:
+                value, source = self._resolve(spec, spec.key, skip)
+                out[name] = {"value": _shown(spec, value), "source": source}
+        for name, coll in self.ns.collections.items():
+            fields = {field: spec for field, spec in coll.fields.items() if scope in spec.scopes}
+            if not fields:
+                continue
+            default = coll.collection.default
+            ids = sorted({*self.ids(coll), *([default] if default is not None else [])})
+            out[name] = {
+                entry_id: {
+                    field: {"value": _shown(spec, value), "source": source}
+                    for field, spec in fields.items()
+                    for value, source in [self._resolve(spec, coll.entry_key(entry_id, field), skip)]
+                }
+                for entry_id in ids
             }
         return out
 

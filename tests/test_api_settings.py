@@ -135,6 +135,44 @@ def test_my_settings_round_trip_and_hide_secrets(api: AuthedApp) -> None:
     assert cleared["values"]["accounts"] == {}  # resetting every field removes the entry
 
 
+def test_views_show_what_each_field_inherits(api: AuthedApp) -> None:
+    _make_admin(api)
+    api.client.patch("/api/settings/app/tools.mailapi", json={"host": "mail.example.com"}, headers=api.jwt_headers)
+
+    # No account yet: the default entry is still shown, starting from the admin's server.
+    first = api.client.get("/api/me/settings/tools.mailapi", headers=api.jwt_headers).json()
+    assert first["values"]["accounts"] == {}
+    assert first["inherited"]["accounts"]["primary"]["host"] == {"value": "mail.example.com", "source": "app"}
+    assert first["inherited"]["accounts"]["primary"]["password"] == {"value": {"set": False}, "source": "default"}
+    assert first["inherited"]["signature"] == {"value": "", "source": "default"}
+    assert "host" not in first["inherited"]  # app-only, like in `values`
+
+    # The identity's own value does not hide what a reset falls back to.
+    mine = api.client.patch(
+        "/api/me/settings/tools.mailapi",
+        json={"accounts": {"primary": {"host": "imap.alice.test", "password": "hunter2"}}},
+        headers=api.jwt_headers,
+    ).json()
+    assert mine["values"]["accounts"]["primary"]["host"] == {"value": "imap.alice.test", "source": "user"}
+    assert mine["inherited"]["accounts"]["primary"]["host"] == {"value": "mail.example.com", "source": "app"}
+    assert "hunter2" not in json.dumps(mine)
+
+    # The app view inherits from env vars and defaults only.
+    app = api.client.get("/api/settings/app/tools.mailapi", headers=api.jwt_headers).json()
+    assert app["values"]["host"] == {"value": "mail.example.com", "source": "app"}
+    assert app["inherited"]["host"] == {"value": "", "source": "default"}
+    assert "accounts" not in app["inherited"]
+
+
+def test_app_fields_inherit_their_env_var(api: AuthedApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    _make_admin(api)
+    monkeypatch.setenv("PINCER_TOOLS__MAILAPI__HOST", "env.example.com")
+    with override_registry([Mail]):
+        api.client.patch("/api/settings/app/tools.mailapi", json={"host": "mail.example.com"}, headers=api.jwt_headers)
+        app = api.client.get("/api/settings/app/tools.mailapi", headers=api.jwt_headers).json()
+    assert app["inherited"]["host"] == {"value": "env.example.com", "source": "env"}
+
+
 def test_errors(api: AuthedApp) -> None:
     unknown = api.client.get("/api/me/settings/tools.nope", headers=api.jwt_headers)
     assert unknown.status_code == 404

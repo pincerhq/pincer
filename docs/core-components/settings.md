@@ -184,20 +184,29 @@ The parameter is not part of the tool's schema, so the model cannot pass it. Tes
 | `GET`, `PATCH /api/settings/app/{namespace}` | Admins |
 | `GET`, `PATCH /api/me/settings/{namespace}` | The signed-in identity, for its own settings |
 
-**`GET`** returns the value and source of each field the view's scope may set (the user scope for `/api/me/…`, the app scope for `/api/settings/app/…`, as in the schema), and everything still missing. An identity does not see the values of app-only fields:
+**`GET`** returns the value and source of each field the view's scope may set (the user scope for `/api/me/…`, the app scope for `/api/settings/app/…`, as in the schema), what each would be without the view's own rows, and everything still missing. An identity does not see the values of app-only fields:
 
 ```json
 {
   "namespace": "tools.email",
   "values": {
     "signature": {"value": "Alice", "source": "user"},
-    "accounts": {"primary": {"imap_host": {"value": "mail.example.com", "source": "app"},
+    "accounts": {"primary": {"imap_host": {"value": "imap.alice.test", "source": "user"},
                              "username": {"value": "alice", "source": "user"},
                              "password": {"value": {"set": true}, "source": "user"}}}
+  },
+  "inherited": {
+    "signature": {"value": "", "source": "default"},
+    "accounts": {"primary": {"imap_host": {"value": "mail.example.com", "source": "app"},
+                             "username": {"value": "", "source": "default"},
+                             "password": {"value": {"set": false}, "source": "default"}}}
   },
   "missing": []
 }
 ```
+
+- `values` lists only the collection entries that exist; `{}` means none yet.
+- `inherited` is nested like `values` and holds what a reset falls back to: in the user view the app row, an entry field's namespace-level field, the env var or the default; in the app view the env var or the default. Its collections also list the default entry when it does not exist yet, so a client can show what a new entry starts from.
 
 **`PATCH`** sends only the changed fields, nested the same way: `{"accounts": {"primary": {"username": "alice"}}}`.
 

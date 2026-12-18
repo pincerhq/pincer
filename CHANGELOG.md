@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Settings views show what each field inherits (#506)
+
+- `GET`/`PATCH` on `/api/settings/app/{namespace}` and
+  `/api/me/settings/{namespace}` answer an `inherited` map next to `values`:
+  what each field falls back to without the view's own rows (the app value,
+  the env var or the default), including the default collection entry before
+  it exists. `values` and `missing` are unchanged.
+
 #### Runtime app and user settings (#500)
 
 - New `pincer_settings` table (migration `0040`) holding app-level and
