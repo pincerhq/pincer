@@ -344,3 +344,235 @@ async def test_no_ops_alert_email_without_system_mail(db: str, caplog: pytest.Lo
     send.assert_not_awaited()
     assert "system mail is not configured" in caplog.text
     assert "OPS ALERT UNDELIVERED" in caplog.text
+
+
+# ── the temporary system-mailbox fallback (issue #504) ──────────────
+
+
+def _system_mailbox_env(env: pytest.MonkeyPatch, rebuild: Callable[[], None]) -> None:
+    """The pre-#501 shared mailbox: `PINCER_EMAIL_*`."""
+    env.setenv("PINCER_EMAIL_IMAP_HOST", "imap.pincer.internal")
+    env.setenv("PINCER_EMAIL_SMTP_HOST", "smtp.pincer.internal")
+    env.setenv("PINCER_EMAIL_USERNAME", "pincer@company.com")
+    env.setenv("PINCER_EMAIL_PASSWORD", "system-pw")
+    rebuild()
+
+
+async def _set_use_system_mailbox(url: str, on: bool) -> None:
+    await SettingsService(url).update(EmailSettings, APP, {"use_system_mailbox": on})
+
+
+@pytest.fixture(autouse=True)
+def fresh_system_mailbox_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The switch's warning is logged once per process: give each test a fresh process's state."""
+    from pincer.core.log_once import LogOncePerKey
+    from pincer.tools.builtin.email_tools import tools
+
+    monkeypatch.setattr(tools, "_SYSTEM_MAILBOX_ON_LOG", LogOncePerKey(tools.logger))
+
+
+def test_the_switch_is_off_by_default_and_has_an_env_var() -> None:
+    assert EmailSettings().use_system_mailbox is False
+    spec = runtime_registry.get_registry().by_key["tools.email.use_system_mailbox"]
+    assert spec.env_names == ("PINCER_TOOLS__EMAIL__USE_SYSTEM_MAILBOX",)
+
+
+async def test_an_identity_cannot_turn_the_switch_on(db: str) -> None:
+    with pytest.raises(SettingsError):
+        await SettingsService(db).update(EmailSettings, USER, {"use_system_mailbox": True}, user="alice")
+
+
+async def test_the_switch_from_the_env(env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str) -> None:
+    from pincer.tools.builtin.email_tools import system_account
+
+    _system_mailbox_env(env, rebuild)
+    assert await system_account(pincer_user_id="alice", url=db) is None
+    env.setenv("PINCER_TOOLS__EMAIL__USE_SYSTEM_MAILBOX", "true")
+    rebuild()
+    account = await system_account(pincer_user_id="alice", url=db)
+    assert account is not None
+    assert (account.imap_host, account.smtp_host, account.username) == (
+        "imap.pincer.internal",
+        "smtp.pincer.internal",
+        "pincer@company.com",
+    )
+
+
+async def test_system_account_is_none_while_the_system_mailbox_is_incomplete(db: str) -> None:
+    from pincer.tools.builtin.email_tools import system_account
+
+    await _set_use_system_mailbox(db, True)
+    assert await system_account(pincer_user_id="alice", url=db) is None
+
+
+async def test_with_the_switch_on_an_identity_without_a_mailbox_uses_the_system_one(
+    env: pytest.MonkeyPatch,
+    rebuild: Callable[[], None],
+    db: str,
+    imap_logins: list[EmailAccount],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _system_mailbox_env(env, rebuild)
+    await _company_server(db)  # alice's own account is complete with it
+    await SettingsService(db).update(
+        EmailSettings, USER, _account(username="alice@company.com", password="a-pw"), user="alice"
+    )
+    tools = _tools()
+
+    # Off: #501's behaviour, naming bob's own missing fields.
+    not_configured = "email_check is not configured: missing username, password. Add them in Settings."
+    assert await tools.execute("email_check", {}, context={"pincer_user_id": "bob"}) == not_configured
+    assert imap_logins == []
+
+    # On, without a restart: bob gets the system mailbox, alice keeps her own.
+    await _set_use_system_mailbox(db, True)
+    for user in ("alice", "bob"):
+        result = await tools.execute("email_check", {}, context={"pincer_user_id": user})
+        assert result == "No unread emails in INBOX."
+    alice, bob = imap_logins
+    assert alice.username == "alice@company.com"
+    assert (bob.imap_host, bob.smtp_host, bob.username, bob.password.get_secret_value()) == (
+        "imap.company.com",  # the app's IMAP server
+        "smtp.pincer.internal",  # system.mail's SMTP
+        "pincer@company.com",
+        "system-pw",
+    )
+    assert "use_system_mailbox is on" in caplog.text
+
+    # Off again.
+    await _set_use_system_mailbox(db, False)
+    assert await tools.execute("email_check", {}, context={"pincer_user_id": "bob"}) == not_configured
+    assert len(imap_logins) == 2
+
+
+async def test_a_partial_own_mailbox_is_replaced_whole(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str
+) -> None:
+    from pincer.tools.builtin.email_tools import account_for
+
+    _system_mailbox_env(env, rebuild)
+    await _set_use_system_mailbox(db, True)
+    await SettingsService(db).update(EmailSettings, USER, _account(username="bob@home.org"), user="bob")
+
+    bob = await account_for("bob", db)
+    assert bob is not None
+    assert (bob.username, bob.password.get_secret_value()) == ("pincer@company.com", "system-pw")
+
+
+async def test_the_briefing_uses_the_system_mailbox_with_the_switch_on(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str, imap_logins: list[EmailAccount]
+) -> None:
+    from pincer.scheduler.proactive import ProactiveAgent
+
+    _system_mailbox_env(env, rebuild)
+    agent = ProactiveAgent(db_path=_path_of(db))
+    assert await agent._email("bob") == ""
+
+    await _set_use_system_mailbox(db, True)
+    assert await agent._email("bob") == "Email\nNo unread emails in INBOX.\n"
+    assert [login.username for login in imap_logins] == ["pincer@company.com"]
+
+
+async def test_a_call_without_an_identity_never_gets_the_system_mailbox(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str, imap_logins: list[EmailAccount]
+) -> None:
+    from pincer.tools.builtin.email_tools import system_account
+
+    _system_mailbox_env(env, rebuild)
+    await _set_use_system_mailbox(db, True)
+
+    result = await _tools().execute("email_check", {})  # an MCP export: no pincer_user_id
+    assert result == "email_check is not configured: missing smtp_host, username, password. Add them in Settings."
+    assert await system_account(pincer_user_id=None, url=db) is None
+    assert imap_logins == []
+
+
+async def test_the_user_view_does_not_offer_the_switch(db: str) -> None:
+    from pincer.config.runtime import schema
+
+    await _set_use_system_mailbox(db, True)
+    view = await SettingsService(db).view(EmailSettings, user="alice")
+    assert "use_system_mailbox" not in view["values"]
+    email_schema = schema(USER)["properties"]["tools"]["properties"]["email"]
+    assert "use_system_mailbox" not in email_schema.get("properties", {})
+    assert "use_system_mailbox" not in email_schema.get("description", "")
+
+
+async def test_the_email_trigger_uses_the_system_mailbox_with_the_switch_on(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str, imap_logins: list[EmailAccount]
+) -> None:
+    from pincer.scheduler.triggers import EventTriggerManager
+
+    _system_mailbox_env(env, rebuild)
+    manager = EventTriggerManager(db_path=_path_of(db), router=AsyncMock())
+    await manager.ensure_table()
+    owner = MagicMock(default_user_id="bob")
+
+    with patch("pincer.scheduler.triggers.get_settings", return_value=owner):
+        await manager._check_new_emails()
+        assert imap_logins == []  # off: bob has no mailbox, nothing is checked
+
+        await _set_use_system_mailbox(db, True)
+        await manager._check_new_emails()
+
+    assert [login.username for login in imap_logins] == ["pincer@company.com"]
+    assert manager._seen_mailbox == ("bob", "imap.pincer.internal", 993, "pincer@company.com")
+
+
+async def test_pincer_run_warns_at_startup_while_the_switch_is_on(db: str, caplog: pytest.LogCaptureFixture) -> None:
+    from pincer.cli.run import _warn_if_system_mailbox_on
+
+    settings = MagicMock(db_path=_path_of(db))
+    await _warn_if_system_mailbox_on(settings)
+    assert "use_system_mailbox is on" not in caplog.text
+
+    await _set_use_system_mailbox(db, True)
+    await _warn_if_system_mailbox_on(settings)
+    assert "use_system_mailbox is on" in caplog.text
+
+
+@pytest.mark.parametrize("caller", ["slack:U999", "carol"])
+async def test_a_guest_or_a_deactivated_identity_never_gets_the_system_mailbox(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str, imap_logins: list[EmailAccount], caller: str
+) -> None:
+    """A guest under the identity roster gate reaches the tools as a
+    channel-scoped stand-in id with no profile; a deactivated identity
+    keeps its profile but is not active."""
+    from pincer.tools.builtin.email_tools import account_for
+
+    _system_mailbox_env(env, rebuild)
+    await _set_use_system_mailbox(db, True)
+    identities = IdentityService(db)
+    await identities.create_profile("carol")
+    await identities.set_active("carol", False)
+
+    result = await _tools().execute("email_check", {}, context={"pincer_user_id": caller})
+    assert result.startswith("email_check is not configured: missing")
+    assert await account_for(caller, db) is None
+    assert imap_logins == []
+
+
+async def test_turning_the_switch_on_again_warns_again_without_a_call_in_between(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from pincer.tools.builtin.email_tools import account_for
+
+    _system_mailbox_env(env, rebuild)
+
+    def warnings() -> int:
+        return sum(
+            1 for r in caplog.records if r.levelno == logging.WARNING and "use_system_mailbox is on" in r.getMessage()
+        )
+
+    await _set_use_system_mailbox(db, True)
+    assert await account_for("bob", db) is not None
+    assert await account_for("bob", db) is not None
+    assert warnings() == 1  # once while it stays on
+
+    # Off and on again with no email call in between.
+    await _set_use_system_mailbox(db, False)
+    await _set_use_system_mailbox(db, True)
+    assert await account_for("bob", db) is not None
+    assert warnings() == 2

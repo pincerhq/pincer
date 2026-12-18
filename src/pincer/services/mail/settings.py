@@ -2,7 +2,9 @@
 
 Pincer's transactional mail (identity credentials, ops alert emails) goes
 out through this mailbox. It is app scope only: no identity can read or
-select it, and the email tools never use it, not even as a fallback.
+select it. The email tools use it only while an admin has the temporary
+`tools.email.use_system_mailbox` switch on, for an identity without a
+complete mailbox of its own (`pincer.tools.builtin.email_tools.system_account`).
 
 Schema only (see docs/core-components/settings.md, "Package layout").
 """

@@ -14,6 +14,8 @@ from pincer.tools.builtin.email_tools.tools import (
     email_search,
     email_send,
     email_trash,
+    system_account,
+    warn_if_system_mailbox_on,
 )
 
 __all__ = [
@@ -29,4 +31,6 @@ __all__ = [
     "email_search",
     "email_send",
     "email_trash",
+    "system_account",
+    "warn_if_system_mailbox_on",
 ]

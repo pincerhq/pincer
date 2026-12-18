@@ -18,3 +18,4 @@ tools.email.imap_host PINCER_TOOLS__EMAIL__IMAP_HOST,PINCER_EMAIL_IMAP_HOST
 tools.email.imap_port PINCER_TOOLS__EMAIL__IMAP_PORT,PINCER_EMAIL_IMAP_PORT
 tools.email.smtp_host PINCER_TOOLS__EMAIL__SMTP_HOST
 tools.email.smtp_port PINCER_TOOLS__EMAIL__SMTP_PORT
+tools.email.use_system_mailbox PINCER_TOOLS__EMAIL__USE_SYSTEM_MAILBOX

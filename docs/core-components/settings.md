@@ -85,6 +85,7 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
   - `await SettingsService().get(EmailSettings, user)` returns the resolved model;
   - `resolve(...)` returns the model and its missing list from one read;
   - `get_entry(EmailAccount, user)` returns one collection entry with its fallbacks filled in, whether it exists yet or not.
+  - `write_stamp(EmailSettings, "use_system_mailbox", user)` returns a marker of the stored write that sets a field (the identity's row, else the app's), changing with every write; None while the env or the default supplies it. A caller can tell one change from the next without reading `pincer_settings` itself.
 
   `pincer.config.runtime` is the schema half: the models, the registry, the resolution rules and the encryption. It touches no database, because config sits below the data layer.
 
@@ -151,6 +152,7 @@ For each call, `ToolRegistry`:
 The parameter is not part of the tool's schema, so the model cannot pass it. Tests call the handler with a model directly.
 
 - **A namespace or one entry.** A parameter typed as the namespace model gets the whole namespace. A parameter typed as a collection's entry model gets that collection's `default` entry, with its fallbacks filled in, even before the entry has a row (its `missing()` then names what to set). A tool that works on another entry reads it through `SettingsService.get_entry(..., entry_id=...)`.
+- **A fallback entry.** `ToolRegistry.set_entry_fallback(EntryModel, fallback)` has `fallback(user)` asked when the identity's own entry is incomplete; a complete entry it returns is injected instead, and None keeps the "not configured" answer, which still names the identity's own missing fields. A fallback that supplies credentials returns None unless the caller is an active identity (not a guest's stand-in id, not deactivated), so the rule above holds. It is asked on every call, so it may follow settings that change at runtime. The email tools use it for the temporary `tools.email.use_system_mailbox` switch (see [Tools](tools.md)).
 - **Checked at registration.** The parameter's type must be the model alone: `EmailAccount | None` is refused, since it would be neither injected nor hidden. The model must be registered (a namespace in `NAMESPACES`, or the entry model of one of its collections). Either mistake raises `SettingsSchemaError` when the tool is registered, not on its first call.
 - **No identity means the app's values.** When the context has no `pincer_user_id` (an MCP export, for example), or the name has no profile, the tool resolves with the app layer alone: the app settings are the shared default for everyone. A value that must belong to one identity, such as a mailbox password, goes in a user-only field (`UserOnly`, or an entry model with `scopes={USER}`). With no identity that field is unset, so `missing()` names it and the tool answers "not configured" instead of using anyone's credentials.
 

@@ -253,6 +253,17 @@ Always on, without setting anything:
   credentials, ops alert emails), never the email tools. **The SMTP server of
   the identities' mailboxes is not taken from `PINCER_EMAIL_SMTP_HOST`**: set
   `PINCER_TOOLS__EMAIL__SMTP_HOST` (and `_SMTP_PORT`) or the admin setting.
+- **Keeping the shared mailbox while identities migrate (#504):** set
+  `PINCER_TOOLS__EMAIL__USE_SYSTEM_MAILBOX=true` (or
+  `PATCH /api/settings/app/tools.email` with `use_system_mailbox: true`).
+  While it is on, an identity without a complete mailbox of its own uses the
+  system mailbox again (SMTP and login from `system.mail`, IMAP from
+  `tools.email`), in the tools, the briefing and the email trigger; a complete
+  own mailbox always wins. It is off by default, applies without a restart,
+  and `pincer run` logs a warning at startup while it is on. Only an active
+  identity gets the shared mailbox: never a call without an identity (an MCP
+  export), a guest under the identity roster gate, or a deactivated identity. It is temporary: turn it off once
+  each identity has added its own.
 - The morning briefing's email section and the new-email trigger read the
   owner's own mailbox, and are skipped while it is incomplete. Ops alert
   emails go through `system.mail`. Credential delivery keeps its Gmail

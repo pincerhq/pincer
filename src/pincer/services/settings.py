@@ -73,6 +73,21 @@ class SettingsService(DatabaseService):
             raise SettingsError(f"{coll.prefix}{chosen}: not an allowed entry id")
         return (await self._resolved(ns, user)).entry(coll, chosen)  # type: ignore[return-value]
 
+    async def write_stamp(self, model: type[RuntimeSettings], name: str, user: str | None = None) -> str | None:
+        """A marker of the stored write that sets the namespace field `name`
+        for `user` (their row, else the app's). It changes with every write,
+        so a caller can tell one change from the next; None while no row sets
+        the field (its value comes from the env or the default)."""
+        ns = namespace_spec(model)
+        if name not in ns.fields:
+            raise SettingsError(f"{ns.namespace}.{name}: not a field of the namespace")
+        key = ns.fields[name].key
+        async with session_scope(self._url) as session:
+            rows = await RuntimeSettingRepository(session).rows(ns.namespace, user=user)
+        layers = Layers.of(rows)
+        row = layers.user.get(key) or layers.app.get(key)
+        return None if row is None else f"{row.id}@{row.updated_at.isoformat()}"
+
     async def explain(self, model: type[RuntimeSettings], user: str | None = None) -> dict[str, Any]:
         """Each field's value and where it came from (`default`, `env`, `app`,
         `user`). A secret's value is `{"set": bool}`."""

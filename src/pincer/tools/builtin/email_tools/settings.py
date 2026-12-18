@@ -53,6 +53,17 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
     smtp_port: int = Field(
         default=587, ge=1, le=65535, description="SMTP port every account uses unless it sets its own"
     )
+    # Temporary (issue #504): an identity whose own account is incomplete uses
+    # the system mailbox (`pincer.tools.builtin.email_tools.tools.system_account`).
+    # Described here, not in the docstring: that is the namespace's description
+    # in the user schema, and identities never see this app-only switch.
+    use_system_mailbox: bool = Field(
+        default=False,
+        description=(
+            "Temporary, for the migration to a mailbox per identity: an identity without a complete "
+            "mailbox of its own uses the system mailbox (system.mail, with this namespace's IMAP server)"
+        ),
+    )
     accounts: Annotated[dict[str, EmailAccount], Collection(ids={"primary"}, max_entries=1)] = Field(
         default_factory=dict, description="The identity's mailboxes; one, `primary`, for now"
     )
