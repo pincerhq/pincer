@@ -206,7 +206,7 @@ The parameter is not part of the tool's schema, so the model cannot pass it. Tes
 ```
 
 - `values` lists only the collection entries that exist; `{}` means none yet.
-- `inherited` is nested like `values` and holds what a reset falls back to: in the user view the app row, an entry field's namespace-level field, the env var or the default; in the app view the env var or the default. Its collections also list the default entry when it does not exist yet, so a client can show what a new entry starts from.
+- `inherited` is nested like `values` and holds what each field falls back to when its own row in the view's scope is reset: in the user view the app row, then (an entry field) its namespace-level field, the env var and the default; in the app view the env var and the default. An entry field's namespace-level field resolves in full, the view's own scope included: resetting the entry field leaves it as it is. Its collections also list the default entry when it does not exist yet, so a client can show what a new entry starts from. Secrets read `{"set": bool}`, as in `values`.
 
 **`PATCH`** sends only the changed fields, nested the same way: `{"accounts": {"primary": {"username": "alice"}}}`.
 

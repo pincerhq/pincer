@@ -23,7 +23,7 @@ from pincer.config.runtime.model import (
 from pincer.config.runtime.registry import get_registry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from pincer.config.runtime.registry import CollectionSpec, FieldSpec, NamespaceSpec
 
@@ -133,17 +133,21 @@ class Resolved:
     ns: NamespaceSpec
     layers: Layers[Any]
 
-    def _resolve(self, spec: FieldSpec, key: str, skip: frozenset[Scope] = frozenset()) -> tuple[Any, Source]:
+    def _resolve(self, spec: FieldSpec, key: str, skip: Scope | None = None) -> tuple[Any, Source]:
         """user row → app row → (an entry field: its namespace-level field) → env → default.
-        Rows of the scopes in `skip` are passed over: what the field inherits."""
+
+        With `skip`, that scope's row of `key` is passed over: what a reset of
+        it falls back to. The namespace-level field an entry field falls back
+        to resolves in full, rows of `skip` included, since resetting the
+        entry field leaves it as it is."""
         for scope in (USER, APP):
-            if scope in skip:
+            if scope == skip or scope not in spec.scopes:
                 continue
             row = self.layers.layer(scope).get(key)
-            if scope in spec.scopes and row is not None and (value := _decode(spec, row)) is not _ABSENT:
+            if row is not None and (value := _decode(spec, row)) is not _ABSENT:
                 return value, scope
         if spec.fallback is not None:
-            return self._resolve(self.ns.fields[spec.fallback.rsplit(".", 1)[1]], spec.fallback, skip)
+            return self._resolve(self.ns.fields[spec.fallback.rsplit(".", 1)[1]], spec.fallback)
         if spec.env_set:
             return spec.env_value, "env"
         return spec.default, "default"
@@ -151,8 +155,10 @@ class Resolved:
     def ids(self, coll: CollectionSpec) -> list[str]:
         return sorted(entry_ids(coll, self.layers.keys_by_scope()))
 
-    def _entry_values(self, coll: CollectionSpec, entry_id: str) -> dict[str, tuple[Any, Source]]:
-        return {name: self._resolve(spec, coll.entry_key(entry_id, name)) for name, spec in coll.fields.items()}
+    def _entry_values(
+        self, coll: CollectionSpec, entry_id: str, skip: Scope | None = None
+    ) -> dict[str, tuple[Any, Source]]:
+        return {name: self._resolve(spec, coll.entry_key(entry_id, name), skip) for name, spec in coll.fields.items()}
 
     def entry(self, coll: CollectionSpec, entry_id: str) -> RuntimeEntry:
         """One entry with its fallbacks, whether it exists yet or not."""
@@ -165,19 +171,16 @@ class Resolved:
             values[name] = {entry_id: self.entry(coll, entry_id) for entry_id in self.ids(coll)}
         return self.ns.model.model_validate(values)
 
-    def explain(self, scope: Scope | None = None) -> dict[str, Any]:
-        """Each field's value and source; a secret's value is `{"set": bool}`.
-        Collections list the entries that exist. With `scope`, only the fields
-        that scope may set, as `schema(scope)` shows: an identity does not see
-        the values (or env-derived sources) of app-only fields."""
-
-        def shown(spec: FieldSpec) -> bool:
-            return scope is None or scope in spec.scopes
-
+    def _shape(
+        self, shown: Callable[[FieldSpec], bool], ids: Callable[[CollectionSpec], Iterable[str]], skip: Scope | None
+    ) -> dict[str, Any]:
+        """The fields `shown` keeps as `{value, source}`, collections nested by
+        the entry ids `ids` gives; a secret's value is `{"set": bool}`. A
+        collection none of whose fields is shown is left out."""
         out: dict[str, Any] = {}
         for name, spec in self.ns.fields.items():
             if shown(spec):
-                value, source = self._resolve(spec, spec.key)
+                value, source = self._resolve(spec, spec.key, skip)
                 out[name] = {"value": _shown(spec, value), "source": source}
         for name, coll in self.ns.collections.items():
             if not any(shown(spec) for spec in coll.fields.values()):
@@ -185,41 +188,32 @@ class Resolved:
             out[name] = {
                 entry_id: {
                     field: {"value": _shown(coll.fields[field], value), "source": source}
-                    for field, (value, source) in self._entry_values(coll, entry_id).items()
+                    for field, (value, source) in self._entry_values(coll, entry_id, skip).items()
                     if shown(coll.fields[field])
                 }
-                for entry_id in self.ids(coll)
+                for entry_id in ids(coll)
             }
         return out
 
+    def explain(self, scope: Scope | None = None) -> dict[str, Any]:
+        """Each field's value and source; a secret's value is `{"set": bool}`.
+        Collections list the entries that exist. With `scope`, only the fields
+        that scope may set, as `schema(scope)` shows: an identity does not see
+        the values (or env-derived sources) of app-only fields."""
+        return self._shape(lambda spec: scope is None or scope in spec.scopes, self.ids, None)
+
     def inherited(self, scope: Scope) -> dict[str, Any]:
-        """What each field of the `scope` view would be without that scope's
-        own rows, the way `explain(scope)` nests it: the value a reset falls
-        back to. An app field inherits its env var or default; a user field
-        also the app value. Collections list their entries and, whether it
-        exists yet or not, the default entry, so a client can show what a new
-        entry starts from."""
-        skip = frozenset({USER}) if scope == USER else frozenset({USER, APP})
-        out: dict[str, Any] = {}
-        for name, spec in self.ns.fields.items():
-            if scope in spec.scopes:
-                value, source = self._resolve(spec, spec.key, skip)
-                out[name] = {"value": _shown(spec, value), "source": source}
-        for name, coll in self.ns.collections.items():
-            fields = {field: spec for field, spec in coll.fields.items() if scope in spec.scopes}
-            if not fields:
-                continue
-            default = coll.collection.default
-            ids = sorted({*self.ids(coll), *([default] if default is not None else [])})
-            out[name] = {
-                entry_id: {
-                    field: {"value": _shown(spec, value), "source": source}
-                    for field, spec in fields.items()
-                    for value, source in [self._resolve(spec, coll.entry_key(entry_id, field), skip)]
-                }
-                for entry_id in ids
-            }
-        return out
+        """What each field of the `scope` view falls back to when its own row
+        in `scope` is reset, nested like `explain(scope)`: in the user view
+        the app row, then (an entry field) its namespace-level field, the env
+        var and the default; in the app view the env var and the default.
+        Collections list their entries and the default entry too, so a client
+        can show what a new entry starts from."""
+        return self._shape(
+            lambda spec: scope in spec.scopes,
+            lambda coll: sorted({*self.ids(coll), coll.collection.default}),
+            scope,
+        )
 
     def missing(self) -> list[str]:
         """The namespace's own `missing()`, then each existing entry's, as

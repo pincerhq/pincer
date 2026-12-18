@@ -13,9 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `GET`/`PATCH` on `/api/settings/app/{namespace}` and
   `/api/me/settings/{namespace}` answer an `inherited` map next to `values`:
-  what each field falls back to without the view's own rows (the app value,
-  the env var or the default), including the default collection entry before
-  it exists. `values` and `missing` are unchanged.
+  what each field falls back to when its own row in the view's scope is reset
+  (the app value, an entry field's namespace-level field, the env var or the
+  default), including the default collection entry before it exists.
+  `values` and `missing` are unchanged.
 
 #### Runtime app and user settings (#500)
 
