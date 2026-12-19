@@ -25,6 +25,8 @@ class Account(RuntimeEntry, scopes={USER}):
     host: str = ""
     username: str = ""
     password: SecretStr = SecretStr("")
+    signature: str = ""  # falls back to the namespace-level signature, which the user may set too
+    token: SecretStr = SecretStr("")  # falls back to an app-only secret
 
     def missing(self) -> list[str]:
         needed = [name for name in ("host", "username") if not getattr(self, name)]
@@ -33,6 +35,7 @@ class Account(RuntimeEntry, scopes={USER}):
 
 class Mail(RuntimeSettings, namespace="tools.mailapi", scopes={APP, USER}):
     host: Annotated[str, AppOnly] = ""
+    token: Annotated[SecretStr, AppOnly] = SecretStr("")
     signature: str = ""
     accounts: Annotated[dict[str, Account], Collection(ids={"primary"}, max_entries=1)] = {}
 
@@ -135,6 +138,104 @@ def test_my_settings_round_trip_and_hide_secrets(api: AuthedApp) -> None:
     assert cleared["values"]["accounts"] == {}  # resetting every field removes the entry
 
 
+def test_views_show_what_each_field_inherits(api: AuthedApp) -> None:
+    _make_admin(api)
+    api.client.patch("/api/settings/app/tools.mailapi", json={"host": "mail.example.com"}, headers=api.jwt_headers)
+
+    # No account yet: the default entry is still shown, starting from the admin's server.
+    first = api.client.get("/api/me/settings/tools.mailapi", headers=api.jwt_headers).json()
+    assert first["values"]["accounts"] == {}
+    assert first["inherited"]["accounts"]["primary"]["host"] == {"value": "mail.example.com", "source": "app"}
+    assert first["inherited"]["accounts"]["primary"]["password"] == {"value": {"set": False}, "source": "default"}
+    assert first["inherited"]["signature"] == {"value": "", "source": "default"}
+    assert "host" not in first["inherited"]  # app-only, like in `values`
+
+    # The identity's own value does not hide what a reset falls back to.
+    mine = api.client.patch(
+        "/api/me/settings/tools.mailapi",
+        json={"accounts": {"primary": {"host": "imap.alice.test", "password": "hunter2"}}},
+        headers=api.jwt_headers,
+    ).json()
+    assert mine["values"]["accounts"]["primary"]["host"] == {"value": "imap.alice.test", "source": "user"}
+    assert mine["inherited"]["accounts"]["primary"]["host"] == {"value": "mail.example.com", "source": "app"}
+
+    # The app view inherits from env vars and defaults only, on GET and on PATCH.
+    app = api.client.get("/api/settings/app/tools.mailapi", headers=api.jwt_headers).json()
+    assert app["values"]["host"] == {"value": "mail.example.com", "source": "app"}
+    assert app["inherited"]["host"] == {"value": "", "source": "default"}
+    assert "accounts" not in app["inherited"]
+    patched = api.client.patch(
+        "/api/settings/app/tools.mailapi", json={"host": "mail.other.test"}, headers=api.jwt_headers
+    ).json()
+    assert patched["values"]["host"] == {"value": "mail.other.test", "source": "app"}
+    assert patched["inherited"]["host"] == {"value": "", "source": "default"}
+
+
+def test_inherited_secrets_only_say_whether_they_are_set(api: AuthedApp) -> None:
+    _make_admin(api)
+    response = api.client.patch(
+        "/api/settings/app/tools.mailapi", json={"token": "s3cret-app"}, headers=api.jwt_headers
+    )
+    assert response.json()["values"]["token"] == {"value": {"set": True}, "source": "app"}
+    assert response.json()["inherited"]["token"] == {"value": {"set": False}, "source": "default"}
+
+    # An entry secret falling back to the app's: `inherited` resolves it, and says only that it is set.
+    mine = api.client.get("/api/me/settings/tools.mailapi", headers=api.jwt_headers)
+    assert mine.json()["inherited"]["accounts"]["primary"]["token"] == {"value": {"set": True}, "source": "app"}
+    assert "s3cret-app" not in mine.text
+    assert "s3cret-app" not in response.text
+
+
+def test_an_entry_field_inherits_the_users_own_namespace_value(api: AuthedApp) -> None:
+    # Resetting the entry's signature leaves the namespace-level one, so that is what it falls back to.
+    mine = api.client.patch(
+        "/api/me/settings/tools.mailapi",
+        json={"signature": "-- Alice", "accounts": {"primary": {"username": "alice", "signature": "-- Alice (work)"}}},
+        headers=api.jwt_headers,
+    ).json()
+    assert mine["values"]["accounts"]["primary"]["signature"] == {"value": "-- Alice (work)", "source": "user"}
+    assert mine["inherited"]["accounts"]["primary"]["signature"] == {"value": "-- Alice", "source": "user"}
+    # The namespace-level field itself falls back past the identity's row.
+    assert mine["inherited"]["signature"] == {"value": "", "source": "default"}
+
+    reset = api.client.patch(
+        "/api/me/settings/tools.mailapi", json={"accounts": {"primary": {"signature": None}}}, headers=api.jwt_headers
+    ).json()
+    assert reset["values"]["accounts"]["primary"]["signature"] == mine["inherited"]["accounts"]["primary"]["signature"]
+
+
+class Feed(RuntimeEntry, scopes={APP, USER}):
+    url: str = ""
+
+
+class Feeds(RuntimeSettings, namespace="tools.feedapi", scopes={APP}):
+    url: str = ""
+    feeds: Annotated[dict[str, Feed], Collection(ids={"main"}, max_entries=1)] = {}
+
+
+def test_app_view_entries_inherit_the_namespace_value(api: AuthedApp) -> None:
+    _make_admin(api)
+    with override_registry([Mail, Feeds]):
+        app = api.client.patch(
+            "/api/settings/app/tools.feedapi",
+            json={"url": "https://feeds.example.com", "feeds": {"main": {"url": "https://main.example.com"}}},
+            headers=api.jwt_headers,
+        ).json()
+    assert app["values"]["feeds"]["main"]["url"] == {"value": "https://main.example.com", "source": "app"}
+    # A reset of the entry's url falls back to the app's namespace-level url, in the same scope.
+    assert app["inherited"]["feeds"]["main"]["url"] == {"value": "https://feeds.example.com", "source": "app"}
+    assert app["inherited"]["url"] == {"value": "", "source": "default"}
+
+
+def test_app_fields_inherit_their_env_var(api: AuthedApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    _make_admin(api)
+    monkeypatch.setenv("PINCER_TOOLS__MAILAPI__HOST", "env.example.com")
+    with override_registry([Mail]):
+        api.client.patch("/api/settings/app/tools.mailapi", json={"host": "mail.example.com"}, headers=api.jwt_headers)
+        app = api.client.get("/api/settings/app/tools.mailapi", headers=api.jwt_headers).json()
+    assert app["inherited"]["host"] == {"value": "env.example.com", "source": "env"}
+
+
 def test_errors(api: AuthedApp) -> None:
     unknown = api.client.get("/api/me/settings/tools.nope", headers=api.jwt_headers)
     assert unknown.status_code == 404
@@ -158,7 +259,7 @@ def test_schema(api: AuthedApp) -> None:
 
     _make_admin(api)
     app = api.client.get("/api/settings/schema?scope=app", headers=api.jwt_headers).json()
-    assert set(app["properties"]["tools"]["properties"]["mailapi"]["properties"]) == {"host", "signature"}
+    assert set(app["properties"]["tools"]["properties"]["mailapi"]["properties"]) == {"host", "token", "signature"}
 
 
 async def test_an_inactive_admin_is_refused(migrated_db: str) -> None:
