@@ -213,8 +213,10 @@ async def _connect_imap_unencrypted(host: str, port: int, *, tls_failure: Except
         await _greeted(client, PLAIN_GREETING_TIMEOUT)
         # The greeting alone may not list the capabilities.
         await asyncio.wait_for(client.protocol.capability(), PLAIN_GREETING_TIMEOUT)
-    except Exception as e:
+    except BaseException as e:
         _close_imap(client)
+        if not isinstance(e, Exception):  # cancelled: not the server's failure
+            raise
         logger.debug("IMAP %s:%s failed unencrypted: %s", host, port, e)
         raise tls_failure from e
 

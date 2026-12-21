@@ -89,6 +89,8 @@ class Server:
     starttls_connections: int = 99
     #: IMAP: more capabilities to list.
     capabilities: str = ""
+    #: IMAP: never answer CAPABILITY after this many.
+    capability_answers: int = 99
     open: int = 0
 
 
@@ -106,7 +108,7 @@ async def serve(cert: Path) -> AsyncIterator[Callable[..., Awaitable[Server]]]:
     async def smtp(server: Server, starttls: bool, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         w.write(b"220 mail.test\r\n")
         offered = server.connections <= server.starttls_connections
-        while line := (await r.readline()).decode().strip():
+        while line := (await r.readline()).decode(errors="replace").strip():
             verb = line.split()[0].upper()
             if verb == "EHLO":
                 offer = b"250-STARTTLS\r\n" if starttls and offered and not _encrypted(w) else b""
@@ -133,9 +135,12 @@ async def serve(cert: Path) -> AsyncIterator[Callable[..., Awaitable[Server]]]:
 
     async def imap(server: Server, _starttls: bool, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         w.write(b"* OK ready\r\n")
-        while line := (await r.readline()).decode().strip():
-            tag, verb, *_ = line.split()
+        while line := (await r.readline()).decode(errors="replace").strip():
+            tag, verb, *_ = [*line.split(), "", ""]
             if verb == "CAPABILITY":
+                server.capability_answers -= 1
+                if server.capability_answers < 0:
+                    continue
                 w.write(f"* CAPABILITY IMAP4rev1 {server.capabilities}\r\n".encode())
             elif verb == "LOGIN":
                 server.logins.append(_encrypted(w))
@@ -158,11 +163,13 @@ async def serve(cert: Path) -> AsyncIterator[Callable[..., Awaitable[Server]]]:
         async def handle(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
             server.connections += 1
             server.open += 1
-            with contextlib.suppress(OSError, asyncio.IncompleteReadError):
-                await talk(server, starttls, r, w)
-                await w.drain()
-            server.open -= 1
-            w.close()
+            try:
+                with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+                    await talk(server, starttls, r, w)
+                    await w.drain()
+            finally:
+                server.open -= 1
+                w.close()
 
         listener = await asyncio.start_server(handle, HOST, 0, ssl=context if implicit else None)
         running.append(listener)
@@ -285,6 +292,36 @@ async def test_smtp_reports_the_tls_failure_when_nothing_works(serve: Any, monke
     await _until_closed(server)
 
 
+async def test_smtp_closes_the_probe_when_quit_fails(serve: Any, monkeypatch: Any) -> None:
+    _like_port(monkeypatch, 465)
+    server = await serve("smtp", implicit=True)
+    with patch("aiosmtplib.SMTP.quit", AsyncMock(side_effect=TimeoutError())):
+        await mail._working_smtp_tls(_account(server.port, smtp_allow_insecure=True))
+    await _until_closed(server)
+
+
+@pytest.mark.parametrize("error", [ssl.SSLEOFError, ssl.SSLZeroReturnError, ssl.SSLSyscallError])
+def test_a_connection_lost_during_the_handshake_is_not_a_tls_failure(error: type[ssl.SSLError]) -> None:
+    lost = error(8, "EOF occurred in violation of protocol")
+    wrapped = aiosmtplib.SMTPConnectError("Error connecting")
+    wrapped.__cause__ = lost
+    assert not tls.is_tls_failure(lost)
+    assert not tls.is_tls_failure(wrapped)
+    assert tls.is_tls_failure(ssl.SSLCertVerificationError(1, "certificate verify failed"))
+    assert tls.is_tls_failure(ssl.SSLError(1, "WRONG_VERSION_NUMBER"))
+
+
+async def test_smtp_does_not_fall_back_when_the_handshake_is_cut_short() -> None:
+    error = aiosmtplib.SMTPConnectError("Error connecting")
+    error.__cause__ = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+    with (
+        patch("aiosmtplib.SMTP.connect", AsyncMock(side_effect=error)) as connect,
+        pytest.raises(aiosmtplib.SMTPConnectError),
+    ):
+        await _send(_account(465, smtp_allow_insecure=True))
+    connect.assert_awaited_once()
+
+
 async def test_transactional_mail_follows_the_system_mail_setting(serve: Any, monkeypatch: Any) -> None:
     """Invitations (`outgoing_mail`) and alerts (`alerts._send`)."""
     from pincer.observability import alerts
@@ -392,6 +429,21 @@ async def test_imap_reports_the_tls_failure_when_nothing_works_and_closes(serve:
         await _get_imap_client(_account(server.port, imap_allow_insecure=True))
     assert server.connections == 3
     await _until_closed(server)
+
+
+async def test_imap_closes_when_cancelled_while_asking_for_the_capabilities(serve: Any) -> None:
+    # The library asks once on the greeting; our own question is left unanswered.
+    server = await serve("imap", capability_answers=1)
+    task = asyncio.create_task(_get_imap_client(_account(server.port, imap_allow_insecure=True)))
+    async with asyncio.timeout(5):
+        while server.capability_answers >= 0:
+            await asyncio.sleep(0.01)
+    assert server.open == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await _until_closed(server)
+    assert server.logins == []
 
 
 async def test_imap_rejected_login_is_tried_once(serve: Any) -> None:

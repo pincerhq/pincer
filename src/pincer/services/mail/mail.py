@@ -195,8 +195,11 @@ async def _working_smtp_tls(account: SmtpAccount) -> _SmtpTls:
             failure = e
             continue
         encrypted = client.get_transport_info("sslcontext") is not None
-        with contextlib.suppress(Exception):
-            await client.quit()
+        try:
+            with contextlib.suppress(Exception):
+                await client.quit()
+        finally:
+            client.close()  # also when QUIT failed or was cancelled
         if tls is not secure:
             warn_insecure("SMTP", account.smtp_host, account.smtp_port, encrypted=encrypted)
         # The message goes out on a connection of its own: hold it to the

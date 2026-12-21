@@ -27,21 +27,27 @@ PLAIN_GREETING_TIMEOUT = 10.0
 _INSECURE_LOG = LogOncePerKey(logger)
 
 
+# `ssl.SSLError`s about the connection, not about TLS: it ended mid-handshake.
+_CONNECTION_LOST = (ssl.SSLEOFError, ssl.SSLZeroReturnError, ssl.SSLSyscallError)
+
+
 def is_tls_failure(exc: BaseException) -> bool:
     """Whether connecting failed on TLS itself: a certificate or handshake
     error, also when a library wrapped it (`raise … from`). A refused
-    connection, a failed DNS lookup, a reset or a timeout is not one.
+    connection, a failed DNS lookup, a reset or a timeout is not one, and
+    neither is a connection that ended during the handshake: a passing fault
+    (a load balancer dropping it) must not weaken a server whose TLS is fine.
 
     Args:
         exc: What connecting raised.
 
     Returns:
-        True when it is an `ssl.SSLError`, or was raised from one.
+        True when it is such an `ssl.SSLError`, or was raised from one.
     """
     current: BaseException | None = exc
     while current is not None:
         if isinstance(current, ssl.SSLError):
-            return True
+            return not isinstance(current, _CONNECTION_LOST)
         current = current.__cause__
     return False
 
