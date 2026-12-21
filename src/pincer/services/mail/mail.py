@@ -10,15 +10,17 @@ into a way to send, falling back to the Google Workspace integration's Gmail.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email.policy
 import email.utils
 import logging
 from dataclasses import dataclass
 from email.message import EmailMessage
 from functools import partial
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 from pincer.services.mail.settings import SystemMailSettings
+from pincer.services.mail.tls import PLAIN_GREETING_TIMEOUT, is_tls_failure, warn_insecure
 from pincer.tools.attachments import Attachment, attachment_part
 
 if TYPE_CHECKING:
@@ -36,6 +38,8 @@ class SmtpAccount(Protocol):
     def smtp_host(self) -> str: ...
     @property
     def smtp_port(self) -> int: ...
+    @property
+    def smtp_allow_insecure(self) -> bool: ...
     @property
     def username(self) -> str: ...
     @property
@@ -136,6 +140,74 @@ def build_smtp_message(from_: str, to: str, subject: str, body: str, cc: str, fi
     return message
 
 
+class _SmtpTls(NamedTuple):
+    """How aiosmtplib secures a connection (its own keyword names)."""
+
+    use_tls: bool
+    start_tls: bool | None
+    validate_certs: bool = True
+
+
+def _smtp_tls(port: int) -> _SmtpTls:
+    # 465 is implicit TLS and 587 requires STARTTLS; on any other port
+    # (25, 2525, …) upgrade whenever the server offers it — an explicit
+    # False would make aiosmtplib never upgrade, sending in clear text.
+    if port == 465:
+        return _SmtpTls(use_tls=True, start_tls=False)
+    return _SmtpTls(use_tls=False, start_tls=True if port == 587 else None)
+
+
+def _starttls_not_offered(exc: Exception) -> bool:
+    """Whether STARTTLS was required but the server does not offer it:
+    aiosmtplib raises its base class for that, and subclasses for the rest."""
+    import aiosmtplib
+
+    return type(exc) is aiosmtplib.SMTPException
+
+
+async def _working_smtp_tls(account: SmtpAccount) -> _SmtpTls:
+    """The most secure way to reach `account`'s server, for an account that
+    allows an insecure connection (see `pincer.services.mail.tls`).
+
+    Tried on connections of their own, without logging in: no credentials go
+    out while looking, and the message is then sent once, never retried."""
+    import aiosmtplib
+
+    secure = _smtp_tls(account.smtp_port)
+    steps = [
+        secure,
+        secure._replace(validate_certs=False),
+        # Unencrypted only when the server offers no STARTTLS.
+        _SmtpTls(use_tls=False, start_tls=None, validate_certs=False),
+    ]
+    failure: Exception | None = None  # the TLS failure that led to the step being tried
+    for tls in steps:
+        last = tls is steps[-1]
+        client = aiosmtplib.SMTP(hostname=account.smtp_host, port=account.smtp_port, **tls._asdict())
+        try:
+            await (client.connect(timeout=PLAIN_GREETING_TIMEOUT) if last else client.connect())
+        except Exception as e:
+            logger.debug("SMTP %s:%s could not connect with %s: %s", account.smtp_host, account.smtp_port, tls, e)
+            if last and failure is not None:
+                raise failure from e
+            if last or not (is_tls_failure(e) or _starttls_not_offered(e)):
+                raise
+            failure = e
+            continue
+        encrypted = client.get_transport_info("sslcontext") is not None
+        try:
+            with contextlib.suppress(Exception):
+                await client.quit()
+        finally:
+            client.close()  # also when QUIT failed or was cancelled
+        if tls is not secure:
+            warn_insecure("SMTP", account.smtp_host, account.smtp_port, encrypted=encrypted)
+        # The message goes out on a connection of its own: hold it to the
+        # encryption found here, so it fails rather than going out in clear text.
+        return tls._replace(start_tls=True) if encrypted and not tls.use_tls else tls
+    raise AssertionError("unreachable: the last step returns or raises")
+
+
 async def send_smtp(
     to: str,
     subject: str,
@@ -155,7 +227,8 @@ async def send_smtp(
         files: Attachments, already loaded.
         account: The SMTP server and login: an identity's `EmailAccount`, or
             `SystemMailSettings` for Pincer's own mail. It sends as
-            `from_addr`, else `username`.
+            `from_addr`, else `username`. With `smtp_allow_insecure` on, a
+            server whose TLS fails is reached less securely.
 
     Raises:
         Exception: Whatever aiosmtplib raises when the send fails.
@@ -164,18 +237,14 @@ async def send_smtp(
 
     files = files or []
     from_ = account.from_addr or account.username
-    port = account.smtp_port
+    tls = await _working_smtp_tls(account) if account.smtp_allow_insecure else _smtp_tls(account.smtp_port)
     connect = partial(
         aiosmtplib.send,
         hostname=account.smtp_host,
-        port=port,
+        port=account.smtp_port,
         username=account.username,
         password=account.password.get_secret_value(),
-        # 465 is implicit TLS and 587 requires STARTTLS; on any other port
-        # (25, 2525, …) upgrade whenever the server offers it — an explicit
-        # False would make aiosmtplib never upgrade, sending in clear text.
-        use_tls=port == 465,
-        start_tls=False if port == 465 else (True if port == 587 else None),
+        **tls._asdict(),
     )
 
     if files:

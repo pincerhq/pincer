@@ -23,8 +23,26 @@ class EmailAccount(RuntimeEntry, scopes={USER}):
 
     imap_host: str = Field(default="", description="IMAP server host (default: the server an admin set)")
     imap_port: int = Field(default=993, ge=1, le=65535, description="IMAP server port (implicit TLS)")
+    imap_allow_insecure: bool = Field(
+        default=False,
+        title="Allow insecure connection (IMAP)",
+        description=(
+            "Not recommended. When the secure IMAP connection fails, connect without checking the "
+            "certificate, or unencrypted: others on the network could read the password and mail "
+            "(default: the value an admin set)"
+        ),
+    )
     smtp_host: str = Field(default="", description="SMTP server host (default: the server an admin set)")
     smtp_port: int = Field(default=587, ge=1, le=65535, description="SMTP port (587=STARTTLS, 465=TLS)")
+    smtp_allow_insecure: bool = Field(
+        default=False,
+        title="Allow insecure connection (SMTP)",
+        description=(
+            "Not recommended. When the secure SMTP connection fails, connect without checking the "
+            "certificate, or unencrypted: others on the network could read the password and mail "
+            "(default: the value an admin set)"
+        ),
+    )
     username: str = Field(default="", description="Mailbox username")
     password: SecretStr = Field(default=SecretStr(""), description="Mailbox password or app password")
     from_addr: str = Field(default="", description="Sender address (default: the username)")
@@ -49,9 +67,27 @@ class EmailSettings(RuntimeSettings, namespace="tools.email", scopes={APP}):
         validation_alias=AliasChoices("imap_port", "PINCER_EMAIL_IMAP_PORT"),
         description="IMAP server port every account uses unless it sets its own",
     )
+    imap_allow_insecure: bool = Field(
+        default=False,
+        title="Allow insecure connection (IMAP)",
+        description=(
+            "Not recommended. When the secure IMAP connection fails, connect without checking the "
+            "certificate, or unencrypted: others on the network could read the password and mail. "
+            "Every account uses this unless it sets its own"
+        ),
+    )
     smtp_host: str = Field(default="", description="SMTP server host every account uses unless it sets its own")
     smtp_port: int = Field(
         default=587, ge=1, le=65535, description="SMTP port every account uses unless it sets its own"
+    )
+    smtp_allow_insecure: bool = Field(
+        default=False,
+        title="Allow insecure connection (SMTP)",
+        description=(
+            "Not recommended. When the secure SMTP connection fails, connect without checking the "
+            "certificate, or unencrypted: others on the network could read the password and mail. "
+            "Every account uses this unless it sets its own"
+        ),
     )
     # Temporary (issue #504): an identity whose own account is incomplete uses
     # the system mailbox (`pincer.tools.builtin.email_tools.tools.system_account`).

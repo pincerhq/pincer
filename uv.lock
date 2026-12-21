@@ -3709,7 +3709,7 @@ voice = [
 requires-dist = [
     { name = "aiogoogle", specifier = ">=5.13" },
     { name = "aiogram", specifier = ">=3.25.0" },
-    { name = "aioimaplib", specifier = ">=2.0" },
+    { name = "aioimaplib", specifier = ">=2.0.3" },
     { name = "aiosmtplib", specifier = ">=5.1" },
     { name = "aiosqlite", specifier = ">=0.22.0" },
     { name = "alembic", specifier = ">=1.13.0" },

@@ -36,6 +36,14 @@ class SystemMailSettings(RuntimeSettings, namespace="system.mail", scopes={APP})
         validation_alias=AliasChoices("smtp_port", "PINCER_EMAIL_SMTP_PORT"),
         description="SMTP port (587=STARTTLS, 465=TLS)",
     )
+    smtp_allow_insecure: bool = Field(
+        default=False,
+        title="Allow insecure connection (SMTP)",
+        description=(
+            "Not recommended. When the secure SMTP connection fails, connect without checking the "
+            "certificate, or unencrypted: others on the network could read the password and mail"
+        ),
+    )
     username: str = Field(
         default="",
         validation_alias=AliasChoices("username", "PINCER_EMAIL_USERNAME"),

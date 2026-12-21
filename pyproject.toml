@@ -48,7 +48,7 @@ dependencies = [
     "qrcode[pil]>=8.0",
     "croniter>=5.0",
     "aiosmtplib>=5.1",
-    "aioimaplib>=2.0",
+    "aioimaplib>=2.0.3",  # earlier versions report a failed TLS handshake as a timeout
     # Sprint 6: Background task execution (request-triggered + scheduled)
     "repid>=2.1.4",
     "tenacity>=9.0",
