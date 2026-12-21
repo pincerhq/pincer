@@ -576,3 +576,47 @@ async def test_turning_the_switch_on_again_warns_again_without_a_call_in_between
     await _set_use_system_mailbox(db, True)
     assert await account_for("bob", db) is not None
     assert warnings() == 2
+
+
+# ── "Allow insecure connection" (issue #516) ─────────────────────────
+
+
+async def test_allow_insecure_is_off_and_a_user_can_override_the_admin_both_ways(db: str) -> None:
+    service = SettingsService(db)
+
+    async def of(user: str) -> tuple[bool, bool]:
+        account = await service.get_entry(EmailAccount, user)
+        return account.imap_allow_insecure, account.smtp_allow_insecure
+
+    assert await of("alice") == (False, False)
+    assert SystemMailSettings().smtp_allow_insecure is False
+
+    await service.update(EmailSettings, APP, {"imap_allow_insecure": True})
+    assert await of("alice") == (True, False)
+    await service.update(
+        EmailSettings,
+        USER,
+        {"accounts.primary.imap_allow_insecure": False, "accounts.primary.smtp_allow_insecure": True},
+        user="alice",
+    )
+    assert await of("alice") == (False, True)
+    assert await of("bob") == (True, False)
+
+
+async def test_the_system_mailbox_keeps_its_own_allow_insecure(
+    env: pytest.MonkeyPatch, rebuild: Callable[[], None], db: str
+) -> None:
+    from pincer.tools.builtin.email_tools import system_account
+
+    env.setenv("PINCER_TOOLS__EMAIL__SMTP_ALLOW_INSECURE", "true")  # the company server's, not the system mailbox's
+    _system_mailbox_env(env, rebuild)
+    await _set_use_system_mailbox(db, True)
+    account = await system_account(pincer_user_id="alice", url=db)
+    assert account is not None
+    assert (account.imap_allow_insecure, account.smtp_allow_insecure) == (False, False)
+
+    await SettingsService(db).update(EmailSettings, APP, {"imap_allow_insecure": True})
+    await SettingsService(db).update(SystemMailSettings, APP, {"smtp_allow_insecure": True})
+    account = await system_account(pincer_user_id="alice", url=db)
+    assert account is not None
+    assert (account.imap_allow_insecure, account.smtp_allow_insecure) == (True, True)

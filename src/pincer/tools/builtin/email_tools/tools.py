@@ -16,6 +16,7 @@ Registered in `pincer.tools.bootstrap`.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import email
 import email.policy
@@ -137,8 +138,10 @@ async def system_account(*, pincer_user_id: str | None, url: str | None = None) 
     account = EmailAccount(
         imap_host=email_settings.imap_host,
         imap_port=email_settings.imap_port,
+        imap_allow_insecure=email_settings.imap_allow_insecure,
         smtp_host=system.smtp_host,
         smtp_port=system.smtp_port,
+        smtp_allow_insecure=system.smtp_allow_insecure,
         username=system.username,
         password=system.password,
         from_addr=system.from_addr,
@@ -153,16 +156,86 @@ async def system_account(*, pincer_user_id: str | None, url: str | None = None) 
 # ── IMAP Helpers ─────────────────────────────────
 
 
-async def _get_imap_client(account: EmailAccount):  # type: ignore[no-untyped-def]
-    """Create and authenticate an async IMAP client for `account`'s mailbox."""
+async def _greeted(client, timeout: float | None = None):  # type: ignore[no-untyped-def]
+    """`client` once the server has greeted it; closed when that fails."""
+    try:
+        await asyncio.wait_for(client.wait_hello_from_server(), timeout)
+    except BaseException:
+        _close_imap(client)
+        raise
+    return client
+
+
+def _close_imap(client) -> None:  # type: ignore[no-untyped-def]
+    """Drop the connection of a client that is not logged in."""
+    if client.protocol.transport is not None:
+        client.protocol.transport.close()
+
+
+async def _connect_imap(account: EmailAccount):  # type: ignore[no-untyped-def]
+    """A connected IMAP client, not logged in: verified TLS, and less secure
+    only while the account allows it and TLS fails (`pincer.services.mail.tls`)."""
     from aioimaplib import IMAP4_SSL
 
-    client = IMAP4_SSL(
-        host=account.imap_host,
-        port=account.imap_port,
-        timeout=30,
-    )
-    await client.wait_hello_from_server()
+    from pincer.services.mail import is_tls_failure, unverified_context, warn_insecure
+
+    host, port = account.imap_host, account.imap_port
+    try:
+        return await _greeted(IMAP4_SSL(host=host, port=port, timeout=30))
+    except Exception as e:
+        if not (account.imap_allow_insecure and is_tls_failure(e)):
+            raise
+        logger.debug("IMAP %s:%s failed on TLS: %s", host, port, e)
+
+    try:
+        client = await _greeted(IMAP4_SSL(host=host, port=port, timeout=30, ssl_context=unverified_context()))
+    except Exception as e:
+        if not is_tls_failure(e):
+            raise
+        logger.debug("IMAP %s:%s failed on TLS without certificate checks: %s", host, port, e)
+        client = await _connect_imap_unencrypted(host, port, tls_failure=e)
+        warn_insecure("IMAP", host, port, encrypted=False)
+        return client
+    warn_insecure("IMAP", host, port, encrypted=True)
+    return client
+
+
+async def _connect_imap_unencrypted(host: str, port: int, *, tls_failure: Exception):  # type: ignore[no-untyped-def]
+    """An unencrypted IMAP client, not logged in. Raises `tls_failure` when the
+    server does not speak IMAP unencrypted either, and refuses a server that
+    offers STARTTLS or does not want a login without encryption."""
+    from aioimaplib import IMAP4
+
+    from pincer.services.mail import PLAIN_GREETING_TIMEOUT
+
+    client = IMAP4(host=host, port=port, timeout=30)
+    try:
+        await _greeted(client, PLAIN_GREETING_TIMEOUT)
+        # The greeting alone may not list the capabilities.
+        await asyncio.wait_for(client.protocol.capability(), PLAIN_GREETING_TIMEOUT)
+    except Exception as e:
+        _close_imap(client)
+        logger.debug("IMAP %s:%s failed unencrypted: %s", host, port, e)
+        raise tls_failure from e
+
+    # Case-insensitive (RFC 3501); aioimaplib's has_capability() is not.
+    capabilities = {name.upper() for name in client.protocol.capabilities}
+    for name, meaning in (
+        ("STARTTLS", "offers STARTTLS, which is not supported for IMAP"),
+        ("LOGINDISABLED", "does not accept a login without encryption"),
+    ):
+        if name in capabilities:
+            _close_imap(client)
+            raise RuntimeError(
+                f"{host}:{port} {meaning}; not logging in unencrypted. "
+                "Set the IMAP port to the server's TLS port (usually 993)."
+            )
+    return client
+
+
+async def _get_imap_client(account: EmailAccount):  # type: ignore[no-untyped-def]
+    """Create and authenticate an async IMAP client for `account`'s mailbox."""
+    client = await _connect_imap(account)
     resp = await client.login(
         account.username,
         account.password.get_secret_value(),

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Opt-in "Allow insecure connection" for IMAP and SMTP (#516)
+
+- New `imap_allow_insecure` and `smtp_allow_insecure` in `tools.email` (an
+  admin's default, which each identity can override) and `smtp_allow_insecure`
+  in `system.mail`. Off by default and not recommended: when on, a mail server
+  whose TLS fails is reached without checking its certificate, or unencrypted
+  when it offers no TLS. The secure connection is always tried first, and each
+  fallback logs a warning.
+
 #### Settings views show what each field inherits (#506)
 
 - `GET`/`PATCH` on `/api/settings/app/{namespace}` and
