@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **docutils 0.22.4 → 0.23.2** in `uv.lock`, clearing CVE-2026-144963 and
+  CVE-2026-144966. **pillow 13.0.0** (CVE-2026-137940) has no fixed release
+  yet and is triaged in `.security/pip-audit-ignore.txt` until one ships.
+
 ### Added
 
 #### Opt-in "Allow insecure connection" for IMAP and SMTP (#516)

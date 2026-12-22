@@ -10,4 +10,12 @@
 # (75 advisories → 15). Since cleared: aiohttp went to 3.14.5 with aiogram
 # 3.31; PyNaCl to 1.6.2 via a uv override of discord.py's `<1.6` voice cap (see
 # pyproject.toml `[tool.uv]`); anyio to 4.15.1 once the MCP client owned each
-# server's stack in one task (#234). Nothing is triaged right now.
+# server's stack in one task (#234); docutils to 0.23.2 (CVE-2026-144963/
+# 144966). pillow below has no fixed release yet.
+
+# ── pillow 13.0.0 (no fix released) ──
+# owner: @TamiasSibiricus — review-by 2027-01-08
+# Transitive via python-doctr/doctr-mcp, fpdf2, qrcode, torchvision and
+# neonize. No patched release exists yet; bump pillow and drop this entry as
+# soon as one ships.
+CVE-2026-137940

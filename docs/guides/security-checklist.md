@@ -181,6 +181,8 @@ Untriaged findings block GA. Every row needs an owner and a date.
 | F-7 | SQLite is not encrypted at rest | **Low** | `<name>` | **Accepted** — out of scope per the sprint; disclosed in the AVV annex §G and tracked in `contributing.md` | Sprint 10 |
 | F-8 | The API brute-force guard is in-process, so it resets on restart and does not span replicas | **Low** | `<name>` | **Accepted** — pilot is a single container; revisit when the API scales out | SaaS phase |
 | F-9 | `GET /api/apps/twilio/health` (and the `/voice/health` alias) is unauthenticated and reports the engine name and the number of active calls | **Low** | `<name>` | **Accepted** — it is the deploy/uptime probe (`scripts/deploy.sh`, external monitors) and cannot carry a bearer token. It exposes a count, never a number or a transcript | Sprint 10 |
+| F-10 | `docutils` 0.22.4 carried CVE-2026-144963 and CVE-2026-144966 (transitive via cyclopts → rich-rst) | **Medium** | @TamiasSibiricus | **Fixed** — upgraded to 0.23.2 in `uv.lock` | — |
+| F-11 | `pillow` 13.0.0 carries CVE-2026-137940 with no fixed release yet (transitive via python-doctr, fpdf2, qrcode, torchvision, neonize) | **Medium** | @TamiasSibiricus | **Triaged** in `.security/pip-audit-ignore.txt`; bump once upstream ships a fix | 2027-01-08 |
 
 ## Explicitly out of scope for Sprint 8
 
