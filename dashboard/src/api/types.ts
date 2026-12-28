@@ -219,23 +219,6 @@ export interface IntegrationsResponse {
 /** Shared shape rendered by SkillCard/SkillGrid — either a SKILL.md skill or an integration/MCP entry. */
 export type ExtensionItem = SkillInfo | IntegrationInfo
 
-export interface SettingsLLM {
-  provider: string
-  model: string
-  api_key_set: boolean
-  max_tokens: number
-  temperature: number
-}
-
-export interface SettingsChannels {
-  telegram_enabled: boolean
-  telegram_token_set: boolean
-  whatsapp_enabled: boolean
-  discord_enabled: boolean
-  discord_token_set: boolean
-  web_enabled: boolean
-}
-
 /** The request succeeds in every state: `status` is about the WhatsApp account.
  *  200 connected, 202 connecting, 404 no account linked. */
 export interface WhatsAppAuthorization {
@@ -247,28 +230,45 @@ export interface WhatsAppAuthorization {
   ttl: number | null
 }
 
-export interface SettingsBudget {
-  daily_limit: number
-  per_conversation_limit: number
-  per_tool_limit: number
-  auto_downgrade: boolean
+/** The app-level settings (an admin's), or the signed-in identity's own. */
+export type SettingsScope = "app" | "user"
+
+/** A field's resolved value and the layer it comes from. A secret's value is `{set: boolean}`. */
+export interface SettingsFieldView {
+  value: unknown
+  source: "default" | "env" | "app" | "user"
 }
 
-export interface SettingsSecurity {
-  allowed_users: string[]
-  require_approval_for: string[]
-  audit_enabled: boolean
-  rate_limit_messages: number
-  rate_limit_tools: number
+/** Fields by name; a collection nests its entries: `accounts.primary.username`. */
+export type SettingsValues = Record<
+  string,
+  SettingsFieldView | Record<string, Record<string, SettingsFieldView>>
+>
+
+export interface SettingsView {
+  namespace: string
+  /** Lists only the collection entries that exist. */
+  values: SettingsValues
+  /** What each field falls back to when this scope's own value is reset. */
+  inherited: SettingsValues
+  /** Paths of the fields still needed. */
+  missing: string[]
 }
 
-export interface Settings {
-  llm: SettingsLLM
-  channels: SettingsChannels
-  budget: SettingsBudget
-  security: SettingsSecurity
-  system_prompt: string
-  timezone: string
+/** The part of JSON Schema `/api/settings/schema` uses. */
+export interface SettingsSchema {
+  type?: string
+  title?: string
+  description?: string
+  minimum?: number
+  maximum?: number
+  writeOnly?: boolean
+  anyOf?: SettingsSchema[]
+  properties?: Record<string, SettingsSchema>
+  additionalProperties?: SettingsSchema | boolean
+  "x-pincer-namespace"?: string
+  "x-pincer-env"?: string[]
+  "x-pincer-default-entry"?: string
 }
 
 export interface DoctorCheck {

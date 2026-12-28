@@ -7,6 +7,7 @@ import { toast } from "sonner"
 import { errorDetail, pincer, retryAfterText } from "@/api/client"
 import { useAuthStore } from "@/stores/auth"
 import { PageContainer } from "@/components/layout/PageContainer"
+import { SettingsSections } from "@/components/settings/SettingsSections"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -122,6 +123,10 @@ export function AccountPage() {
           </dl>
         </section>
 
+        <h2 className="text-sm font-medium">My settings</h2>
+        <SettingsSections scope="user" />
+
+        <h2 className="text-sm font-medium">Security</h2>
         <ChangePassword />
         <ApiKeySection user={me.pincer_user_id} />
       </div>

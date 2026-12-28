@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   most 30 s and comes up later. Pair in the dashboard, through the API, or with
   `pincer whatsapp setup` (#519).
 
+### Fixed
+
+- Dashboard: **Settings** loads and saves the app settings again, and
+  **Account** has a "My settings" section for the identity's own, such as its
+  mailbox. Both are drawn from `/api/settings/schema`. The old form called
+  `/api/settings`, which does not exist; it is gone, and so are the Danger Zone
+  buttons, which did nothing (#525).
+
 ### Added
 
 #### Link WhatsApp from the dashboard (#519)

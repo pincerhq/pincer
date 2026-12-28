@@ -14,7 +14,9 @@ import type {
   SkillsResponse,
   SkillDetail,
   IntegrationsResponse,
-  Settings,
+  SettingsSchema,
+  SettingsScope,
+  SettingsView,
   DoctorReport,
   IntegrationDetail,
   Identity,
@@ -258,6 +260,43 @@ export function retryAfterText(response: Response): string | null {
   return `${n} ${n === 1 ? "minute" : "minutes"}`
 }
 
+export interface SettingsFailure {
+  message: string
+  /** The reason for each refused field, by its path in the namespace. */
+  fields: Record<string, string>
+}
+
+/** Why a settings change was refused: a 422 carries `{detail: {message, errors}}`. */
+export async function settingsFailure(
+  err: unknown,
+  namespace: string,
+  fallback: string,
+): Promise<SettingsFailure> {
+  if (err instanceof HTTPError && typeof err.data === "object" && err.data !== null) {
+    const { detail } = err.data as { detail?: unknown }
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      const { message, errors } = detail as { message?: unknown; errors?: Record<string, unknown> }
+      const prefix = `${namespace}.`
+      return {
+        message: typeof message === "string" && message ? message : fallback,
+        fields: Object.fromEntries(
+          // Some reasons name the full stored key, others the path in the namespace.
+          Object.entries(errors ?? {}).map(([key, why]) => [
+            key.startsWith(prefix) ? key.slice(prefix.length) : key,
+            String(why),
+          ]),
+        ),
+      }
+    }
+  }
+  return { message: await errorDetail(err, fallback), fields: {} }
+}
+
+function settingsPath(scope: SettingsScope, namespace: string): string {
+  const base = scope === "app" ? "api/settings/app" : "api/me/settings"
+  return `${base}/${encodeURIComponent(namespace)}`
+}
+
 export const pincer = {
   health: () => api().get("api/health").json<HealthResponse>(),
   status: () => api().get("api/status").json<AgentStatus>(),
@@ -357,9 +396,14 @@ export const pincer = {
   skills: () => api().get("api/skills").json<SkillsResponse>(),
   skill: (name: string) => api().get(`api/skills/${encodeURIComponent(name)}`).json<SkillDetail>(),
 
-  settings: () => api().get("api/settings").json<Settings>(),
-  updateSettings: (data: Partial<Settings>) =>
-    api().patch("api/settings", { json: data }).json<Settings>(),
+  /** Every settings namespace of a scope, with the fields that scope may set. */
+  settingsSchema: (scope: SettingsScope) =>
+    api().get(`api/settings/schema?scope=${scope}`).json<SettingsSchema>(),
+  settingsView: (scope: SettingsScope, namespace: string) =>
+    api().get(settingsPath(scope, namespace)).json<SettingsView>(),
+  /** Only the changed fields; `null` resets one. */
+  updateSettings: (scope: SettingsScope, namespace: string, patch: Record<string, unknown>) =>
+    api().patch(settingsPath(scope, namespace), { json: patch }).json<SettingsView>(),
 
   /** Also starts a pairing when no account is linked. No retry: each attempt may wait 15 s for a code. */
   whatsappAuthorization: () =>

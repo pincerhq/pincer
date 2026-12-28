@@ -57,13 +57,13 @@ describe("SettingsPage: WhatsApp", () => {
     vi.unstubAllGlobals()
   })
 
-  it("shows the QR code and its countdown although the settings themselves cannot load", async () => {
+  it("shows the QR code and its countdown although the app settings cannot load", async () => {
     stubAgent([200, waiting])
     renderPage()
     await advance(100)
 
     expect(screen.getByAltText("WhatsApp QR code")).toHaveAttribute("src", CODE)
-    expect(screen.getByText(/Unable to load settings/)).toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent("Not Found")
     expect(screen.getByText("New code in 57s")).toBeInTheDocument()
     await advance(2000)
     expect(screen.getByText("New code in 55s")).toBeInTheDocument()

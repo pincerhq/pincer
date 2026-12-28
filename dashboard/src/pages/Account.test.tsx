@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { AccountPage } from "./Account"
 import { resetApiClient } from "@/api/client"
 import { useAuthStore } from "@/stores/auth"
+import { stubAgent as stubRoutes, userSchema, userView } from "@/test/settingsApi"
 
 const BASE = "http://agent.test"
 const NO_ACCOUNTS = /Accounts are only available when the agent\s+requires sign-in/
@@ -71,7 +72,27 @@ describe("AccountPage", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }))
 
     expect(await screen.findByText("Signed in as")).toBeInTheDocument()
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(screen.queryByText(/Too many attempts/)).not.toBeInTheDocument()
+  })
+
+  it("shows the identity's own settings", async () => {
+    useAuthStore.getState().setSession({
+      access_token: "access-1",
+      refresh_token: "refresh-1",
+      token_type: "bearer",
+      expires_in: 1800,
+      pincer_user_id: "alice",
+    })
+    stubRoutes({
+      "GET /api/identity/me": () => json(200, { pincer_user_id: "alice", display_name: "Alice", channels: [] }),
+      "GET /api/settings/schema?scope=user": () => json(200, userSchema),
+      "GET /api/me/settings/tools.email": () => json(200, userView),
+    })
+
+    renderAccount()
+
+    expect(await screen.findByRole("region", { name: "Mailbox" })).toBeInTheDocument()
+    expect(await screen.findByLabelText("Username")).toHaveValue("alice")
   })
 
   it("an agent without sign-in gets the no-accounts text and no retry", async () => {

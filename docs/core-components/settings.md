@@ -175,6 +175,10 @@ The parameter is not part of the tool's schema, so the model cannot pass it. Tes
 
 ---
 
+## Dashboard
+
+**Settings** shows the app settings (admins only), and **Account** the signed-in identity's own under "My settings". Both forms are drawn from the schema below, so a new namespace appears without dashboard changes; its title comes from `TITLES` in `dashboard/src/components/settings/SettingsSections.tsx`, else its key is shown. A field that is not a boolean, number or string is shown read-only.
+
 ## API
 
 | Route | Who |
