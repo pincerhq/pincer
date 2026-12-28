@@ -42,6 +42,7 @@ import type {
   ApiKeyInfo,
   ApiKeyCreated,
   ListenTicket,
+  WhatsAppAuthorization,
 } from "./types"
 
 const LOGIN_PATH = "/login"
@@ -359,6 +360,10 @@ export const pincer = {
   settings: () => api().get("api/settings").json<Settings>(),
   updateSettings: (data: Partial<Settings>) =>
     api().patch("api/settings", { json: data }).json<Settings>(),
+
+  /** Also starts a pairing when no account is linked. No retry: each attempt may wait 15 s for a code. */
+  whatsappAuthorization: () =>
+    api().get("api/settings/channels/whatsapp", { retry: 0 }).json<WhatsAppAuthorization>(),
 
   doctor: () => api().get("api/doctor").json<DoctorReport>(),
 

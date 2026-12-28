@@ -193,6 +193,19 @@ class TestIsGuest:
         monkeypatch.setattr(IdentityResolver, "_SEEDING_WAIT_TIMEOUT", 0.05)
         assert await r.is_guest(ChannelType.TELEGRAM, 99999) is False
 
+    async def test_is_guest_stays_closed_when_a_later_pass_is_slow(self, tmp_path, monkeypatch):
+        """A rebuild in a running agent that takes too long must not let strangers in:
+        the map of the previous pass answers."""
+        r = IdentityResolver(tmp_path / "guest_reseeding.db", identity_entries("john@telegram:12345"))
+        await r.ensure_table()
+        await r.seed_from_config()
+        r.mark_seeding_complete()
+        r.mark_seeding_started()
+        monkeypatch.setattr(IdentityResolver, "_SEEDING_WAIT_TIMEOUT", 0.05)
+
+        assert await r.is_guest(ChannelType.TELEGRAM, 99999) is True
+        assert await r.is_guest(ChannelType.TELEGRAM, 12345) is False
+
     async def test_is_guest_true_when_configured_and_not_found(self, tmp_path):
         db_path = tmp_path / "guest_notfound.db"
         r = IdentityResolver(db_path, identity_entries("john@telegram:12345=whatsapp:491234567890"))

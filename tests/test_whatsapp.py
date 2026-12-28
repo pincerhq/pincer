@@ -736,6 +736,101 @@ class TestWhatsAppLoginFailure:
         assert not wa_channel._connected.is_set()
 
 
+class TestPairing:
+    """A pairing's QR codes, and dropping a client for the next one."""
+
+    async def test_qr_codes_are_kept_not_printed(self, wa_channel, capsys):
+        shown = []
+        wa_channel.on_qr = shown.append
+
+        await wa_channel._on_qr(MagicMock(), b"first")
+        assert wa_channel.pairing_code.payload == b"first"
+        assert wa_channel.pairing_code.ttl in (59, 60)
+        await wa_channel._on_qr(MagicMock(), b"second")
+        assert wa_channel.pairing_code.payload == b"second"
+        assert wa_channel.pairing_code.ttl in (19, 20)
+
+        assert [c.payload for c in shown] == [b"first", b"second"]
+        assert capsys.readouterr().out == ""
+
+    async def test_reset_leaves_nothing_of_the_old_session(self, wa_channel):
+        import weakref
+
+        class Client:
+            stopped = 0
+
+            def __init__(self):
+                self.event = MagicMock(list_func={1: "handler"})
+
+            async def stop(self):
+                self.stopped += 1
+
+        client = Client()
+        collected = []
+        client._stop_finalizer = weakref.finalize(client, collected.append, "stopped by the garbage collector")
+        wa_channel._client = client
+        await wa_channel._on_qr(client, b"code")
+        await wa_channel._on_pair_status(client, MagicMock(Error=""))
+        wa_channel._own_lid = "1"
+        wa_channel._lids_checked.add("2")
+        wa_channel._record_login_failure("client_outdated", "upgrade")
+
+        await wa_channel.reset()
+
+        assert client.stopped == 1
+        assert client.event.list_func == {}
+        late_qr = client.event.qr.call_args.args[0]
+        await late_qr(client, b"late")  # the old client's code is not the next one's
+        assert not client._stop_finalizer.alive  # else it would stop the next client
+        assert wa_channel._client is None
+        assert wa_channel.pairing_code is None
+        assert not wa_channel.scanned
+        assert not wa_channel._connected.is_set()
+        assert wa_channel._login_error is None
+        assert wa_channel._own_lid is None
+        assert not wa_channel._lids_checked
+        # The next pairing starts with a 60s code again.
+        await wa_channel._on_qr(MagicMock(), b"code")
+        assert wa_channel.pairing_code.ttl in (59, 60)
+        assert collected == []
+
+    async def test_reset_after_a_logout_waits_for_the_session_to_be_deleted(self, wa_channel):
+        answers = [True, True, False]
+        wa_channel.is_paired = AsyncMock(side_effect=answers)
+        client = MagicMock(stop=AsyncMock())
+        wa_channel._client = client
+        await wa_channel._on_logged_out(client, MagicMock())
+
+        await wa_channel.reset()
+
+        assert wa_channel.is_paired.await_count == 3
+        client.stop.assert_awaited_once()
+
+    async def test_a_failed_pairing_is_a_login_failure(self, wa_channel):
+        await wa_channel._on_pair_status(MagicMock(), MagicMock(Error="bad signature"))
+
+        assert wa_channel._login_error == "pairing_failed: bad signature"
+        assert not wa_channel.scanned
+
+    async def test_is_paired_reads_the_store(self, wa_channel, tmp_path):
+        wa_channel._settings.data_dir = tmp_path
+        assert await wa_channel.is_paired() is False
+        _make_device_db(tmp_path / "pincer-wa.db", ["491111111111:3@s.whatsapp.net"])
+        assert await wa_channel.is_paired() is True
+        wa_channel._settings.whatsapp_jid = "492222222222"
+        assert await wa_channel.is_paired() is False
+
+    async def test_is_paired_is_unknown_when_the_store_cannot_be_read(self, wa_channel, wa_store, caplog):
+        def unreadable(_store):
+            raise RuntimeError(f"cannot open {_PG_URL}")
+
+        wa_store("stored_device_jids", unreadable)
+        wa_channel._settings.whatsapp_session_db = SecretStr(_PG_URL)
+
+        assert await wa_channel.is_paired() is None
+        assert "hunter2secret" not in caplog.text
+
+
 class TestResolveInternalUserId:
     @pytest.fixture(autouse=True)
     def _jid_module(self, monkeypatch):

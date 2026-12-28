@@ -34,7 +34,7 @@
 
 ### WhatsApp Channel (`channels/whatsapp.py`)
 - Full WhatsApp integration via **neonize** (whatsmeow Go backend)
-- QR code pairing displayed in terminal on first run
+- QR code pairing in the dashboard (Settings), through the API, or with `pincer whatsapp setup`; never blocks the start
 - Self-chat mode: message yourself → Pincer responds (LID-aware detection)
 - DM allowlist: only approved phone numbers can message the bot
 - Group chat: responds when a trigger word is used, when a message replies to Pincer (`PINCER_WHATSAPP_GROUP_TRIGGER_ON_REPLY`, default on), or when @mentioned if `PINCER_WHATSAPP_GROUP_TRIGGER_ON_MENTION=true`
@@ -390,6 +390,7 @@ pincer/
 | `channels/base.py` | Abstract channel interface (`BaseChannel`, `IncomingMessage`, `ChannelType`) |
 | `channels/telegram.py` | Full Telegram bot — text, voice, photos, documents, streaming, message splitting |
 | `channels/whatsapp.py` | WhatsApp via neonize — QR pairing, self-chat (LID-aware), identity-map guest gating, groups, voice/image/docs |
+| `channels/whatsapp_lifecycle.py` | Brings the WhatsApp channel up once an account is linked and takes it down when it is unlinked |
 | `channels/router.py` | Cross-channel message router for proactive delivery |
 | `llm/base.py` | Abstract LLM interface, unified message types |
 | `llm/anthropic_common.py` | Anthropic-wire provider — complete + stream with tool use, message validation |
@@ -542,7 +543,7 @@ enables random failover.
 2. `pincer google auth` — one-time Google Calendar consent (legacy calendar-only token: the 12 calendar tools)
    — **or** —
    `pincer google setup` — one-time Google Workspace consent (full 113-tool suite incl. Meet v2)
-3. `pincer run` — scan WhatsApp QR on first launch
+3. `pincer run`, then link WhatsApp in the dashboard under Settings (or run `pincer whatsapp setup` first)
 4. Message yourself on WhatsApp or talk to the bot on Telegram
 
 ### Google Workspace

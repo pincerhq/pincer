@@ -447,6 +447,42 @@ List the agent's built-in tools, configured Google Workspace / Slack integration
 
 ---
 
+## Channels
+
+### `GET /api/settings/channels/whatsapp`
+
+Whether a WhatsApp account is linked and, if not, the QR code to scan (WhatsApp → Settings → Linked Devices → Link a Device). For an admin identity in a signed-in session, not an API key: whoever scans the code links their account to the bot. The dashboard shows the code under **Settings**.
+
+The HTTP status is `200` in every state; `status` in the body is about the WhatsApp account. No account is linked:
+
+```json
+{"status": 404, "message": "Not authorized", "code": "data:image/png;base64,…", "ttl": 57}
+```
+
+An account is linked, or its code was just scanned, and WhatsApp is still connecting. Ask again in a few seconds:
+
+```json
+{"status": 202, "message": "Connecting", "code": null, "ttl": null}
+```
+
+WhatsApp is connected:
+
+```json
+{"status": 200, "message": "ok", "code": null, "ttl": null}
+```
+
+- `code` is a PNG data URI for an `<img src>`. `ttl` is the number of whole seconds until it expires and WhatsApp issues the next one: the first lives 60 seconds, later ones 20, about 160 seconds in total.
+- A request starts a pairing when none is running, and concurrent requests share it. A pairing nobody scans ends by itself; the next request starts another.
+- After the scan the channel comes up without a restart, and the identity map is rebuilt. An account linked with `pincer whatsapp setup` while Pincer runs is connected on the next request.
+
+| Status | When |
+|---|---|
+| `401` / `403` | Not signed in / not an admin session. Also `401` with `PINCER_AUTH_DISABLED`, unless you sign in |
+| `409` | WhatsApp is not enabled, or this process does not run channels (`pincer run` does) |
+| `503` | No QR code within 15 seconds, or WhatsApp refused the pairing or the login; `detail` has the reason. The next request tries again |
+
+---
+
 ## Storage
 
 Browse and manage files under the **storage root**: `PINCER_STORAGE_ROOT` (a local path or an `s3://` / `az://` / `gs://` URI). When it is unset and an explicit `skills_dir` is a cloud URI, the root is that bucket or container; otherwise it is `<data_dir>/storage`. Pincer keeps two folders under the root: `skills/` (the default `skills_dir`) and `workspace/` (what the agent reads and writes: `uploads/`, `downloads/`, `exec_output/`, `screenshots/`). Anything else belongs to other services. A file uploaded here under `workspace/` is visible to the agent's file tools; `workspace/` is not protected, so it can be managed from Documents. Cloud roots use the same `PINCER_STORAGE_*` credentials as remote skill roots. A local root that contains the data dir (`PINCER_STORAGE_ROOT=/app` with the data dir in `/app/data`) is refused with `503` on every route, since the data dir holds the JWT secret and the database; `pincer doctor` flags it too.

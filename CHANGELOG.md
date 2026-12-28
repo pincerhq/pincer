@@ -13,7 +13,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CVE-2026-144966. **pillow 13.0.0** (CVE-2026-137940) has no fixed release
   yet and is triaged in `.security/pip-audit-ignore.txt` until one ships.
 
+### Changed
+
+- `pincer run` no longer waits up to 120 s for a WhatsApp QR scan, nor prints
+  the code: without a linked account it logs a warning and starts without the
+  channel. A linked account that is slow to connect holds up the start for at
+  most 30 s and comes up later. Pair in the dashboard, through the API, or with
+  `pincer whatsapp setup` (#519).
+
 ### Added
+
+#### Link WhatsApp from the dashboard (#519)
+
+- Settings in the dashboard shows the WhatsApp QR code, renews it as it expires
+  and says when the account is linked.
+- `GET /api/settings/channels/whatsapp` (admins) returns the code as an image
+  data URI with its remaining lifetime, or whether the linked account is
+  connected or still connecting.
+- Once linked, the channel comes up and the identity map is rebuilt without a
+  restart. When the phone removes the device, the channel goes offline and a
+  new code is offered.
 
 #### Opt-in "Allow insecure connection" for IMAP and SMTP (#516)
 

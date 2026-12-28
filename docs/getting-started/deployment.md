@@ -91,24 +91,23 @@ WhatsApp requires a one-time QR pairing before it can receive messages. Unlike T
    docker compose up -d
    ```
 
-3. Pair WhatsApp (one-time, run interactively):
+   Until an account is linked, Pincer runs without WhatsApp and logs a warning.
+
+3. Pair WhatsApp (one-time): sign in to the dashboard as an admin, open **Settings** and scan the QR code with WhatsApp on your phone (Settings → Linked Devices → Link a Device). The channel comes up without a restart.
+
+4. Or pair in the terminal, then restart the stack so it picks up the session:
    ```bash
    docker compose run --rm -it pincer pincer whatsapp setup
-   ```
-   A QR code appears in the terminal. Scan it with WhatsApp on your phone (Settings → Linked Devices → Link a Device).
-
-4. Restart the stack so it picks up the paired session:
-   ```bash
-   docker compose up -d
+   docker compose restart pincer
    ```
 
 5. Test by sending a message to yourself (self-chat) or in a group with the trigger word (`pincer` by default). Picking the bot in WhatsApp's @-picker only works with `PINCER_WHATSAPP_GROUP_TRIGGER_ON_MENTION=true`; replying to one of Pincer's messages works by default (`PINCER_WHATSAPP_GROUP_TRIGGER_ON_REPLY`).
 
 **Troubleshooting:** If you see `WhatsApp failed: neonize is required for WhatsApp support. Install it with: pip install neonize (requires libmagic)`, the Docker image needs `libmagic1`. Rebuild with `docker compose build --no-cache` — the project Dockerfile already includes it.
 
-The container uses `working_dir: /app/data` so the WhatsApp session is stored in the persistent volume and survives restarts. If WhatsApp stops working after a restart, re-run `whatsapp setup` to re-pair.
+The container uses `working_dir: /app/data` so the WhatsApp session is stored in the persistent volume and survives restarts. If the phone removes the linked device, the channel goes offline with a warning; link it again the same way.
 
-`pincer doctor` warns (`whatsapp_session_store`) when the data dir is not writable by the user Pincer runs as. In that case neonize cannot create `pincer-wa.db`, and the channel used to time out after 120 seconds asking you to scan a QR code. The check answers for the user that runs `pincer doctor` and names its uid (`euid=…`). Run as root (`docker exec` defaults to it), it warns when the data dir is owned by root, because the image runs as `pincer`.
+`pincer doctor` warns (`whatsapp_session_store`) when the data dir is not writable by the user Pincer runs as. In that case neonize cannot create `pincer-wa.db`, and the account cannot be linked. The check answers for the user that runs `pincer doctor` and names its uid (`euid=…`). Run as root (`docker exec` defaults to it), it warns when the data dir is owned by root, because the image runs as `pincer`.
 
 #### WhatsApp session in Postgres
 
@@ -133,7 +132,7 @@ PINCER_WHATSAPP_SESSION_DB="postgres://pincer_wa:secret@db:5432/pincer?sslmode=d
 
 #### Choosing the account
 
-A store can hold more than one paired account. `PINCER_WHATSAPP_JID=+491511234567` picks one by phone number, written in E.164: country code first, no leading `00` and no trunk `0` (`+49 (0) 151…` is fine, the `(0)` is dropped; `0049…` and `0151…` are rejected). If the store holds several devices for that number (a re-pair without logging out), Pincer warns and uses the most recent one (highest device number). If that number isn't stored yet, Pincer shows a QR code to pair it rather than resuming another account. If a different phone scans the QR code, Pincer logs an error naming the number that actually paired. Unset, Pincer uses the first stored account, as before.
+A store can hold more than one paired account. `PINCER_WHATSAPP_JID=+491511234567` picks one by phone number, written in E.164: country code first, no leading `00` and no trunk `0` (`+49 (0) 151…` is fine, the `(0)` is dropped; `0049…` and `0151…` are rejected). If the store holds several devices for that number (a re-pair without logging out), Pincer warns and uses the most recent one (highest device number). If that number isn't stored yet, Pincer asks for it to be linked (dashboard or `pincer whatsapp setup`) rather than resuming another account. If a different phone scans the QR code, Pincer logs an error naming the number that actually paired. Unset, Pincer uses the first stored account, as before.
 
 ---
 

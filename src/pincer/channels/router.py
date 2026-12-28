@@ -11,6 +11,7 @@ This router is ONLY for proactive outbound delivery.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,7 @@ class ChannelRouter:
     def __init__(self, identity: IdentityResolver) -> None:
         self._channels: dict[ChannelType, BaseChannel] = {}
         self._identity = identity
+        self._rebuild_lock = asyncio.Lock()
 
     @property
     def channels(self) -> dict[ChannelType, BaseChannel]:
@@ -35,6 +37,11 @@ class ChannelRouter:
     def register(self, channel_type: ChannelType, channel_instance: BaseChannel) -> None:
         self._channels[channel_type] = channel_instance
         logger.info("Router registered channel: %s", channel_type.value)
+
+    def unregister(self, channel_type: ChannelType) -> None:
+        """Take a channel that went offline out of delivery; a no-op when it is not registered."""
+        if self._channels.pop(channel_type, None) is not None:
+            logger.info("Router unregistered channel: %s", channel_type.value)
 
     async def rebuild_identity_map(self) -> None:
         """Seed/cleanup the identity map, then unblock is_guest() for all channels.
@@ -45,7 +52,15 @@ class ChannelRouter:
         mark_seeding_complete() always runs, even on failure, so a seeding error
         degrades to "treated as complete despite partial data" (logged loudly)
         rather than hanging every channel's guest check.
+
+        Runs again when a channel comes up later (WhatsApp once it is linked):
+        guest checks then wait for the new pass, as they do at startup.
         """
+        async with self._rebuild_lock:
+            self._identity.mark_seeding_started()
+            await self._rebuild_identity_map()
+
+    async def _rebuild_identity_map(self) -> None:
         try:
             # First and on its own: a phone removed from the config must stop
             # identifying its owner on calls even when seeding fails below.
