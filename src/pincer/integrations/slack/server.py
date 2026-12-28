@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from pincer.mcp.schema_tool import InvalidToolSchema, add_schema_tool
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -49,26 +51,26 @@ def _build_server() -> MCPServer:
     server = MCPServer("Pincer Slack")
 
     for name, tool_def in registry._tools.items():
-        _register_tool(server, name, tool_def)
+        try:
+            _register_tool(server, name, tool_def)
+        except InvalidToolSchema as exc:
+            logger.error("Slack MCP server: skipping tool '%s': %s", name, exc)
 
     return server
 
 
 def _register_tool(server: MCPServer, name: str, tool_def: ToolDef) -> None:
-    """Wrap a ToolRegistry entry as an MCP tool."""
-    import functools
-
+    """Serve a ToolRegistry entry as an MCP tool advertising its JSON Schema."""
     handler = tool_def.handler
-    description = tool_def.description
 
-    @server.tool(name=name, description=description)
-    @functools.wraps(handler)
-    async def _tool(**kwargs: object) -> str:
+    async def _tool(**kwargs: Any) -> str:
         try:
             result = await handler(**kwargs)
             return str(result)
         except Exception as exc:
             return f"Error: {exc}"
+
+    add_schema_tool(server, _tool, name=name, tool=tool_def)
 
 
 class SlackMCPServer:

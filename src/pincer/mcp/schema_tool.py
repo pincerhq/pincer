@@ -3,12 +3,13 @@ Register a ``**kwargs`` function as an MCP tool that advertises a registry tool'
 
 The MCP SDK derives a tool's input schema and argument validation from the function's
 signature, so a ``**kwargs`` wrapper would advertise one required ``kwargs`` parameter
-and reject the tool's real arguments. Registry tools already carry their JSON Schema,
-so the wrapper advertises that, checks each call's arguments against it, and receives
-them as keyword arguments.
+and reject the tool's real arguments (mcp 2.4 warns about such a function, 3.0 refuses
+it). Registry tools already carry their JSON Schema, so the wrapper advertises that,
+checks each call's arguments against it, and receives them as keyword arguments.
 
 SDK coupling: the SDK has no public way to give a tool a schema, so ``add_schema_tool``
-sets ``Tool.parameters`` (what ``tools/list`` serves) and ``Tool.fn_metadata.arg_model``
+registers a wrapper whose ``__signature__`` declares no parameters, then sets
+``Tool.parameters`` (what ``tools/list`` serves) and ``Tool.fn_metadata.arg_model``
 (what ``Tool.run`` validates with) on the tool ``add_tool`` created. The SDK-contract
 tests in ``tests/test_mcp_schema_tool.py`` fail if a new SDK release stops reading them.
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import inspect
 import json
 import logging
 import re
@@ -87,6 +89,8 @@ def add_schema_tool(
     async def _checked(**kwargs: Any) -> str:
         return await fn(**arguments.read(kwargs))
 
+    # The SDK reads parameters from the signature; the real ones are set from the schema below.
+    _checked.__signature__ = inspect.Signature(return_annotation=str)  # type: ignore[attr-defined]
     server.add_tool(_checked, name=name, description=tool.description)
     registered = manager.get_tool(name)
     if registered is None:  # pragma: no cover — add_tool just registered it

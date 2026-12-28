@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from typing import Any
@@ -71,6 +72,8 @@ async def test_sdk_contract_tools_call_validates_with_fn_metadata_arg_model():
     async def plain(**kwargs: Any) -> str:
         received.append(kwargs)
         return "ok"
+
+    plain.__signature__ = inspect.Signature(return_annotation=str)
 
     server = MCPServer("test")
     server.add_tool(plain, name="plain")

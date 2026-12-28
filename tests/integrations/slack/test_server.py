@@ -329,6 +329,32 @@ def test_build_server_registers_every_slack_tool():
 
 
 @pytest.mark.asyncio
+async def test_slack_tools_advertise_their_schema_and_receive_their_arguments():
+    from unittest.mock import AsyncMock
+
+    from mcp import Client
+
+    from pincer.integrations.slack import register_all_tools, server
+    from pincer.tools.registry import ToolRegistry
+
+    client = MagicMock()
+    client.bot.reactions_add = AsyncMock(return_value=fake_resp())
+    registry = ToolRegistry()
+    register_all_tools(registry, client)
+    with patch("pincer.integrations.slack.get_slack_client", return_value=client):
+        mcp_server = server._build_server()
+
+    arguments = {"channel": "C1", "timestamp": "1.2", "name": "tada"}
+    async with Client(mcp_server) as mcp_client:
+        listed = {t.name: t.input_schema for t in (await mcp_client.list_tools()).tools}
+        result = await mcp_client.call_tool("slack__add_reaction", arguments)
+
+    assert listed == {name: tool.parameters for name, tool in registry._tools.items()}
+    assert not result.is_error
+    client.bot.reactions_add.assert_awaited_once_with(**arguments)
+
+
+@pytest.mark.asyncio
 async def test_slack_mcp_server_serves_streamable_http_on_its_path():
     from unittest.mock import AsyncMock
 
