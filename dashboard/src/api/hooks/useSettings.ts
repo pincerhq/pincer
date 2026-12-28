@@ -1,29 +1,41 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { pincer } from "@/api/client"
-import type { Settings } from "@/api/types"
+import type { SettingsScope } from "@/api/types"
+import { useAuthStore } from "@/stores/auth"
 
-export function useSettings() {
+/** Keyed by identity: the cache outlives a sign-out. */
+function useSettingsKey(...parts: string[]) {
+  const user = useAuthStore((s) => s.user)
+  return ["settings", user, ...parts]
+}
+
+export function useSettingsSchema(scope: SettingsScope) {
   return useQuery({
-    queryKey: ["settings"],
-    queryFn: async () => {
-      try {
-        return await pincer.settings()
-      } catch (err) {
-        const status = (err as { response?: { status?: number } })?.response?.status
-        if (status === 404 || status === 503) return null
-        throw err
-      }
-    },
+    queryKey: useSettingsKey("schema", scope),
+    queryFn: () => pincer.settingsSchema(scope),
     retry: false,
   })
 }
 
-export function useUpdateSettings() {
+export function useSettingsView(scope: SettingsScope, namespace: string) {
+  return useQuery({
+    queryKey: useSettingsKey("view", scope, namespace),
+    queryFn: () => pincer.settingsView(scope, namespace),
+    retry: false,
+  })
+}
+
+export function useUpdateSettings(scope: SettingsScope, namespace: string) {
   const queryClient = useQueryClient()
+  const viewKey = useSettingsKey("view", scope, namespace)
+  const userViewsKey = useSettingsKey("view", "user")
   return useMutation({
-    mutationFn: (data: Partial<Settings>) => pincer.updateSettings(data),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(["settings"], updated)
+    mutationFn: (patch: Record<string, unknown>) =>
+      pincer.updateSettings(scope, namespace, patch),
+    onSuccess: (view) => {
+      queryClient.setQueryData(viewKey, view)
+      // Identities inherit what an admin sets.
+      if (scope === "app") void queryClient.invalidateQueries({ queryKey: userViewsKey })
     },
   })
 }
