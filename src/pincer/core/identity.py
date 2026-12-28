@@ -88,6 +88,8 @@ class IdentityResolver:
         self._entries: dict[str, IdentityTomlEntry] = dict(entries or {})
         self._mode = mode
         self._seeded = asyncio.Event()
+        # Whether a pass ever finished: from then on the stored map can answer while another runs.
+        self._seeded_once = False
         self._service: IdentityService | None = None
         # Whether the database holds a roster (see `gated`), and when it was last asked.
         self._roster = False
@@ -148,6 +150,10 @@ class IdentityResolver:
         self._roster_checked = time.monotonic()
         return True
 
+    def mark_seeding_started(self) -> None:
+        """Hold guest checks until `mark_seeding_complete`, while the identity map is rebuilt."""
+        self._seeded.clear()
+
     def mark_seeding_complete(self) -> None:
         """Signal that startup identity-map seeding (see seed_from_config) has finished.
 
@@ -156,6 +162,7 @@ class IdentityResolver:
         startup window before channel-specific IDs (e.g. WhatsApp LIDs) have
         been resolved against the configured identity map.
         """
+        self._seeded_once = True
         self._seeded.set()
 
     @property
@@ -210,10 +217,12 @@ class IdentityResolver:
         evaluating, so a message arriving before seeding finishes is held rather
         than treated as trusted. Falls open after _SEEDING_WAIT_TIMEOUT if seeding
         never completes, so a stuck caller doesn't hang a channel handler forever.
+        When only a later pass is slow (see mark_seeding_started), the map of the
+        previous one answers instead: strangers stay guests.
         """
         if not await self.gated():
             return False
-        if not await self._wait_for_seeding():
+        if not await self._wait_for_seeding() and not self._seeded_once:
             return False
         return await self.find(channel, channel_user_id) is None
 

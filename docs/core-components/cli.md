@@ -375,11 +375,13 @@ pincer slack setup
 
 ### `pincer whatsapp setup`
 
-Pair WhatsApp via QR code (run once to link your device).
+Pair WhatsApp via a QR code in the terminal (run once to link your device).
 
 ```bash
 pincer whatsapp setup
 ```
+
+`pincer run` never shows a QR code or waits for one: with WhatsApp enabled and no linked account it logs a warning and starts without the channel. You can also link the account in the dashboard under **Settings**, or with [`GET /api/settings/channels/whatsapp`](../reference/rest-api.md#get-apisettingschannelswhatsapp); the channel then comes up without a restart. If you pair here while Pincer is running, open **Settings** in the dashboard to connect the account, or restart Pincer.
 
 ---
 

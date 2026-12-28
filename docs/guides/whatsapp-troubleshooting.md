@@ -69,7 +69,8 @@ Windows:
 WIP
 ```
 
-Scan the QR code that appears in the terminal.
+Scan the QR code that appears in the terminal, or link the account in the
+dashboard under **Settings** while `pincer run` is up.
 
 ### 2. Verify the shipped backend
 
@@ -137,7 +138,9 @@ session (Settings → Linked Devices → Log out).
 
 **Fix**
 
-Delete the neonize session file (see step 1 above) and re-pair.
+Link the account again: scan the QR code in the dashboard under **Settings**, or
+run `pincer whatsapp setup`. The old session is already deleted. If no QR code
+appears because it is still there, delete the session file (see step 1 above).
 
 ## `temp_banned`
 
@@ -157,6 +160,12 @@ list usage, reports from recipients, etc.).
 Wait out the ban. The Linked Devices screen in WhatsApp shows the remaining
 duration. While waiting, run Pincer on Telegram. When you come back, review
 rate-limit settings in `pincer.toml` and your agent's outbound cadence.
+
+## `stream_replaced`
+
+Another process connected with the same WhatsApp session, so WhatsApp dropped
+this one and the channel is offline. Run only one Pincer per session store, then
+open **Settings** in the dashboard to reconnect, or restart.
 
 ## `main_device_gone`
 

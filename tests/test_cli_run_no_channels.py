@@ -371,3 +371,89 @@ async def test_with_voice_on_the_webhook_urls_are_printed(monkeypatch: pytest.Mo
     )
 
     assert printed == [settings]
+
+
+async def test_the_api_app_gets_the_whatsapp_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = SimpleNamespace(state=SimpleNamespace())
+    monkeypatch.setattr(run_module, "_port_in_use", lambda *_: False)
+    monkeypatch.setattr("pincer.api.server.create_app", lambda: app)
+    monkeypatch.setattr(run_module, "_embedded_api_server", lambda _config: _FakeServer(fail=False))
+    lifecycle: Any = SimpleNamespace()
+    shutdown = run_module._Shutdown()
+
+    try:
+        await run_module._serve_api_and_announce(
+            _api_settings(), SimpleNamespace(), None, SimpleNamespace(channels={}), shutdown, None, lifecycle
+        )
+    finally:
+        await shutdown.run()
+
+    assert app.state.whatsapp is lifecycle
+
+
+async def test_with_nothing_else_to_serve_a_connecting_whatsapp_is_waited_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_module, "_port_in_use", lambda *_: True)
+    channels: dict[str, Any] = {}
+
+    async def settle(_timeout: float) -> None:
+        channels["whatsapp"] = SimpleNamespace(name="whatsapp")
+
+    result = await run_module._serve_api_and_announce(
+        _api_settings(),
+        SimpleNamespace(),
+        None,
+        SimpleNamespace(channels=channels),
+        run_module._Shutdown(),
+        None,
+        SimpleNamespace(settle=settle),  # type: ignore[arg-type]
+    )
+
+    assert result is True
+
+
+async def test_the_start_goes_on_without_a_linked_whatsapp_account(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from pydantic import SecretStr
+
+    from pincer.channels.router import ChannelRouter
+
+    settings: Any = MagicMock(data_dir=tmp_path, whatsapp_session_db=SecretStr(""), whatsapp_jid="")
+    identity: Any = MagicMock()
+    router = ChannelRouter(identity)
+    channel_map: dict[str, Any] = {}
+    shutdown = run_module._Shutdown()
+
+    async with asyncio.timeout(5):
+        channel, lifecycle = await run_module._start_whatsapp(
+            settings, identity, router, channel_map, AsyncMock(), shutdown, lambda: None
+        )
+        await shutdown.run()
+
+    assert channel is not None and lifecycle is not None  # approvals stay refused, and it can still be linked
+    assert router.channels == channel_map == {}
+    assert "WhatsApp not connected" in capsys.readouterr().out
+    assert not shutdown.failed
+
+
+async def test_a_channel_that_goes_offline_during_the_shutdown_does_not_keep_the_others_up() -> None:
+    stopped: list[str] = []
+    channels: dict[str, Any] = {}
+
+    def channel(name: str) -> Any:
+        async def stop() -> None:
+            channels.pop("whatsapp", None)
+            stopped.append(name)
+
+        return SimpleNamespace(name=name, stop=stop)
+
+    channels.update({name: channel(name) for name in ("telegram", "whatsapp", "voice")})
+    shutdown = run_module._Shutdown()
+    run_module._stop_channels_on_shutdown(shutdown, SimpleNamespace(channels=channels))
+
+    await shutdown.run()
+
+    assert stopped == ["telegram", "whatsapp", "voice"]
+    assert not shutdown.failed

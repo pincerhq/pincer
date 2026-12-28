@@ -2,7 +2,7 @@
 WhatsApp channel using neonize (whatsmeow Go backend).
 
 Features:
-- QR code pairing on first run (displayed in terminal)
+- QR code pairing, shown by `pincer whatsapp setup` or the API (see `whatsapp_lifecycle`)
 - Text messages, voice notes, images, documents
 - Self-chat mode (user messages themselves, agent responds)
 - DM allowlist (only approved phone numbers)
@@ -16,11 +16,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import io
 import logging
 import re
 import threading
 import time
+import weakref
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +38,8 @@ try:
         MessageEv,
         PairStatusEv,
         StreamErrorEv,
+        StreamReplacedEv,
+        TemporaryBanEv,
     )
     from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message as _WAMessageProto
     from neonize.utils import Jid2String, build_jid
@@ -69,6 +71,9 @@ from pincer.config.channels import WHATSAPP_SQLITE_FILE, is_postgres_url
 from pincer.core.approval import ApprovalOutcome, PromptQueue, await_decision, prompt_queue_timeout
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    import qrcode
     from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import (
         Message as WAMessage,
     )
@@ -112,12 +117,16 @@ _WA_CLIENT_OUTDATED_ACTION = (
     "See docs/whatsapp-troubleshooting.md if already on the latest neonize."
 )
 _WA_LOGGED_OUT_ACTION = (
-    "Phone removed the linked device. Delete the neonize session under your data dir "
-    "and re-pair with `pincer run --channel whatsapp`."
+    "Phone removed the linked device. To re-pair it, use the dashboard (Settings), "
+    "GET /api/settings/channels/whatsapp or `pincer whatsapp setup`."
 )
 _WA_TEMP_BANNED_ACTION = (
     "WhatsApp temporarily banned this number. Wait out the ban; the Linked Devices "
     "screen in WhatsApp shows the remaining duration."
+)
+_WA_STREAM_REPLACED_ACTION = (
+    "Another process connected with the same WhatsApp session. Run only one Pincer per session store, "
+    "then reconnect: open Settings in the dashboard, or restart."
 )
 _WA_MAIN_DEVICE_GONE_ACTION = (
     "The primary phone is offline or logged out of WhatsApp. Re-verify the primary "
@@ -137,10 +146,58 @@ _WA_CONNECT_FAILURE_REMEDIATION: dict[int, tuple[str, str]] = {
 }
 
 
-_WA_CONNECT_TIMEOUT = 120
+# whatsmeow shows a pairing's first QR code for 60s and each later one for 20s,
+# then gives up. The QR callback doesn't carry these times.
+_QR_FIRST_TTL = 60.0
+_QR_NEXT_TTL = 20.0
+# How long `start()` waits: all six codes of a pairing, and a little more.
+_WA_CONNECT_TIMEOUT = 165
+# How long a pairing may take to show its first code, to follow an expired code
+# with a new one, and to connect once the code was scanned.
+_QR_FIRST_WAIT = 30.0
+_QR_NEXT_GRACE = 5.0
+_PAIRED_CONNECT_WAIT = 60.0
+# How long to wait for the Go client, and for its connect call, to end.
+_CLIENT_STOP_TIMEOUT = 5.0
+# How long whatsmeow may take to delete the session of an unlinked device.
+_UNLINK_TIMEOUT = 5.0
 # How long to wait for a LoggedOut/ConnectFailure handler (scheduled with
 # call_soon_threadsafe) after the connect task has already ended.
 _WA_LOGIN_ERROR_GRACE = 1.0
+
+
+class WhatsAppTimeoutError(RuntimeError):
+    """WhatsApp did not connect in time."""
+
+
+class WhatsAppNotAuthorizedError(RuntimeError):
+    """No WhatsApp account is linked: WhatsApp asked for a QR scan."""
+
+
+@dataclass(frozen=True)
+class PairingCode:
+    """A QR code WhatsApp issued, and when (`time.monotonic()`) it stops working."""
+
+    payload: bytes
+    expires_at: float
+
+    @property
+    def ttl(self) -> int:
+        """Whole seconds left, 0 once expired."""
+        return max(0, int(self.expires_at - time.monotonic()))
+
+    def qr(self, *, box_size: int, border: int) -> qrcode.QRCode[Any]:
+        """The code to draw, as an image or in the terminal."""
+        import qrcode
+
+        qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, box_size=box_size, border=border)
+        qr.add_data(self.payload)
+        qr.make(fit=True)
+        return qr
+
+
+async def _ignore_qr(_client: Any, _qr_data: bytes) -> None:
+    """The QR callback of a client that was dropped."""
 
 
 def _split_whatsapp_message(text: str, max_len: int = MAX_WHATSAPP_MESSAGE_LENGTH) -> list[str]:
@@ -195,9 +252,24 @@ class WhatsAppChannel(BaseChannel):
         self._own_jid_full: str | None = None
         self._own_lid: str | None = None
         self._connected = asyncio.Event()
-        # Set by login-failure handlers. Consumed by start() to turn silent
+        # Set by login-failure handlers. Consumed by wait_ready() to turn silent
         # upstream rejections (err-client-outdated etc.) into loud errors.
         self._login_error: str | None = None
+        self._logged_out = False
+        self._connect_task: Any = None
+        self._connect_watched = False
+        self._opened_at = 0.0
+        # The pairing in progress: its current QR code, how many it has shown,
+        # and when the phone scanned one.
+        self.pairing_code: PairingCode | None = None
+        self._qr_shown = asyncio.Event()
+        self._qr_count = 0
+        self._paired_at: float | None = None
+        # Called with each new QR code (`pincer whatsapp setup` prints it).
+        self.on_qr: Callable[[PairingCode], None] | None = None
+        # Called when WhatsApp ends or refuses the login, for whatever reason (see
+        # `login_error`): whatsmeow does not reconnect after that.
+        self.on_login_failure: Callable[[], Awaitable[None]] | None = None
         self._pending_approvals: dict[str, _PendingPrompt] = {}
         self._pending_inputs: dict[str, _PendingPrompt] = {}
         # ("approval" | "input", user_id) → lock; one prompt of each kind per user at a time.
@@ -636,7 +708,62 @@ class WhatsAppChannel(BaseChannel):
     _loop_started = False
 
     async def start(self, handler: MessageHandler) -> None:
+        """Connect, waiting for a QR scan if no account is linked (`pincer whatsapp setup`).
+
+        `pincer run` never waits for a scan: it goes through `WhatsAppLifecycle`.
+        """
+        await self.open(handler)
+        await self.wait_ready(_WA_CONNECT_TIMEOUT)
+
+    @property
+    def _store(self) -> str:
+        return self._settings.whatsapp_session_db.get_secret_value() or str(
+            self._settings.data_dir / WHATSAPP_SQLITE_FILE
+        )
+
+    async def is_paired(self) -> bool | None:
+        """Whether the session store holds the account to use; None if the store can't be read here.
+
+        Reads the store only. Connecting also answers it: an unlinked client gets a QR code.
+        """
+        store, phone = self._store, self._settings.whatsapp_jid
+        try:
+            if phone:
+                return await asyncio.to_thread(whatsapp_store.stored_device_jid, store, phone) is not None
+            return bool(await asyncio.to_thread(whatsapp_store.stored_device_jids, store))
+        except Exception as e:
+            logger.warning("WhatsApp: cannot read the session store: %s", whatsapp_store.redact_store(str(e), store))
+            return None
+
+    @property
+    def login_error(self) -> str | None:
+        """Why WhatsApp ended or refused this client's login, and what to do about it."""
+        return self._login_error
+
+    @property
+    def logged_out(self) -> bool:
+        """True when the phone removed the linked device, so only a new pairing helps."""
+        return self._logged_out
+
+    @property
+    def scanned(self) -> bool:
+        """True once the phone accepted this pairing's QR code."""
+        return self._paired_at is not None
+
+    def pairing_seconds_left(self) -> float:
+        """How much longer this pairing can still succeed; 0 or less when it is over."""
+        if self._paired_at is not None:
+            deadline = self._paired_at + _PAIRED_CONNECT_WAIT
+        elif self.pairing_code is not None:
+            deadline = self.pairing_code.expires_at + _QR_NEXT_GRACE
+        else:
+            deadline = self._opened_at + _QR_FIRST_WAIT
+        return deadline - time.monotonic()
+
+    async def open(self, handler: MessageHandler) -> None:
+        """Create the client and start connecting, without waiting for the result (see `wait_ready`)."""
         self._handler = handler
+        self._opened_at = time.monotonic()
 
         # Neonize sets event_global_loop lazily inside connect() (to the
         # running asyncio loop). Older versions pre-created a separate loop
@@ -653,9 +780,7 @@ class WhatsAppChannel(BaseChannel):
             WhatsAppChannel._loop_started = True
             logger.debug("Started neonize event_global_loop in daemon thread")
 
-        store = self._settings.whatsapp_session_db.get_secret_value() or str(
-            self._settings.data_dir / WHATSAPP_SQLITE_FILE
-        )
+        store = self._store
         logger.info("WhatsApp session store: %s", whatsapp_store.describe_store(store))
         client_kwargs: dict[str, Any] = {"name": store}
         if is_postgres_url(store):
@@ -691,6 +816,8 @@ class WhatsAppChannel(BaseChannel):
         self._client.event(ConnectFailureEv)(self._on_connect_failure)
         self._client.event(ClientOutdatedEv)(self._on_client_outdated)
         self._client.event(LoggedOutEv)(self._on_logged_out)
+        self._client.event(TemporaryBanEv)(self._on_temporary_ban)
+        self._client.event(StreamReplacedEv)(self._on_stream_replaced)
         self._client.event(StreamErrorEv)(self._on_stream_error)
 
         neonize_log.setLevel(logging.WARNING)
@@ -710,7 +837,8 @@ class WhatsAppChannel(BaseChannel):
         self._client.event.execute = _safe_execute  # type: ignore[assignment]
 
         logger.info("Connecting to WhatsApp...")
-        connect_task = await self._client.connect()
+        self._connect_task = await self._client.connect()
+        self._connect_watched = False
 
         # connect() assigns neonize's event_global_loop to the running loop.
         # If a separate loop is running in our daemon thread (older neonize),
@@ -718,34 +846,86 @@ class WhatsAppChannel(BaseChannel):
         loop = _neonize_events.event_global_loop if _neonize_events is not None else None
         if loop is not None and loop is not asyncio.get_running_loop():
             loop.call_soon_threadsafe(lambda: None)
+            logger.info("event_global_loop healthy: running=%s, closed=%s", loop.is_running(), loop.is_closed())
 
-        await self._wait_connected(connect_task, store)
+    async def wait_ready(self, timeout: float | None, *, stop_at_qr: bool = False) -> None:
+        """Wait until the client that `open` started is connected.
+
+        Raises:
+            WhatsAppTimeoutError: after `timeout` seconds; the client keeps trying.
+            WhatsAppNotAuthorizedError: WhatsApp shows a QR code and `stop_at_qr` is set.
+            RuntimeError: connecting or the login failed.
+        """
+        await self._wait_connected(self._connect_task, self._store, timeout, stop_at_qr=stop_at_qr)
 
         # Login-failure handlers set _login_error AND wake _connected so we
         # don't hang to the timeout. Surface the reason here instead.
         if self._login_error:
             raise RuntimeError(f"WhatsApp login failed: {self._login_error}")
 
-        if loop is not None:
-            logger.info(
-                "event_global_loop healthy: running=%s, closed=%s",
-                loop.is_running(),
-                loop.is_closed(),
-            )
+    async def reset(self) -> None:
+        """Drop the client, so that `open` can start another session, maybe for another account."""
+        client, connect_task = self._client, self._connect_task
+        self._client = self._connect_task = None
+        if self._logged_out:
+            # whatsmeow deletes the session right after reporting this; stopping
+            # it before that would leave an account that looks linked.
+            deadline = time.monotonic() + _UNLINK_TIMEOUT
+            while await self.is_paired() and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+        if client is not None:
+            await self._discard_client(client, connect_task)
+        self._connected.clear()
+        self._login_error = None
+        self._logged_out = False
+        self._own_jid = self._own_jid_full = self._own_lid = None
+        self.pairing_code = None
+        self._qr_shown.clear()
+        self._qr_count = 0
+        self._paired_at = None
+        self._reply_targets.clear()
+        self._not_lids.clear()
+        self._lids_checked.clear()
+        self._progress.clear()
 
-    async def _wait_connected(self, connect_task: Any, store: str) -> None:
+    @staticmethod
+    async def _discard_client(client: Any, connect_task: Any) -> None:
+        # Late events of this client must not be taken for the next one's.
+        with contextlib.suppress(Exception):
+            client.event.list_func.clear()
+            client.event.qr(_ignore_qr)
+        try:
+            # Not disconnect(): only stop() ends a connect call that is still waiting for a scan.
+            await asyncio.wait_for(client.stop(), timeout=_CLIENT_STOP_TIMEOUT)
+        except Exception as e:
+            logger.warning("WhatsApp client stop error: %s", e)
+        # neonize stops the session again when the client object is garbage
+        # collected, by its key: that would stop the next client, which has the same one.
+        finalizer = getattr(client, "_stop_finalizer", None)
+        if isinstance(finalizer, weakref.finalize):
+            finalizer.detach()
+        if isinstance(connect_task, asyncio.Future):
+            _, running = await asyncio.wait({connect_task}, timeout=_CLIENT_STOP_TIMEOUT)
+            if running:
+                logger.warning("WhatsApp: the previous client is still shutting down")
+
+    async def _wait_connected(
+        self, connect_task: Any, store: str, timeout: float | None, *, stop_at_qr: bool = False
+    ) -> None:
         """Wait for Connected (or a login failure), failing fast if neonize's
         connect task dies first — that is how Go reports a bad store URL, an
         unwritable session file or a missing schema."""
         waiter = asyncio.ensure_future(self._connected.wait())
-        watched: set[asyncio.Future[Any]] = {waiter}
+        qr_waiter = asyncio.ensure_future(self._qr_shown.wait()) if stop_at_qr else None
+        watched: set[asyncio.Future[Any]] = {waiter} if qr_waiter is None else {waiter, qr_waiter}
         if isinstance(connect_task, asyncio.Future):
             watched.add(connect_task)
         try:
-            done, _ = await asyncio.wait(watched, timeout=_WA_CONNECT_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(watched, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            if not waiter.done():
-                waiter.cancel()
+            waiter.cancel()
+            if qr_waiter is not None:
+                qr_waiter.cancel()
         if waiter in done:
             self._watch_connect_task(connect_task, store)
             return
@@ -758,7 +938,7 @@ class WhatsAppChannel(BaseChannel):
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._connected.wait(), timeout=_WA_LOGIN_ERROR_GRACE)
                 if self._login_error:
-                    return  # start() raises "WhatsApp login failed: …"
+                    return  # wait_ready() raises "WhatsApp login failed: …"
             reason = whatsapp_store.redact_store(str(exc), store) if exc else "the client stopped before connecting"
             if is_postgres_url(store) and '"whatsmeow_version" does not exist' in reason:
                 # What a missing (or unusable) search_path schema looks like.
@@ -768,10 +948,13 @@ class WhatsAppChannel(BaseChannel):
         # Still running: log a later failure (redacted) instead of letting
         # asyncio report "exception never retrieved" with the raw URL.
         self._watch_connect_task(connect_task, store)
-        raise RuntimeError("WhatsApp connection timed out. Did you scan the QR code?")
+        if qr_waiter is not None and qr_waiter in done:
+            raise WhatsAppNotAuthorizedError("WhatsApp is not authorized")
+        raise WhatsAppTimeoutError("WhatsApp connection timed out. Did you scan the QR code?")
 
     def _watch_connect_task(self, connect_task: Any, store: str) -> None:
-        if isinstance(connect_task, asyncio.Future):
+        if isinstance(connect_task, asyncio.Future) and not self._connect_watched:
+            self._connect_watched = True
             connect_task.add_done_callback(lambda t: self._log_connect_task_end(t, store))
 
     @staticmethod
@@ -911,30 +1094,13 @@ class WhatsAppChannel(BaseChannel):
     # ── Event Handlers ───────────────────────────
 
     async def _on_qr(self, _client: NewAClient, qr_data: bytes) -> None:
-        """Handle QR code event. qr_data is the raw QR payload bytes."""
-        import qrcode
-
-        qr = qrcode.QRCode(
-            version=1,
-            error_correction=qrcode.constants.ERROR_CORRECT_L,
-            box_size=1,
-            border=1,
-        )
-        qr.add_data(qr_data)
-        qr.make(fit=True)
-
-        f = io.StringIO()
-        qr.print_ascii(out=f, invert=True)
-        qr_text = f.getvalue()
-
-        print(
-            "\n"
-            "========================================\n"
-            "  Scan this QR code with WhatsApp\n"
-            "  Settings -> Linked Devices -> Link\n"
-            "========================================\n"
-            f"{qr_text}"
-        )
+        """Keep the QR code WhatsApp issued (raw payload); each one replaces the last."""
+        lifetime = _QR_NEXT_TTL if self._qr_count else _QR_FIRST_TTL
+        self._qr_count += 1
+        self.pairing_code = PairingCode(qr_data, time.monotonic() + lifetime)
+        self._qr_shown.set()
+        if self.on_qr is not None:
+            self.on_qr(self.pairing_code)
 
     async def _on_connected(self, client: NewAClient, _event: ConnectedEv) -> None:
         me = await client.get_me()
@@ -952,7 +1118,7 @@ class WhatsAppChannel(BaseChannel):
                 expected,
                 self._own_jid,
             )
-            # Set before waking _connected so start() sees it and fails.
+            # Set before waking _connected so wait_ready() sees it and fails.
             self._login_error = (
                 f"paired account {self._own_jid} but PINCER_WHATSAPP_JID is {expected} — "
                 "unlink the device in WhatsApp → Linked devices and re-pair with the right phone"
@@ -966,14 +1132,19 @@ class WhatsAppChannel(BaseChannel):
         )
 
     async def _on_pair_status(self, _client: NewAClient, event: PairStatusEv) -> None:
+        error = str(getattr(event, "Error", "") or "")
+        if error:
+            await self._record_login_failure("pairing_failed", error)
+            return
+        self._paired_at = time.monotonic()
         logger.info("WhatsApp paired: %s", Jid2String(event.ID))
 
     # ── Login-failure surface ────────────────────
     # Neonize otherwise prints a bare `Login event: <reason>` line to stdout
-    # and lets start() hang to its 120s timeout. These handlers turn each
+    # and lets start() hang to its timeout. These handlers turn each
     # reason into an actionable ERROR log and unblock start() so it can raise.
 
-    def _record_login_failure(self, reason_name: str, action: str) -> None:
+    async def _record_login_failure(self, reason_name: str, action: str) -> None:
         logger.error(
             "WhatsApp login failed reason=%s neonize=%s action=%s",
             reason_name,
@@ -981,7 +1152,10 @@ class WhatsAppChannel(BaseChannel):
             action,
         )
         self._login_error = f"{reason_name}: {action}"
+        self._logged_out = reason_name == "logged_out"
         self._connected.set()
+        if self.on_login_failure is not None:
+            await self.on_login_failure()
 
     async def _on_connect_failure(self, _client: NewAClient, event: ConnectFailureEv) -> None:
         reason_val = int(getattr(event, "Reason", 0) or 0)
@@ -989,13 +1163,19 @@ class WhatsAppChannel(BaseChannel):
             reason_val,
             ("connect_failure", "See neonize/whatsmeow release notes; upgrade neonize first."),
         )
-        self._record_login_failure(name, action)
+        await self._record_login_failure(name, action)
 
     async def _on_client_outdated(self, _client: NewAClient, _event: ClientOutdatedEv) -> None:
-        self._record_login_failure("client_outdated", _WA_CLIENT_OUTDATED_ACTION)
+        await self._record_login_failure("client_outdated", _WA_CLIENT_OUTDATED_ACTION)
+
+    async def _on_temporary_ban(self, _client: NewAClient, _event: TemporaryBanEv) -> None:
+        await self._record_login_failure("temp_banned", _WA_TEMP_BANNED_ACTION)
+
+    async def _on_stream_replaced(self, _client: NewAClient, _event: StreamReplacedEv) -> None:
+        await self._record_login_failure("stream_replaced", _WA_STREAM_REPLACED_ACTION)
 
     async def _on_logged_out(self, _client: NewAClient, _event: LoggedOutEv) -> None:
-        self._record_login_failure("logged_out", _WA_LOGGED_OUT_ACTION)
+        await self._record_login_failure("logged_out", _WA_LOGGED_OUT_ACTION)
 
     async def _on_stream_error(self, _client: NewAClient, event: StreamErrorEv) -> None:
         code = getattr(event, "Code", "") or "unknown"

@@ -236,6 +236,17 @@ export interface SettingsChannels {
   web_enabled: boolean
 }
 
+/** The request succeeds in every state: `status` is about the WhatsApp account.
+ *  200 connected, 202 connecting, 404 no account linked. */
+export interface WhatsAppAuthorization {
+  status: 200 | 202 | 404
+  message: string
+  /** The QR code to scan, as a PNG data URI. */
+  code: string | null
+  /** Seconds until the code expires and a new one follows. */
+  ttl: number | null
+}
+
 export interface SettingsBudget {
   daily_limit: number
   per_conversation_limit: number

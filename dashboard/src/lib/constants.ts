@@ -58,6 +58,9 @@ export const REFETCH_INTERVALS = {
   VOICE_OPS: 15_000,
   // Telephony: a latency regression is watched live during a deploy.
   TELEPHONY: 15_000,
+  // While a WhatsApp QR code is shown: a scan should show up right away.
+  WHATSAPP_PAIRING: 3_000,
+  WHATSAPP_CONNECTED: 15_000,
 } as const
 
 export const CHANNEL_COLORS: Record<string, string> = {

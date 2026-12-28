@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -69,6 +70,23 @@ class TestRebuildIdentityMap:
 
         router._identity.mark_seeding_complete.assert_called_once()
         router._identity.refresh_gate.assert_awaited_once()
+
+    async def test_a_second_pass_holds_guest_checks_and_never_overlaps_the_first(self) -> None:
+        router, _channel = _router_with_channel(ChannelType.TELEGRAM)
+        steps: list[str] = []
+        router._identity.mark_seeding_started = MagicMock(side_effect=lambda: steps.append("hold"))
+        router._identity.mark_seeding_complete = MagicMock(side_effect=lambda: steps.append("release"))
+        router._identity.cleanup = AsyncMock()
+
+        async def seed(_channels: object) -> None:
+            steps.append("seed")
+            await asyncio.sleep(0.01)
+
+        router._identity.seed_from_config = seed
+
+        await asyncio.gather(router.rebuild_identity_map(), router.rebuild_identity_map())
+
+        assert steps == ["hold", "seed", "release"] * 2
 
     async def test_mark_seeding_complete_called_even_on_seed_failure(self) -> None:
         router, _channel = _router_with_channel(ChannelType.TELEGRAM)

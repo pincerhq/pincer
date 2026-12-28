@@ -37,10 +37,14 @@ if TYPE_CHECKING:
 
     from pincer_telemetry import Provider
 
-    from pincer.channels.base import BaseChannel, IncomingMessage
+    from pincer.channels.base import BaseChannel, IncomingMessage, MessageHandler
     from pincer.channels.microsoft_teams import MicrosoftTeamsChannel
+    from pincer.channels.router import ChannelRouter
+    from pincer.channels.whatsapp import WhatsAppChannel
+    from pincer.channels.whatsapp_lifecycle import WhatsAppLifecycle
     from pincer.config import Settings
     from pincer.core.agent import Agent
+    from pincer.core.identity import IdentityResolver
     from pincer.core.session import SessionManager
     from pincer.daemon import DaemonLease
     from pincer.llm.base import BaseLLMProvider
@@ -57,6 +61,9 @@ if TYPE_CHECKING:
     from pincer.voice.postcall import PostCallProcessor
 
 logger = logging.getLogger(__name__)
+
+# How much longer to wait for WhatsApp to connect when it is all there is to serve.
+_WHATSAPP_ONLY_WAIT = 90.0
 
 
 class RunComponent(StrEnum):
@@ -403,7 +410,7 @@ async def _build_core(settings: Settings) -> CoreComponents:
 
     # Voice tools are registered BEFORE channel startup: channels that come up
     # early (Telegram) start answering immediately, and a slow channel connect
-    # later in the sequence (e.g. WhatsApp waiting 120s on a QR/outdated
+    # later in the sequence (e.g. WhatsApp waiting on an outdated
     # client) must not leave those first conversations without make_phone_call
     # ("Tool not found"). The voice channel/engine wiring stays in _run_agent.
     if (settings.voice_enabled or settings.voice_outbound_enabled) and settings.twilio_account_sid:
@@ -1192,7 +1199,8 @@ def _stop_channels_on_shutdown(shutdown: _Shutdown, router: Any) -> None:
     drain their calls (a spoken ending, a report)."""
 
     async def stop_channels() -> None:
-        for channel in router.channels.values():
+        # A copy: a phone unlinking WhatsApp meanwhile takes it out of the router.
+        for channel in list(router.channels.values()):
             await shutdown.run_step(f"channel {channel.name}", channel.stop)
 
     shutdown.on_stop("channels", stop_channels)
@@ -1432,8 +1440,16 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
     # Start channels
     from pincer.channels.base import ChannelType
 
+    announced = False
+
+    def _channels_changed() -> None:
+        """Keep `pincer status` right when a channel comes up or goes down after the start."""
+        if announced and lease is not None:
+            lease.mark_ready([ch.name for ch in router.channels.values()])
+
     tg = None
     wa = None
+    whatsapp: WhatsAppLifecycle | None = None
     ms: MicrosoftTeamsChannel | None = None
     if settings.telegram_bot_token.get_secret_value():
         from pincer.channels.telegram import TelegramChannel
@@ -1447,16 +1463,11 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
         router.register(ChannelType.TELEGRAM, tg)
 
     if settings.whatsapp_enabled:
-        try:
-            from pincer.channels.whatsapp import WhatsAppChannel
-
-            wa = WhatsAppChannel(settings, identity=identity)
-            await wa.start(on_message)
-            channel_map[wa.name] = wa
-            router.register(ChannelType.WHATSAPP, wa)
-            console.print("[green]WhatsApp connected[/green]")
-        except Exception as e:
-            console.print(f"[yellow]WhatsApp failed: {e}[/yellow]")
+        # `wa` is set whether or not an account is linked: approvals on
+        # channels without their own UI stay refused while it is not.
+        wa, whatsapp = await _start_whatsapp(
+            settings, identity, router, channel_map, on_message, shutdown, _channels_changed
+        )
 
     # Wire approval + ask_user callbacks across all interactive channels.
 
@@ -1938,7 +1949,41 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
     # MCP server export (Sprint 4: expose Pincer tools to Claude Desktop / Cursor / etc.)
     await _start_mcp_server(settings, agent, tools, mcp_approvals, channel_approvals, arm_mcp_server_stop)
 
-    return await _serve_api_and_announce(settings, agent, ms, router, shutdown, lease)
+    announced = await _serve_api_and_announce(settings, agent, ms, router, shutdown, lease, whatsapp)
+    return announced
+
+
+async def _start_whatsapp(
+    settings: Settings,
+    identity: IdentityResolver,
+    router: ChannelRouter,
+    channel_map: dict[str, BaseChannel],
+    on_message: MessageHandler,
+    shutdown: _Shutdown,
+    on_change: Callable[[], None],
+) -> tuple[WhatsAppChannel | None, WhatsAppLifecycle | None]:
+    """The WhatsApp channel and what brings it up, now or once an account is linked; (None, None)
+    when it cannot run here (neonize is missing). Never raises, and never waits for a QR scan."""
+    try:
+        from pincer.channels.whatsapp import WhatsAppChannel
+        from pincer.channels.whatsapp_lifecycle import WhatsAppLifecycle
+
+        channel = WhatsAppChannel(settings, identity=identity)
+        lifecycle = WhatsAppLifecycle(channel, router, channel_map, on_message, on_change=on_change)
+    except Exception as e:
+        console.print(f"[yellow]WhatsApp failed: {e}[/yellow]")
+        return None, None
+    shutdown.on_stop("WhatsApp pairing", lifecycle.close)
+    try:
+        up = await lifecycle.start()
+    except Exception as e:
+        console.print(f"[yellow]WhatsApp failed: {e}[/yellow]")
+        return channel, lifecycle
+    if up:
+        console.print("[green]WhatsApp connected[/green]")
+    else:
+        console.print("[yellow]WhatsApp not connected (see the log); continuing without it[/yellow]")
+    return channel, lifecycle
 
 
 async def _start_mcp_server(
@@ -1980,7 +2025,13 @@ async def _start_mcp_server(
 
 
 async def _serve_api_and_announce(
-    settings: Settings, agent: Any, ms: Any, router: Any, shutdown: _Shutdown, lease: DaemonLease | None
+    settings: Settings,
+    agent: Any,
+    ms: Any,
+    router: Any,
+    shutdown: _Shutdown,
+    lease: DaemonLease | None,
+    whatsapp: WhatsAppLifecycle | None = None,
 ) -> bool:
     """Start the dashboard API (and its ngrok tunnel), then announce what the agent serves; False
     when neither a channel nor the API server is up."""
@@ -2004,6 +2055,7 @@ async def _serve_api_and_announce(
             # disconnected instance.
             api_app.state.agent = agent
             api_app.state.teams_channel = ms
+            api_app.state.whatsapp = whatsapp
             api_config = uvicorn.Config(
                 api_app,
                 host=settings.dashboard_host,
@@ -2037,6 +2089,10 @@ async def _serve_api_and_announce(
 
     if settings.voice_enabled or settings.voice_outbound_enabled:
         _print_voice_webhook_urls(settings, console)
+
+    if not api_up and not router.channels and whatsapp is not None:
+        # Nothing else to serve: give a linked WhatsApp account time to connect before giving up.
+        await whatsapp.settle(_WHATSAPP_ONLY_WAIT)
 
     return _announce_serving(settings.agent_name, [ch.name for ch in router.channels.values()], api_up, lease)
 

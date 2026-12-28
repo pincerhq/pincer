@@ -23,6 +23,7 @@ from pincer.api.auth_guard import (
     client_ip,
     cors_origins,
 )
+from pincer.api.channels import router as channels_router
 from pincer.api.chat import router as chat_router
 from pincer.api.conversations import router as conversations_router
 from pincer.api.costs import router as costs_router
@@ -306,6 +307,7 @@ def create_app() -> FastAPI:
     app.include_router(identity_router)
     app.include_router(schedules_router)
     app.include_router(settings_router)
+    app.include_router(channels_router)
     app.include_router(skills_router)
     app.include_router(storage_router)
     app.include_router(integrations_router)

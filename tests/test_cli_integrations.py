@@ -53,6 +53,27 @@ def test_whatsapp_setup_noop_handler_returns_pairing_message(monkeypatch: pytest
     assert captured["reply"] == "Pairing mode — send messages after running `pincer run`."
 
 
+def test_whatsapp_setup_prints_the_qr_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from pincer.channels.whatsapp import PairingCode
+
+    monkeypatch.setattr("pincer.config.get_settings", lambda: MagicMock())
+    mock_wa = MagicMock()
+    mock_wa.stop = AsyncMock()
+
+    async def _start(_handler):  # type: ignore[no-untyped-def]
+        mock_wa.on_qr(PairingCode(b"2@pairing", time.monotonic() + 60.5))
+
+    mock_wa.start = _start
+    monkeypatch.setattr("pincer.channels.whatsapp.WhatsAppChannel", lambda settings: mock_wa)
+
+    result = runner.invoke(app, ["whatsapp", "setup"])
+
+    assert "valid for 60s" in result.output
+    assert "█" in result.output
+
+
 def test_whatsapp_setup_reports_pairing_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("pincer.config.get_settings", lambda: MagicMock())
 

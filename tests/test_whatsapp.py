@@ -51,6 +51,8 @@ def _ensure_neonize_mocks():
         "ClientOutdatedEv",
         "LoggedOutEv",
         "StreamErrorEv",
+        "StreamReplacedEv",
+        "TemporaryBanEv",
     ):
         setattr(neonize_events, ev, type(ev, (), {}))
     mock_loop = MagicMock()
@@ -725,6 +727,20 @@ class TestWhatsAppLoginFailure:
         assert wa_channel._connected.is_set()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("handler", "reason"),
+        [("_on_temporary_ban", "temp_banned"), ("_on_stream_replaced", "stream_replaced")],
+    )
+    async def test_events_that_end_the_connection_are_login_failures(self, wa_channel, handler, reason):
+        wa_channel.on_login_failure = AsyncMock()
+        await getattr(wa_channel, handler)(MagicMock(), MagicMock())
+
+        assert wa_channel.login_error.startswith(f"{reason}:")
+        assert not wa_channel.logged_out
+        assert wa_channel._connected.is_set()
+        wa_channel.on_login_failure.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_stream_error_logs_but_does_not_block_start(self, wa_channel):
         event = MagicMock()
         event.Code = "xml-not-well-formed"
@@ -734,6 +750,101 @@ class TestWhatsAppLoginFailure:
         # should still be able to wait for a real Connected event.
         assert wa_channel._login_error is None
         assert not wa_channel._connected.is_set()
+
+
+class TestPairing:
+    """A pairing's QR codes, and dropping a client for the next one."""
+
+    async def test_qr_codes_are_kept_not_printed(self, wa_channel, capsys):
+        shown = []
+        wa_channel.on_qr = shown.append
+
+        await wa_channel._on_qr(MagicMock(), b"first")
+        assert wa_channel.pairing_code.payload == b"first"
+        assert wa_channel.pairing_code.ttl in (59, 60)
+        await wa_channel._on_qr(MagicMock(), b"second")
+        assert wa_channel.pairing_code.payload == b"second"
+        assert wa_channel.pairing_code.ttl in (19, 20)
+
+        assert [c.payload for c in shown] == [b"first", b"second"]
+        assert capsys.readouterr().out == ""
+
+    async def test_reset_leaves_nothing_of_the_old_session(self, wa_channel):
+        import weakref
+
+        class Client:
+            stopped = 0
+
+            def __init__(self):
+                self.event = MagicMock(list_func={1: "handler"})
+
+            async def stop(self):
+                self.stopped += 1
+
+        client = Client()
+        collected = []
+        client._stop_finalizer = weakref.finalize(client, collected.append, "stopped by the garbage collector")
+        wa_channel._client = client
+        await wa_channel._on_qr(client, b"code")
+        await wa_channel._on_pair_status(client, MagicMock(Error=""))
+        wa_channel._own_lid = "1"
+        wa_channel._lids_checked.add("2")
+        await wa_channel._record_login_failure("client_outdated", "upgrade")
+
+        await wa_channel.reset()
+
+        assert client.stopped == 1
+        assert client.event.list_func == {}
+        late_qr = client.event.qr.call_args.args[0]
+        await late_qr(client, b"late")  # the old client's code is not the next one's
+        assert not client._stop_finalizer.alive  # else it would stop the next client
+        assert wa_channel._client is None
+        assert wa_channel.pairing_code is None
+        assert not wa_channel.scanned
+        assert not wa_channel._connected.is_set()
+        assert wa_channel._login_error is None
+        assert wa_channel._own_lid is None
+        assert not wa_channel._lids_checked
+        # The next pairing starts with a 60s code again.
+        await wa_channel._on_qr(MagicMock(), b"code")
+        assert wa_channel.pairing_code.ttl in (59, 60)
+        assert collected == []
+
+    async def test_reset_after_a_logout_waits_for_the_session_to_be_deleted(self, wa_channel):
+        answers = [True, True, False]
+        wa_channel.is_paired = AsyncMock(side_effect=answers)
+        client = MagicMock(stop=AsyncMock())
+        wa_channel._client = client
+        await wa_channel._on_logged_out(client, MagicMock())
+
+        await wa_channel.reset()
+
+        assert wa_channel.is_paired.await_count == 3
+        client.stop.assert_awaited_once()
+
+    async def test_a_failed_pairing_is_a_login_failure(self, wa_channel):
+        await wa_channel._on_pair_status(MagicMock(), MagicMock(Error="bad signature"))
+
+        assert wa_channel._login_error == "pairing_failed: bad signature"
+        assert not wa_channel.scanned
+
+    async def test_is_paired_reads_the_store(self, wa_channel, tmp_path):
+        wa_channel._settings.data_dir = tmp_path
+        assert await wa_channel.is_paired() is False
+        _make_device_db(tmp_path / "pincer-wa.db", ["491111111111:3@s.whatsapp.net"])
+        assert await wa_channel.is_paired() is True
+        wa_channel._settings.whatsapp_jid = "492222222222"
+        assert await wa_channel.is_paired() is False
+
+    async def test_is_paired_is_unknown_when_the_store_cannot_be_read(self, wa_channel, wa_store, caplog):
+        def unreadable(_store):
+            raise RuntimeError(f"cannot open {_PG_URL}")
+
+        wa_store("stored_device_jids", unreadable)
+        wa_channel._settings.whatsapp_session_db = SecretStr(_PG_URL)
+
+        assert await wa_channel.is_paired() is None
+        assert "hunter2secret" not in caplog.text
 
 
 class TestResolveInternalUserId:
@@ -878,6 +989,8 @@ def wa_mod(monkeypatch):
         "ClientOutdatedEv",
         "LoggedOutEv",
         "StreamErrorEv",
+        "StreamReplacedEv",
+        "TemporaryBanEv",
     ):
         patch(name, type(name, (), {}))
     patch("_WA_CONNECT_TIMEOUT", 0.5)
@@ -994,7 +1107,7 @@ class TestStartSessionStore:
         factory, _ = _fake_client_factory(forever)
         wa_mod("NewAClient", factory)
         wa_channel._settings.data_dir = tmp_path
-        wa_channel._record_login_failure("logged_out", "re-pair")
+        await wa_channel._record_login_failure("logged_out", "re-pair")
 
         with pytest.raises(RuntimeError, match="WhatsApp login failed: logged_out"):
             await wa_channel.start(AsyncMock())
@@ -1182,9 +1295,15 @@ class TestStartFailures:
 
     @pytest.mark.asyncio
     async def test_clean_exit_then_login_error_surfaces(self, wa_channel, wa_mod, tmp_path):
+        tasks = []
+
         async def logged_out():
             # The LoggedOut handler lands just after the connect task ends.
-            asyncio.get_running_loop().call_later(0.05, wa_channel._record_login_failure, "logged_out", "re-pair")
+            async def handler():
+                await asyncio.sleep(0.05)
+                await wa_channel._record_login_failure("logged_out", "re-pair")
+
+            tasks.append(asyncio.create_task(handler()))
 
         factory, _ = _fake_client_factory(logged_out)
         wa_mod("NewAClient", factory)
