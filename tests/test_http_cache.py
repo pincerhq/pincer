@@ -347,7 +347,11 @@ def _app(storage: Any) -> tuple[FastAPI, dict[str, int]]:
 
 def test_only_opted_in_routes_are_matched() -> None:
     app, _ = _app(AsyncMemoryStorage("p"))
-    assert [p.pattern for p in cached_paths(app.routes)] == ["^/api/things/public$", "^/api/things/private$"]
+    patterns = cached_paths(app.routes)
+    assert len(patterns) == 2
+    # Compare by what matches: the regex text Starlette compiles differs between releases.
+    paths = [f"/api/things/{name}" for name in ("public", "private", "plain", "stream", "public/more")]
+    assert [p for p in paths if any(pattern.match(p) for pattern in patterns)] == paths[:2]
 
 
 def test_public_response_is_served_from_cache() -> None:

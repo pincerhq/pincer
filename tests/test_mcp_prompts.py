@@ -111,6 +111,29 @@ def test_export_to_fmcp_partial_failure():
     assert count == 1
 
 
+async def test_exported_prompts_advertise_and_receive_their_arguments():
+    pytest.importorskip("mcp", reason="mcp package not installed")
+    from mcp import Client
+    from mcp.server.mcpserver import MCPServer
+
+    registry = PromptRegistry()
+    register_builtin_prompts(registry)
+    server = MCPServer("test")
+    assert registry.export_to(server) == 2
+
+    async with Client(server) as client:
+        listed = {p.name: p.arguments for p in (await client.list_prompts()).prompts}
+        with_language = await client.get_prompt("pincer_explain_code", {"code": "x = 1", "language": "python"})
+        without_language = await client.get_prompt("pincer_explain_code", {"code": "x = 1"})
+
+    assert [(a.name, a.description, a.required) for a in listed["pincer_explain_code"]] == [
+        ("code", "Code to explain", True),
+        ("language", "Programming language", False),
+    ]
+    assert "code (python) does" in with_language.messages[0].content.text
+    assert "the following code does" in without_language.messages[0].content.text
+
+
 # ── Built-in prompt handlers ──────────────────────────────────────────────────
 
 

@@ -8,6 +8,13 @@ Usage::
 
     python -m pincer.integrations.slack.server stdio
     python -m pincer.integrations.slack.server http --port 18910
+
+This server cannot ask anyone for approval, so by default it leaves out the tools that
+need it (posting, uploading, deleting, …) and ``slack__download_file``, which writes to
+any local path. The default is not read-only: tools that change Slack but need no
+approval stay (reactions, marking a channel read, opening DMs, completing reminders).
+``--allow-unapproved-writes`` serves the left-out tools too: every client that can reach
+the server can then use them, and HTTP mode has no authentication.
 """
 
 from __future__ import annotations
@@ -15,7 +22,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from pincer.mcp.schema_tool import InvalidToolSchema, add_schema_tool
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -27,9 +36,17 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PORT = 18910
 _DEFAULT_PATH = "/slack/mcp"
 
+# Not registered as needing approval, but it writes a file to a path the caller chooses.
+_WRITES_LOCAL_FILES = frozenset({"slack__download_file"})
 
-def _build_server() -> MCPServer:
-    """Build an MCPServer instance with all 71 Slack tools registered."""
+
+def _build_server(*, allow_unapproved_writes: bool = False) -> MCPServer:
+    """Build an MCPServer with the Slack tools that need no approval and write no local files.
+
+    Args:
+        allow_unapproved_writes: Also serve the tools that need approval or write local
+            files. They run without anyone being asked.
+    """
     try:
         from mcp.server.mcpserver import MCPServer
     except ImportError as exc:
@@ -44,31 +61,43 @@ def _build_server() -> MCPServer:
 
     registry = ToolRegistry()
     count = register_all_tools(registry, client)
-    logger.info("Slack MCP server: %d tools registered", count)
 
     server = MCPServer("Pincer Slack")
 
+    served = withheld = 0
     for name, tool_def in registry._tools.items():
-        _register_tool(server, name, tool_def)
+        if not allow_unapproved_writes and (tool_def.require_approval or name in _WRITES_LOCAL_FILES):
+            withheld += 1
+            continue
+        try:
+            _register_tool(server, name, tool_def)
+            served += 1
+        except InvalidToolSchema as exc:
+            logger.error("Slack MCP server: skipping tool '%s': %s", name, exc)
+
+    logger.info("Slack MCP server: %d of %d tools registered", served, count)
+    if withheld:
+        logger.warning(
+            "Slack MCP server: left out %d tools that need approval or write local files; "
+            "--allow-unapproved-writes serves them",
+            withheld,
+        )
 
     return server
 
 
 def _register_tool(server: MCPServer, name: str, tool_def: ToolDef) -> None:
-    """Wrap a ToolRegistry entry as an MCP tool."""
-    import functools
-
+    """Serve a ToolRegistry entry as an MCP tool advertising its JSON Schema."""
     handler = tool_def.handler
-    description = tool_def.description
 
-    @server.tool(name=name, description=description)
-    @functools.wraps(handler)
-    async def _tool(**kwargs: object) -> str:
+    async def _tool(**kwargs: Any) -> str:
         try:
             result = await handler(**kwargs)
             return str(result)
         except Exception as exc:
             return f"Error: {exc}"
+
+    add_schema_tool(server, _tool, name=name, tool=tool_def)
 
 
 class SlackMCPServer:
@@ -79,10 +108,13 @@ class SlackMCPServer:
         host: str = "127.0.0.1",
         port: int = _DEFAULT_PORT,
         path: str = _DEFAULT_PATH,
+        *,
+        allow_unapproved_writes: bool = False,
     ) -> None:
         self._host = host
         self._port = port
         self._path = path
+        self._allow_unapproved_writes = allow_unapproved_writes
         self._task: asyncio.Task[None] | None = None
 
     @property
@@ -93,7 +125,8 @@ class SlackMCPServer:
         """Build and start the MCP HTTP server."""
         from pincer.mcp.serving import streamable_http_app, uvicorn_server
 
-        app = streamable_http_app(_build_server(), host=self._host, path=self._path)
+        mcp_server = _build_server(allow_unapproved_writes=self._allow_unapproved_writes)
+        app = streamable_http_app(mcp_server, host=self._host, path=self._path)
         self._task = asyncio.create_task(
             uvicorn_server(app, host=self._host, port=self._port, log_level="warning").serve()
         )
@@ -118,12 +151,17 @@ def main() -> None:
     parser.add_argument("mode", choices=["stdio", "http"], default="stdio", nargs="?")
     parser.add_argument("--port", type=int, default=_DEFAULT_PORT)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument(
+        "--allow-unapproved-writes",
+        action="store_true",
+        help="also serve tools that need approval or write local files; they run without asking for approval",
+    )
     args = parser.parse_args()
 
     if args.mode == "stdio":
-        asyncio.run(_build_server().run_stdio_async())
+        asyncio.run(_build_server(allow_unapproved_writes=args.allow_unapproved_writes).run_stdio_async())
     else:
-        server = SlackMCPServer(host=args.host, port=args.port)
+        server = SlackMCPServer(host=args.host, port=args.port, allow_unapproved_writes=args.allow_unapproved_writes)
 
         async def _serve() -> None:
             await server.start()

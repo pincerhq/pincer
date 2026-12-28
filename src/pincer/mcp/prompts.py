@@ -18,9 +18,10 @@ Usage::
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -117,6 +118,27 @@ class PromptRegistry:
         return count
 
 
+def _prompt_signature(arguments: list[PromptArgument]) -> inspect.Signature:
+    """The named parameters the MCP SDK reads a prompt's arguments from.
+
+    An optional argument defaults to None, meaning "not sent".
+    """
+    from pydantic import Field
+
+    parameters = []
+    for arg in arguments:
+        described = Field(description=arg.description or None)
+        parameters.append(
+            inspect.Parameter(
+                arg.name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=inspect.Parameter.empty if arg.required else None,
+                annotation=Annotated[str, described] if arg.required else Annotated[str | None, described],
+            )
+        )
+    return inspect.Signature(parameters)
+
+
 def _register_prompt_on_server(server: Any, reg: PromptRegistration) -> None:
     """Register a single PromptRegistration on an MCPServer."""
     prompt_decorator = getattr(server, "prompt", None)
@@ -129,13 +151,18 @@ def _register_prompt_on_server(server: Any, reg: PromptRegistration) -> None:
 
     async def _prompt_fn(**kwargs: Any) -> list[dict[str, Any]]:
         try:
-            return await handler(**kwargs)
+            # An argument the client left out keeps the handler's own default.
+            return await handler(**{key: value for key, value in kwargs.items() if value is not None})
         except Exception as e:
             logger.exception("Prompt handler for '%s' raised: %s", name, e)
             return [{"role": "user", "content": {"type": "text", "text": f"[Error: {e}]"}}]
 
     _prompt_fn.__name__ = name.replace("-", "_").replace(" ", "_")
     _prompt_fn.__doc__ = description
+    signature = _prompt_signature(reg.arguments)
+    _prompt_fn.__signature__ = signature  # type: ignore[attr-defined]
+    # pydantic's validate_call, which the SDK wraps the function in, looks each parameter up here.
+    _prompt_fn.__annotations__ = {param.name: param.annotation for param in signature.parameters.values()}
 
     # Try with description keyword arg first, fall back to positional
     try:

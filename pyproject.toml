@@ -194,6 +194,9 @@ filterwarnings = [
     # never let one escape: see "aiosqlite: let in-flight queries finish" in
     # tests/conftest.py.
     "error::pytest.PytestUnhandledThreadExceptionWarning",
+    # An MCP tool or prompt registered with *args/**kwargs advertises them as its
+    # arguments and rejects the real ones; mcp 3.0 refuses to register it.
+    "error:.*has parameters that cannot be passed by name",
 ]
 
 [tool.coverage.run]
