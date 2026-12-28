@@ -11,8 +11,10 @@ Usage::
 
 This server cannot ask anyone for approval, so by default it leaves out the tools that
 need it (posting, uploading, deleting, …) and ``slack__download_file``, which writes to
-any local path. ``--allow-unapproved-writes`` serves them too: every client that can
-reach the server can then use them, and HTTP mode has no authentication.
+any local path. The default is not read-only: tools that change Slack but need no
+approval stay (reactions, marking a channel read, opening DMs, completing reminders).
+``--allow-unapproved-writes`` serves the left-out tools too: every client that can reach
+the server can then use them, and HTTP mode has no authentication.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ _WRITES_LOCAL_FILES = frozenset({"slack__download_file"})
 
 
 def _build_server(*, allow_unapproved_writes: bool = False) -> MCPServer:
-    """Build an MCPServer with the Slack tools that are safe to run without approval.
+    """Build an MCPServer with the Slack tools that need no approval and write no local files.
 
     Args:
         allow_unapproved_writes: Also serve the tools that need approval or write local
@@ -152,7 +154,7 @@ def main() -> None:
     parser.add_argument(
         "--allow-unapproved-writes",
         action="store_true",
-        help="also serve tools that change Slack or write local files; they run without asking for approval",
+        help="also serve tools that need approval or write local files; they run without asking for approval",
     )
     args = parser.parse_args()
 

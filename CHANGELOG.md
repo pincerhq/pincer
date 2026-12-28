@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   yet and is triaged in `.security/pip-audit-ignore.txt` until one ships.
 - **Standalone Slack MCP server**: its tools now accept their real arguments,
   and by default it leaves out the ones that need approval, plus
-  `slack__download_file`, because it cannot ask anyone.
-  `--allow-unapproved-writes` serves them all.
+  `slack__download_file`, which writes to any local path, because it cannot
+  ask anyone. Tools that change Slack but need no approval, such as reactions,
+  are still served. `--allow-unapproved-writes` serves all 71.
 
 ### Added
 
