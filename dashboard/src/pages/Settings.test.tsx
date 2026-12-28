@@ -105,6 +105,41 @@ describe("SettingsPage: WhatsApp", () => {
     expect(screen.getByAltText("WhatsApp QR code")).toHaveAttribute("src", next)
   })
 
+  it("says so when several polls in a row fail, and recovers by itself", async () => {
+    stubAgent([200, waiting], [0, null], [0, null], [0, null], [200, waiting])
+    renderPage()
+    await advance(100)
+    await advance(6100)
+    expect(screen.getByAltText("WhatsApp QR code")).toBeInTheDocument()
+    await advance(3000)
+    expect(screen.queryByAltText("WhatsApp QR code")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument()
+
+    await advance(3100)
+    expect(screen.getByAltText("WhatsApp QR code")).toBeInTheDocument()
+  })
+
+  it("drops an expired code at the first failed poll", async () => {
+    stubAgent([200, { ...waiting, ttl: 2 }], [0, null])
+    renderPage()
+    await advance(100)
+    expect(screen.getByAltText("WhatsApp QR code")).toBeInTheDocument()
+    await advance(3100)
+    expect(screen.queryByAltText("WhatsApp QR code")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument()
+  })
+
+  it("does not say Linked for long while the agent is unreachable", async () => {
+    stubAgent([200, linked], [0, null])
+    renderPage()
+    await advance(100)
+    await advance(30_100)
+    expect(screen.getByText("Linked")).toBeInTheDocument()
+    await advance(15_100)
+    expect(screen.queryByText("Linked")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument()
+  })
+
   it.each<[number, string, RegExp]>([
     [401, "No authenticated identity", /needs an admin who is signed in/],
     [403, "This action requires an admin identity", /needs an admin who is signed in/],

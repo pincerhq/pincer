@@ -473,13 +473,14 @@ WhatsApp is connected:
 
 - `code` is a PNG data URI for an `<img src>`. `ttl` is the number of whole seconds until it expires and WhatsApp issues the next one: the first lives 60 seconds, later ones 20, about 160 seconds in total.
 - A request starts a pairing when none is running, and concurrent requests share it. A pairing nobody scans ends by itself; the next request starts another.
-- After the scan the channel comes up without a restart, and the identity map is rebuilt. An account linked with `pincer whatsapp setup` while Pincer runs is connected on the next request.
+- After the scan the channel comes up without a restart, and the identity map is rebuilt. An account linked with `pincer whatsapp setup` while Pincer runs is connected on the next request, which also ends a pairing nobody has scanned yet.
+- When WhatsApp ends a working connection for good (a ban, an outdated client, another process on the same session), the channel goes offline. The next request reports it with a `503`, or connects again if that was a while ago.
 
 | Status | When |
 |---|---|
 | `401` / `403` | Not signed in / not an admin session. Also `401` with `PINCER_AUTH_DISABLED`, unless you sign in |
 | `409` | WhatsApp is not enabled, or this process does not run channels (`pincer run` does) |
-| `503` | No QR code within 15 seconds, or WhatsApp refused the pairing or the login; `detail` has the reason. The next request tries again |
+| `503` | No QR code within 15 seconds, or WhatsApp refused the pairing or the login; `detail` has the reason, the same for every request that was waiting. The next request tries again |
 
 ---
 

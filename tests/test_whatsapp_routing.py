@@ -43,6 +43,8 @@ def _ensure_neonize_mocks():
         "ClientOutdatedEv",
         "LoggedOutEv",
         "StreamErrorEv",
+        "StreamReplacedEv",
+        "TemporaryBanEv",
     ):
         setattr(neonize_events, ev, type(ev, (), {}))
     mock_loop = MagicMock()

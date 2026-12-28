@@ -38,6 +38,8 @@ try:
         MessageEv,
         PairStatusEv,
         StreamErrorEv,
+        StreamReplacedEv,
+        TemporaryBanEv,
     )
     from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message as _WAMessageProto
     from neonize.utils import Jid2String, build_jid
@@ -121,6 +123,10 @@ _WA_LOGGED_OUT_ACTION = (
 _WA_TEMP_BANNED_ACTION = (
     "WhatsApp temporarily banned this number. Wait out the ban; the Linked Devices "
     "screen in WhatsApp shows the remaining duration."
+)
+_WA_STREAM_REPLACED_ACTION = (
+    "Another process connected with the same WhatsApp session. Run only one Pincer per session store, "
+    "then reconnect: open Settings in the dashboard, or restart."
 )
 _WA_MAIN_DEVICE_GONE_ACTION = (
     "The primary phone is offline or logged out of WhatsApp. Re-verify the primary "
@@ -261,8 +267,9 @@ class WhatsAppChannel(BaseChannel):
         self._paired_at: float | None = None
         # Called with each new QR code (`pincer whatsapp setup` prints it).
         self.on_qr: Callable[[PairingCode], None] | None = None
-        # Called when the phone removes the linked device.
-        self.on_logged_out: Callable[[], Awaitable[None]] | None = None
+        # Called when WhatsApp ends or refuses the login, for whatever reason (see
+        # `login_error`): whatsmeow does not reconnect after that.
+        self.on_login_failure: Callable[[], Awaitable[None]] | None = None
         self._pending_approvals: dict[str, _PendingPrompt] = {}
         self._pending_inputs: dict[str, _PendingPrompt] = {}
         # ("approval" | "input", user_id) → lock; one prompt of each kind per user at a time.
@@ -729,6 +736,11 @@ class WhatsAppChannel(BaseChannel):
             return None
 
     @property
+    def login_error(self) -> str | None:
+        """Why WhatsApp ended or refused this client's login, and what to do about it."""
+        return self._login_error
+
+    @property
     def logged_out(self) -> bool:
         """True when the phone removed the linked device, so only a new pairing helps."""
         return self._logged_out
@@ -804,6 +816,8 @@ class WhatsAppChannel(BaseChannel):
         self._client.event(ConnectFailureEv)(self._on_connect_failure)
         self._client.event(ClientOutdatedEv)(self._on_client_outdated)
         self._client.event(LoggedOutEv)(self._on_logged_out)
+        self._client.event(TemporaryBanEv)(self._on_temporary_ban)
+        self._client.event(StreamReplacedEv)(self._on_stream_replaced)
         self._client.event(StreamErrorEv)(self._on_stream_error)
 
         neonize_log.setLevel(logging.WARNING)
@@ -1120,7 +1134,7 @@ class WhatsAppChannel(BaseChannel):
     async def _on_pair_status(self, _client: NewAClient, event: PairStatusEv) -> None:
         error = str(getattr(event, "Error", "") or "")
         if error:
-            self._record_login_failure("pairing_failed", error)
+            await self._record_login_failure("pairing_failed", error)
             return
         self._paired_at = time.monotonic()
         logger.info("WhatsApp paired: %s", Jid2String(event.ID))
@@ -1130,7 +1144,7 @@ class WhatsAppChannel(BaseChannel):
     # and lets start() hang to its timeout. These handlers turn each
     # reason into an actionable ERROR log and unblock start() so it can raise.
 
-    def _record_login_failure(self, reason_name: str, action: str) -> None:
+    async def _record_login_failure(self, reason_name: str, action: str) -> None:
         logger.error(
             "WhatsApp login failed reason=%s neonize=%s action=%s",
             reason_name,
@@ -1140,6 +1154,8 @@ class WhatsAppChannel(BaseChannel):
         self._login_error = f"{reason_name}: {action}"
         self._logged_out = reason_name == "logged_out"
         self._connected.set()
+        if self.on_login_failure is not None:
+            await self.on_login_failure()
 
     async def _on_connect_failure(self, _client: NewAClient, event: ConnectFailureEv) -> None:
         reason_val = int(getattr(event, "Reason", 0) or 0)
@@ -1147,15 +1163,19 @@ class WhatsAppChannel(BaseChannel):
             reason_val,
             ("connect_failure", "See neonize/whatsmeow release notes; upgrade neonize first."),
         )
-        self._record_login_failure(name, action)
+        await self._record_login_failure(name, action)
 
     async def _on_client_outdated(self, _client: NewAClient, _event: ClientOutdatedEv) -> None:
-        self._record_login_failure("client_outdated", _WA_CLIENT_OUTDATED_ACTION)
+        await self._record_login_failure("client_outdated", _WA_CLIENT_OUTDATED_ACTION)
+
+    async def _on_temporary_ban(self, _client: NewAClient, _event: TemporaryBanEv) -> None:
+        await self._record_login_failure("temp_banned", _WA_TEMP_BANNED_ACTION)
+
+    async def _on_stream_replaced(self, _client: NewAClient, _event: StreamReplacedEv) -> None:
+        await self._record_login_failure("stream_replaced", _WA_STREAM_REPLACED_ACTION)
 
     async def _on_logged_out(self, _client: NewAClient, _event: LoggedOutEv) -> None:
-        self._record_login_failure("logged_out", _WA_LOGGED_OUT_ACTION)
-        if self.on_logged_out is not None:
-            await self.on_logged_out()
+        await self._record_login_failure("logged_out", _WA_LOGGED_OUT_ACTION)
 
     async def _on_stream_error(self, _client: NewAClient, event: StreamErrorEv) -> None:
         code = getattr(event, "Code", "") or "unknown"

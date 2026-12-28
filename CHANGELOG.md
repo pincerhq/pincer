@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Once linked, the channel comes up and the identity map is rebuilt without a
   restart. When the phone removes the device, the channel goes offline and a
   new code is offered.
+- A temporary ban, or another process taking over the WhatsApp session, is now
+  recognised. The channel goes offline and the reason is shown.
 
 #### Opt-in "Allow insecure connection" for IMAP and SMTP (#516)
 

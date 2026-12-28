@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { HTTPError } from "ky"
 import { CheckCircle2, Loader2, RefreshCw } from "lucide-react"
 import { errorDetail } from "@/api/client"
-import { isTransient, useWhatsAppAuth } from "@/api/hooks/useWhatsAppAuth"
+import { isOutdated, isTransient, useWhatsAppAuth } from "@/api/hooks/useWhatsAppAuth"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 
@@ -56,10 +56,12 @@ function Problem({ error, onRetry }: { error: unknown; onRetry: () => void }) {
 }
 
 export function WhatsAppCard() {
-  const { data, error, isFetching, dataUpdatedAt, refetch } = useWhatsAppAuth()
+  const { data, error, isFetching, dataUpdatedAt, errorUpdatedAt, refetch } = useWhatsAppAuth()
 
-  // One failed poll says nothing new: keep what was shown, the next one is on its way.
-  const problem = error && !(data && isTransient(error)) ? error : null
+  // A failed poll says nothing new: keep what was shown while it may still hold, the next one is on its way.
+  const keepShown =
+    data && isTransient(error) && !isOutdated(data, dataUpdatedAt, errorUpdatedAt)
+  const problem = error && !keepShown ? error : null
 
   let content
   if (problem && (!isFetching || isTransient(problem))) {

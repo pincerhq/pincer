@@ -161,6 +161,12 @@ Wait out the ban. The Linked Devices screen in WhatsApp shows the remaining
 duration. While waiting, run Pincer on Telegram. When you come back, review
 rate-limit settings in `pincer.toml` and your agent's outbound cadence.
 
+## `stream_replaced`
+
+Another process connected with the same WhatsApp session, so WhatsApp dropped
+this one and the channel is offline. Run only one Pincer per session store, then
+open **Settings** in the dashboard to reconnect, or restart.
+
 ## `main_device_gone`
 
 The primary phone is offline or logged out of WhatsApp. Re-verify the primary

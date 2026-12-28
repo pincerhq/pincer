@@ -51,6 +51,8 @@ def _ensure_neonize_mocks():
         "ClientOutdatedEv",
         "LoggedOutEv",
         "StreamErrorEv",
+        "StreamReplacedEv",
+        "TemporaryBanEv",
     ):
         setattr(neonize_events, ev, type(ev, (), {}))
     mock_loop = MagicMock()
@@ -725,6 +727,20 @@ class TestWhatsAppLoginFailure:
         assert wa_channel._connected.is_set()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("handler", "reason"),
+        [("_on_temporary_ban", "temp_banned"), ("_on_stream_replaced", "stream_replaced")],
+    )
+    async def test_events_that_end_the_connection_are_login_failures(self, wa_channel, handler, reason):
+        wa_channel.on_login_failure = AsyncMock()
+        await getattr(wa_channel, handler)(MagicMock(), MagicMock())
+
+        assert wa_channel.login_error.startswith(f"{reason}:")
+        assert not wa_channel.logged_out
+        assert wa_channel._connected.is_set()
+        wa_channel.on_login_failure.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_stream_error_logs_but_does_not_block_start(self, wa_channel):
         event = MagicMock()
         event.Code = "xml-not-well-formed"
@@ -773,7 +789,7 @@ class TestPairing:
         await wa_channel._on_pair_status(client, MagicMock(Error=""))
         wa_channel._own_lid = "1"
         wa_channel._lids_checked.add("2")
-        wa_channel._record_login_failure("client_outdated", "upgrade")
+        await wa_channel._record_login_failure("client_outdated", "upgrade")
 
         await wa_channel.reset()
 
@@ -973,6 +989,8 @@ def wa_mod(monkeypatch):
         "ClientOutdatedEv",
         "LoggedOutEv",
         "StreamErrorEv",
+        "StreamReplacedEv",
+        "TemporaryBanEv",
     ):
         patch(name, type(name, (), {}))
     patch("_WA_CONNECT_TIMEOUT", 0.5)
@@ -1089,7 +1107,7 @@ class TestStartSessionStore:
         factory, _ = _fake_client_factory(forever)
         wa_mod("NewAClient", factory)
         wa_channel._settings.data_dir = tmp_path
-        wa_channel._record_login_failure("logged_out", "re-pair")
+        await wa_channel._record_login_failure("logged_out", "re-pair")
 
         with pytest.raises(RuntimeError, match="WhatsApp login failed: logged_out"):
             await wa_channel.start(AsyncMock())
@@ -1277,9 +1295,15 @@ class TestStartFailures:
 
     @pytest.mark.asyncio
     async def test_clean_exit_then_login_error_surfaces(self, wa_channel, wa_mod, tmp_path):
+        tasks = []
+
         async def logged_out():
             # The LoggedOut handler lands just after the connect task ends.
-            asyncio.get_running_loop().call_later(0.05, wa_channel._record_login_failure, "logged_out", "re-pair")
+            async def handler():
+                await asyncio.sleep(0.05)
+                await wa_channel._record_login_failure("logged_out", "re-pair")
+
+            tasks.append(asyncio.create_task(handler()))
 
         factory, _ = _fake_client_factory(logged_out)
         wa_mod("NewAClient", factory)

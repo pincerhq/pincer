@@ -92,6 +92,9 @@ class Agent:
     async def connect(self) -> None:
         await self.channel._on_connected(self.clients[-1], MagicMock())  # type: ignore[arg-type]
 
+    async def session_end(self) -> None:
+        await until(lambda: not self.lifecycle._session.running)  # type: ignore[union-attr]
+
     @property
     def up(self) -> bool:
         return ChannelType.WHATSAPP in self.router.channels and "whatsapp" in self.channel_map
@@ -114,6 +117,7 @@ async def agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     monkeypatch.setitem(module_globals, "Jid2String", lambda _jid: f"{PHONE}@s.whatsapp.net")
     monkeypatch.setitem(module_globals, "_UNLINK_TIMEOUT", 0.05)
     monkeypatch.setattr(whatsapp_lifecycle, "_POLL_INTERVAL", 0.005)
+    monkeypatch.setattr(whatsapp_lifecycle, "_LINKED_ELSEWHERE_GRACE", 0.05)
     for error in ("WhatsAppTimeoutError", "WhatsAppNotAuthorizedError"):
         monkeypatch.setattr(whatsapp_lifecycle, error, module_globals[error])
     # Imported when an id is resolved; other test files leave a stub of `neonize.utils` without it.
@@ -214,7 +218,7 @@ async def test_an_abandoned_pairing_ends_and_the_next_request_starts_another(
     request = asyncio.create_task(agent.lifecycle.authorization())
     await agent.show_qr(b"old")
     assert isinstance(await request, PairingCode)
-    await asyncio.wait_for(agent.lifecycle._session, 5)  # type: ignore[arg-type]
+    await agent.session_end()
     assert agent.clients[0].stopped.is_set()
 
     monkeypatch.setitem(module_globals, "_QR_FIRST_WAIT", 30.0)
@@ -289,13 +293,13 @@ async def test_a_refused_login_of_a_linked_account_is_reported(agent: Agent) -> 
         assert await agent.lifecycle.authorization() is LinkState.CONNECTING
         assert len(agent.clients) == attempt
         await agent.channel._on_client_outdated(agent.clients[-1], MagicMock())  # type: ignore[arg-type]
-        await until(agent.lifecycle._session.done)  # type: ignore[union-attr]
+        await agent.session_end()
         with pytest.raises(WhatsAppUnavailableError, match="client_outdated"):
             await agent.lifecycle.authorization()
 
 
 async def test_an_old_failure_is_not_reported(agent: Agent, monkeypatch: pytest.MonkeyPatch) -> None:
-    agent.lifecycle._failure = ("client_outdated", -1000.0)
+    agent.lifecycle._failure = whatsapp_lifecycle._Failure("client_outdated", at=-1000.0)
     request = asyncio.create_task(agent.lifecycle.authorization())
     await agent.show_qr()
     assert isinstance(await request, PairingCode)
@@ -310,7 +314,7 @@ async def test_the_wrong_phone_is_reported_after_the_scan(agent: Agent) -> None:
     assert await agent.lifecycle.authorization() is LinkState.CONNECTING
 
     await agent.connect()
-    await until(agent.lifecycle._session.done)  # type: ignore[union-attr]
+    await agent.session_end()
     with pytest.raises(WhatsAppUnavailableError, match="PINCER_WHATSAPP_JID"):
         await agent.lifecycle.authorization()
     assert not agent.up
@@ -321,7 +325,7 @@ async def test_an_account_unlinked_while_offline_goes_straight_to_a_new_code(age
     assert await agent.lifecycle.authorization() is LinkState.CONNECTING
     agent.linked = False
     await agent.channel._on_logged_out(agent.clients[0], MagicMock())  # type: ignore[arg-type]
-    await until(agent.lifecycle._session.done)  # type: ignore[union-attr]
+    await agent.session_end()
 
     request = asyncio.create_task(agent.lifecycle.authorization())
     await until(lambda: len(agent.clients) == 2)
@@ -338,6 +342,96 @@ async def test_with_an_unreadable_store_a_late_qr_code_turns_the_connect_into_a_
     assert await agent.lifecycle.authorization() is LinkState.CONNECTING
 
     await agent.show_qr(b"late")
-    await until(lambda: not agent.lifecycle._linked)
+    await until(lambda: not agent.lifecycle._session.linked)  # type: ignore[union-attr]
     code = await agent.lifecycle.authorization()
     assert isinstance(code, PairingCode) and code.payload == b"late"
+
+
+@pytest.mark.parametrize(
+    ("event", "reason"),
+    [
+        ("_on_temporary_ban", "temp_banned"),
+        ("_on_client_outdated", "client_outdated"),
+        ("_on_stream_replaced", "stream_replaced"),
+        ("_on_connect_failure", "connect_failure"),
+    ],
+)
+async def test_a_refusal_while_connected_takes_the_channel_offline_and_is_reported(
+    agent: Agent, event: str, reason: str
+) -> None:
+    agent.linked = True
+    start = asyncio.create_task(agent.lifecycle.start())
+    await until(lambda: agent.channel._client is not None)
+    await agent.connect()
+    assert await start is True
+
+    await getattr(agent.channel, event)(agent.clients[0], MagicMock(Reason=1))
+
+    assert not agent.up
+    assert agent.changes == [["whatsapp"], []]
+    assert agent.clients[0].stopped.is_set()
+    with pytest.raises(WhatsAppUnavailableError, match=reason):
+        await agent.lifecycle.authorization()
+
+    # The next request tries again.
+    assert await agent.lifecycle.authorization() is LinkState.CONNECTING
+    await agent.connect()
+    await until(lambda: agent.up)
+
+
+async def test_a_late_failure_of_the_old_client_does_not_touch_the_next_one(agent: Agent) -> None:
+    agent.linked = True
+    start = asyncio.create_task(agent.lifecycle.start())
+    await until(lambda: agent.channel._client is not None)
+    await agent.connect()
+    await start
+
+    await agent.lifecycle._login_failed()  # waited for the lock until a new client was up
+
+    assert agent.up
+
+
+async def test_every_request_waiting_for_a_pairing_gets_its_failure(agent: Agent) -> None:
+    requests = [asyncio.create_task(agent.lifecycle.authorization()) for _ in range(3)]
+    await until(lambda: agent.channel._client is not None)
+    await asyncio.sleep(0.02)  # all of them wait for this client
+    await agent.channel._on_client_outdated(agent.clients[0], MagicMock())  # type: ignore[arg-type]
+
+    results = await asyncio.gather(*requests, return_exceptions=True)
+    assert [type(r) for r in results] == [WhatsAppUnavailableError] * 3
+    assert len({str(r) for r in results}) == 1
+    assert len(agent.clients) == 1
+
+    # They have reported it: whoever asks next gets a new attempt.
+    request = asyncio.create_task(agent.lifecycle.authorization())
+    await until(lambda: len(agent.clients) == 2)
+    await agent.show_qr()
+    assert isinstance(await request, PairingCode)
+
+
+async def test_an_account_linked_by_the_cli_ends_a_running_pairing(agent: Agent) -> None:
+    request = asyncio.create_task(agent.lifecycle.authorization())
+    await agent.show_qr()
+    assert isinstance(await request, PairingCode)
+
+    agent.linked = True
+    assert await agent.lifecycle.authorization() is LinkState.CONNECTING
+    assert agent.clients[0].stopped.is_set()
+    assert len(agent.clients) == 2
+    await agent.connect()
+    await until(lambda: agent.up)
+
+
+async def test_a_scan_that_is_stored_before_it_is_reported_keeps_the_pairing(agent: Agent) -> None:
+    request = asyncio.create_task(agent.lifecycle.authorization())
+    await agent.show_qr()
+    await request
+
+    agent.linked = True  # whatsmeow saves the account first
+    request = asyncio.create_task(agent.lifecycle.authorization())
+    await asyncio.sleep(0.01)
+    await agent.scan()
+
+    assert await request is LinkState.CONNECTING
+    assert len(agent.clients) == 1
+    assert not agent.clients[0].stopped.is_set()
