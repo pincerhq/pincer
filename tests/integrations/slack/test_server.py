@@ -312,7 +312,48 @@ def test_bot_token_not_exposed_in_tool_descriptions():
 # ── standalone MCP server ─────────────────────────────────────────────────────
 
 
-def test_build_server_registers_every_slack_tool():
+async def test_tools_needing_approval_are_left_out_unless_allowed():
+    from mcp import Client
+
+    from pincer.integrations.slack import register_all_tools, server
+    from pincer.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    register_all_tools(registry, MagicMock())
+    withheld = {name for name, tool in registry._tools.items() if tool.require_approval} | {"slack__download_file"}
+    assert {"slack__upload_file", "slack__delete_file", "slack__post_message"} <= withheld
+
+    client = MagicMock()
+    with patch("pincer.integrations.slack.get_slack_client", return_value=client):
+        mcp_server = server._build_server()
+    async with Client(mcp_server) as mcp_client:
+        listed = {t.name for t in (await mcp_client.list_tools()).tools}
+
+    assert listed == set(registry._tools) - withheld
+
+
+@pytest.mark.parametrize(("flags", "allowed"), [([], False), (["--allow-unapproved-writes"], True)])
+@pytest.mark.parametrize("mode", ["stdio", "http"])
+def test_command_line_serves_unapproved_writes_only_when_asked(mode, flags, allowed):
+    from unittest.mock import AsyncMock
+
+    from pincer.integrations.slack import server
+
+    class _StopServing(Exception):
+        pass
+
+    build = MagicMock(side_effect=_StopServing)
+    with (
+        patch("sys.argv", ["server", mode, *flags]),
+        patch.object(server, "_build_server", build),
+        patch("uvicorn.Server", return_value=MagicMock(serve=AsyncMock())),
+        pytest.raises(_StopServing),
+    ):
+        server.main()
+    build.assert_called_once_with(allow_unapproved_writes=allowed)
+
+
+def test_build_server_registers_every_slack_tool_when_writes_are_allowed():
     import asyncio
 
     from mcp.server.mcpserver import MCPServer
@@ -320,7 +361,7 @@ def test_build_server_registers_every_slack_tool():
     from pincer.integrations.slack import server
 
     with patch("pincer.integrations.slack.get_slack_client", return_value=MagicMock()):
-        fmcp = server._build_server()
+        fmcp = server._build_server(allow_unapproved_writes=True)
 
     assert isinstance(fmcp, MCPServer)
     names = {t.name for t in asyncio.run(fmcp.list_tools())}
@@ -342,7 +383,7 @@ async def test_slack_tools_advertise_their_schema_and_receive_their_arguments():
     registry = ToolRegistry()
     register_all_tools(registry, client)
     with patch("pincer.integrations.slack.get_slack_client", return_value=client):
-        mcp_server = server._build_server()
+        mcp_server = server._build_server(allow_unapproved_writes=True)
 
     arguments = {"channel": "C1", "timestamp": "1.2", "name": "tada"}
     async with Client(mcp_server) as mcp_client:
