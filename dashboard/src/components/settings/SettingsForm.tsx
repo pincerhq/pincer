@@ -38,9 +38,12 @@ const SOURCES = {
 
 function sourceText(field: SettingsField, state: FieldState, scope: SettingsScope, reset: boolean) {
   if (reset) return "Will be reset on save"
-  if (field.kind === "secret") return isSecretSet(state.current) ? "Stored" : "Not set"
-  if (state.own) return "Set here"
-  return SOURCES[state.current?.source ?? "default"] + (scope === "user" ? " (inherited)" : "")
+  const secret = field.kind === "secret"
+  if (secret && !isSecretSet(state.current)) return "Not set"
+  if (state.own) return secret ? "Stored" : "Set here"
+  const source =
+    SOURCES[state.current?.source ?? "default"] + (scope === "user" ? " (inherited)" : "")
+  return secret ? `Stored: ${source}` : source
 }
 
 interface FieldRowProps {
@@ -49,13 +52,14 @@ interface FieldRowProps {
   scope: SettingsScope
   state: FieldState
   edit: Edit | undefined
+  /** Saving gives up this scope's own value: Reset was pressed, or the box was emptied. */
+  reset: boolean
   missing: boolean
   error?: string
   onEdit: (edit: Edit) => void
 }
 
-function FieldRow({ field, id, scope, state, edit, missing, error, onEdit }: FieldRowProps) {
-  const reset = edit !== undefined && "reset" in edit
+function FieldRow({ field, id, scope, state, edit, reset, missing, error, onEdit }: FieldRowProps) {
   const typed = edit && "value" in edit ? edit.value : undefined
   const secret = field.kind === "secret"
   const canReset = state.own && !reset && (!secret || isSecretSet(state.current))
@@ -224,6 +228,7 @@ export function SettingsForm({ scope, layout, view, onSave }: SettingsFormProps)
       scope={scope}
       state={fieldState(field, view, scope)}
       edit={edits[field.path]}
+      reset={changes[field.path] === null}
       missing={view.missing.includes(field.path)}
       error={invalid[field.path] ?? failure?.fields[field.path]}
       onEdit={(edit) => setEdits((now) => ({ ...now, [field.path]: edit }))}

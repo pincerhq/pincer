@@ -105,6 +105,44 @@ describe("app settings", () => {
     expect(agent.asked(APP_SAVE)[0].body).toEqual({ imap_host: null })
   })
 
+  it("says that emptying an own value resets it", async () => {
+    stubAgent(routes())
+    const user = renderScope("app")
+
+    const host = await screen.findByLabelText("IMAP Host")
+    expect(host).toHaveAccessibleDescription(/Set here/)
+    await user.clear(host)
+    expect(host).toHaveAccessibleDescription(/Will be reset on save/)
+    await user.type(host, "mail.example.com")
+    expect(host).toHaveAccessibleDescription(/Set here/)
+  })
+
+  it.each([
+    ["env", "Stored: Set by an environment variable", false],
+    ["app", "Stored", true],
+  ])("shows where a secret from %s is stored", async (source, text, clearable) => {
+    stubAgent({
+      [APP_SCHEMA]: () =>
+        json(200, {
+          "x-pincer-namespace": "tools.email",
+          properties: { password: { type: "string", title: "Password", writeOnly: true } },
+        }),
+      [APP_VIEW]: () =>
+        json(200, {
+          namespace: "tools.email",
+          values: { password: { value: { set: true }, source } },
+          inherited: { password: { value: { set: source === "env" }, source: "env" } },
+          missing: [],
+        }),
+    })
+    renderScope("app")
+
+    expect(await screen.findByLabelText("Password")).toHaveAccessibleDescription(text)
+    expect(screen.queryAllByRole("button", { name: "Clear Password" })).toHaveLength(
+      clearable ? 1 : 0,
+    )
+  })
+
   it("does not send a number out of bounds", async () => {
     stubAgent(routes())
     const user = renderScope("app")

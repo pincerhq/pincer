@@ -3,15 +3,6 @@ import type { SettingsFieldView, SettingsSchema, SettingsView } from "@/api/type
 
 export const BASE = "http://agent.test"
 
-export function json(status: number, body: unknown) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  })
-}
-
-const at = (value: unknown, source: SettingsFieldView["source"] = "default") => ({ value, source })
-
 const server = {
   imap_host: { type: "string", title: "Imap Host", description: "IMAP server host" },
   imap_port: { type: "integer", title: "Imap Port", minimum: 1, maximum: 65535 },
@@ -111,6 +102,17 @@ export const userView: SettingsView = {
       },
     },
   },
+}
+
+export function json(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  })
+}
+
+function at(value: unknown, source: SettingsFieldView["source"] = "default") {
+  return { value, source }
 }
 
 type Answer = (body: unknown) => Response
