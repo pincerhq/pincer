@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Calendar replies now include the displayed timezone when it differs from the user’s clock (#320).
+
 - Dashboard: **Settings** loads and saves the app settings again, and
   **Account** has a "My settings" section for the identity's own, such as its
   mailbox. Both are drawn from `/api/settings/schema`. The old form called
