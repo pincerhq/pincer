@@ -271,6 +271,19 @@ async def test_create_then_move_updates_the_one_event(tmp_path, fake, berlin_set
     assert not any(BUILTIN_CALENDAR_TOOLS & names for names in llm.offered)
 
 
+async def test_calendar_reply_names_the_calendar_timezone(tmp_path, fake, berlin_settings, registry, costs) -> None:
+    """A model reply must carry the zone from the calendar result when clocks differ."""
+    llm = ScriptedLLM()
+    sessions = await _sessions(tmp_path)
+    try:
+        agent = _agent(berlin_settings, llm, sessions, costs, registry)
+        response = await agent.handle_message(OWNER, "whatsapp", f'create "Standup" on {_tomorrow()} at 10:00')
+    finally:
+        await sessions.close()
+
+    assert "Europe/Kyiv" in response.text
+
+
 async def test_rename_from_another_channel_renames_the_event(tmp_path, fake, berlin_settings, registry, costs) -> None:
     """The screenshot: created in WhatsApp, renamed from Telegram (ID not in context)."""
     llm = ScriptedLLM()

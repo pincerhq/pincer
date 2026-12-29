@@ -19,7 +19,7 @@ from googleapiclient.errors import HttpError
 
 from integrations.google.fake_calendar import FakeCalendarService
 from pincer.integrations.google import tools_calendar
-from pincer.integrations.google.calendar_render import EDIT_HINT
+from pincer.integrations.google.calendar_render import EDIT_HINT, ensure_calendar_timezones
 from pincer.integrations.google.calendar_tz import INVALID_DATE_MESSAGE, INVALID_DATE_TIME_MESSAGE, is_date_only
 from pincer.integrations.google.calendar_writer import CalendarWriteNotConfirmedError
 from pincer.integrations.google.tools_calendar import (
@@ -36,6 +36,15 @@ from pincer.llm.base import ToolCall
 KIEV_NOTE = (
     "Note: times are in this calendar's timezone (Europe/Kiev), which differs from your clock timezone (Europe/Berlin)."
 )
+
+
+def test_final_reply_gets_the_differing_zone_even_when_the_model_omits_it() -> None:
+    assert ensure_calendar_timezones("Erledigt.", [KIEV_NOTE]) == "Erledigt.\nTimezone: Europe/Kiev"
+
+
+def test_final_reply_does_not_duplicate_a_zone_or_add_one_for_matching_clocks() -> None:
+    assert ensure_calendar_timezones("Moved to 17:00 (Europe/Kiev).", [KIEV_NOTE]) == "Moved to 17:00 (Europe/Kiev)."
+    assert ensure_calendar_timezones("Done.", ["No timezone mismatch."]) == "Done."
 LINK1 = "https://calendar.google.com/calendar/event?eid=evt1"
 PATCH_TOOLS = {"google__accept_event", "google__decline_event", "google__add_google_meet"}
 UNCONFIRMED_WRITES = [

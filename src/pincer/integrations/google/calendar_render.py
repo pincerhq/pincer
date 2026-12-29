@@ -43,6 +43,13 @@ LINK_PREFIX = "Link: "
 EVENT_LINE_RE = re.compile(r"^\s*(\S+)\s+→\s+(\S+)\s+—\s+(.*?)(?:\s+\|.*)?$")
 #: On a list/search line: the event's own zone, where update reads offset-less times.
 EVENT_ZONE_PREFIX = "event zone "
+# Tool results use this note when the rendered calendar/event zone differs from
+# the user's clock.  The agent uses the named zone to make the final reply
+# unambiguous even when a model omits it.
+TIMEZONE_NOTE_RE = re.compile(
+    r"^Note: times are in .* \((?P<zone>[^()\n]+)\), which differs from your clock timezone \([^()\n]+\)\.$",
+    re.MULTILINE,
+)
 #: Shown when a write response carries an id but no start/end.
 STORED_TIMES_UNAVAILABLE = "(stored times unavailable)"
 
@@ -78,6 +85,21 @@ def with_edit_hint(text: str, context: dict[str, Any] | None) -> str:
     if (context or {}).get(EDIT_HINT_KEY, True) is False:
         return text
     return f"{text}\n{EDIT_HINT}"
+
+
+def ensure_calendar_timezones(reply: str, tool_results: list[str]) -> str:
+    """Keep a differing calendar zone in the user-facing reply.
+
+    Models often relay a confirmation's clock time while dropping the zone
+    name.  The tool result is authoritative, so add a short machine-neutral
+    line for every differing zone that the reply did not already name.
+    """
+    zones = dict.fromkeys(match.group("zone") for result in tool_results for match in TIMEZONE_NOTE_RE.finditer(result))
+    missing = [zone for zone in zones if zone not in reply]
+    if not missing:
+        return reply
+    suffix = "\n".join(f"Timezone: {zone}" for zone in missing)
+    return f"{reply.rstrip()}\n{suffix}" if reply.strip() else suffix
 
 
 def _instant(field: dict[str, Any]) -> datetime | None:

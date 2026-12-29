@@ -46,6 +46,7 @@ from pincer.exceptions import (
     ToolNotFoundError,
     ToolReportedError,
 )
+from pincer.integrations.google.calendar_render import ensure_calendar_timezones
 from pincer.llm.base import (
     BaseLLMProvider,
     ImageContent,
@@ -1365,6 +1366,7 @@ class Agent:
         total_cost = 0.0
         turn_usage = TokenUsage()
         turn_requests = 0
+        calendar_results: list[str] = []
         tool_calls_count = 0
         turn_text = ""  # the tool steps' text, joined as a streamed turn shows it
         call_sids: list[str] = []
@@ -1484,6 +1486,8 @@ class Agent:
                         tool_call_id=result.tool_call_id,
                     )
                     await self._sessions.add_message(session, result_msg)
+                    if "Note: times are in " in result.content:
+                        calendar_results.append(result.content)
                     if (sid := _placed_call_sid(tool_call.name, result)) and sid not in call_sids:
                         call_sids.append(sid)
 
@@ -1543,6 +1547,8 @@ class Agent:
                 if last_response and last_response.content
                 else "I seem to be going in circles. Let me give you what I have so far."
             )
+
+        final_text = ensure_calendar_timezones(final_text, calendar_results)
 
         # ── Save the reply, with the warm question on a fresh session ──────
         # A budget stop is no reply: it is neither saved, remembered, nor asked after; only the
@@ -1628,6 +1634,7 @@ class Agent:
         final_text = ""
         last_response: LLMResponse | None = None
         consecutive_errors = 0
+        calendar_results: list[str] = []
         iterations = max_iterations or self._settings.max_tool_iterations
 
         for _iteration in range(iterations):
@@ -1676,6 +1683,8 @@ class Agent:
                             tool_call_id=result.tool_call_id,
                         )
                     )
+                    if "Note: times are in " in result.content:
+                        calendar_results.append(result.content)
                     if result.is_error:
                         iteration_had_error = True
                     else:
@@ -1719,7 +1728,7 @@ class Agent:
                 else "I seem to be going in circles trying to complete this scheduled action."
             )
 
-        return final_text
+        return ensure_calendar_timezones(final_text, calendar_results)
 
     async def handle_message_stream(
         self,
@@ -1903,6 +1912,7 @@ class Agent:
         total_cost = 0.0
         turn_usage = TokenUsage()
         turn_requests = 0
+        calendar_results: list[str] = []
 
         full_text = ""  # everything the client received this turn
         reply = ""  # the reply: saved as the turn's final assistant message
@@ -2051,13 +2061,21 @@ class Agent:
                 # No request answers the last tools: the reply is the last step's text, already
                 # streamed and saved with its tool calls, or a canned line sent and saved now (once:
                 # the transcript shows what the client got)
-                if response is not None and response.content.strip():
+                streamed_ending = bool(response is not None and response.content.strip())
+                if streamed_ending:
                     ending = response.content
                 else:
                     if separator := _step_separator(full_text):
                         yield StreamChunk(StreamEventType.TEXT, separator)
                     full_text += separator + ending
                     yield StreamChunk(StreamEventType.TEXT, ending)
+                ensured_ending = ensure_calendar_timezones(ending, calendar_results)
+                if ensured_ending != ending:
+                    suffix = ensured_ending[len(ending) :]
+                    full_text += suffix
+                    yield StreamChunk(StreamEventType.TEXT, suffix)
+                ending = ensured_ending
+                if not streamed_ending:
                     await self._sessions.add_message(session, LLMMessage(role=MessageRole.ASSISTANT, content=ending))
                 if memory:
                     await self._store_exchange(user_id, channel, channel_user_id, text, ending)
@@ -2105,8 +2123,20 @@ class Agent:
         # Saved and recorded before the client sees the question: a disconnect
         # while it streams still leaves the user asked. The reply only: text
         # streamed before a tool call is saved with that call.
+        original_reply = reply
+        reply = ensure_calendar_timezones(reply, calendar_results)
+        if reply != original_reply:
+            suffix = reply[len(original_reply) :]
+            full_text += suffix
+            yield StreamChunk(StreamEventType.TEXT, suffix)
         saved = await self._save_reply(
-            session, onboarding, user_id, channel, reply, streamed=True, response=reply_response
+            session,
+            onboarding,
+            user_id,
+            channel,
+            reply,
+            streamed=True,
+            response=reply_response,
         )
         if saved != reply:
             tail = saved[len(reply) :]
