@@ -73,6 +73,14 @@ def test_update_description_says_a_start_alone_moves_the_end(registry) -> None:
     assert "a new start alone moves the end too (duration kept)" in text
 
 
+def test_update_description_asks_for_a_missing_new_time(registry) -> None:
+    """Issue #345, test 9: "Move my appointment tomorrow" was moved to a time nobody named."""
+    text = _description(registry, "google__update_event")
+    assert "without saying the new time" in text
+    assert "never pick a time yourself" in text
+    assert "move my appointment tomorrow" in text  # the day it is on, or the new one?
+
+
 def test_update_description_and_hint_name_the_calendar(registry) -> None:
     """After a list on another calendar, update(event_id) alone goes to primary and 404s."""
     assert "(and calendar_id, if not primary)" in _description(registry, "google__update_event")

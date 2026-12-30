@@ -17,8 +17,16 @@ from openai_wire import serve_openai
 from pydantic import SecretStr
 
 from pincer.core.agent import Agent, StreamEventType, _sanitize_tool_pairs
-from pincer.core.compaction import CompactionOutcome, Compactor, LastRequest, choose_cut
-from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, ToolCall
+from pincer.core.compaction import (
+    BLANK_REPLY_PROMPT,
+    CompactionOutcome,
+    Compactor,
+    LastRequest,
+    choose_cut,
+    choose_halving_cut,
+    choose_hard_cut,
+)
+from pincer.llm.base import ImageContent, LLMMessage, LLMResponse, MessageRole, ToolCall
 from pincer.llm.openai_common import OpenAICompatibleProvider
 from pincer.tools.registry import ToolRegistry
 
@@ -207,6 +215,35 @@ async def test_under_or_at_the_limit_the_history_is_never_changed_between_turns(
 
 def _sized(role: MessageRole, **kwargs: Any) -> LLMMessage:
     return LLMMessage(role=role, content="y" * 1000, **kwargs)
+
+
+async def test_no_cut_treats_the_prompt_for_a_blank_reply_as_the_start_of_a_turn(session_manager):
+    """It stands inside the turn: a cut that kept only what follows would drop the user's request and its results."""
+    session = await session_manager.get_or_create("user1", "chat")
+    call = ToolCall(id="a", name="search", arguments={})
+    for message in [
+        _sized(MessageRole.USER),
+        _sized(MessageRole.ASSISTANT),
+        _sized(MessageRole.USER),  # 2: the current turn
+        _sized(MessageRole.ASSISTANT, tool_calls=[call]),
+        _sized(MessageRole.TOOL_RESULT, tool_call_id="a"),
+        LLMMessage(role=MessageRole.USER, context=BLANK_REPLY_PROMPT),
+        _sized(MessageRole.ASSISTANT),
+    ]:
+        await session_manager.add_message(session, message)
+    session_manager._cache.clear()  # read back as stored
+    messages = (await session_manager.get_or_create("user1", "chat")).messages
+    last = LastRequest.measure(8_000, messages, overhead_chars=0)
+
+    assert choose_cut(messages, last, target_tokens=1) == 2
+    assert choose_hard_cut(messages, last, target_tokens=1) == 2
+    assert choose_halving_cut(messages) == 2
+
+
+@pytest.mark.parametrize("fields", [{"context": "It is Monday."}, {"images": [ImageContent("eA==", "image/png")]}])
+def test_a_message_without_words_still_starts_a_turn(fields):
+    messages = [_sized(MessageRole.USER), _sized(MessageRole.ASSISTANT), LLMMessage(role=MessageRole.USER, **fields)]
+    assert choose_halving_cut(messages) == 2
 
 
 def test_a_cut_that_lands_inside_a_tool_pair_moves_past_its_results():

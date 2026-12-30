@@ -480,11 +480,7 @@ class DiscordChannel(BaseChannel):
             channel_type=ChannelType.DISCORD,
         )
 
-        try:
-            return await self._handler(incoming)
-        except Exception:
-            logger.exception("Agent error for Discord user %s", user_id)
-            return "\u26a0\ufe0f Something went wrong. Please try again."
+        return (await self._run_turn(self._handler, incoming)).text
 
     async def _handle_dm(self, message: Any) -> None:
         """Handle a DM message."""

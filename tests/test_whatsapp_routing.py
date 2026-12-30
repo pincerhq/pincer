@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
-from pincer.channels.base import ChannelType, IncomingMessage
+from pincer.channels.base import TURN_FAILED_TEXT, ChannelType, IncomingMessage
 from pincer.core.approval import ApprovalOutcome
 
 
@@ -1084,6 +1084,49 @@ class TestGroupReplyTarget:
         await ch._on_message(ch._client, self._group_event())
 
         assert _active_group.get() is None
+
+    async def test_a_failed_turn_is_answered_in_the_group(self, captured):
+        """Issue #345: a turn that raised was only logged, and the user got nothing."""
+        ch = _promoting_channel()
+        ch._client = _pn_client(OTHER_PHONE)
+        ch._client.edit_message = AsyncMock()
+        ch._progress[TOM_LID] = {"id": "P1", "jid": "g", "tools": ["google__update_event"]}
+        ch._handler = AsyncMock(side_effect=RuntimeError("boom"))
+
+        await ch._on_message(ch._client, self._group_event())
+
+        ch._client.send_message.assert_awaited_once_with("120363000000000000@g.us", TURN_FAILED_TEXT)
+        ch._client.edit_message.assert_awaited_once()
+        assert ch._client.edit_message.await_args.args[2].conversation == "⚠️ Stopped — 1 step(s)"
+        assert TOM_LID not in ch._progress
+
+    async def test_a_reply_that_cannot_be_sent_is_reported(self, captured):
+        """The turn's work is done: silence, or a "Done" bubble, would hide that the answer was lost."""
+        ch = _promoting_channel()
+        ch._client = _pn_client(OTHER_PHONE)
+        ch._client.edit_message = AsyncMock()
+        ch._client.send_message = AsyncMock(side_effect=[RuntimeError("socket closed"), None])
+        ch._progress[TOM_LID] = {"id": "P1", "jid": "g", "tools": ["google__update_event"]}
+        ch._handler = AsyncMock(return_value="Moved to 16:00.")
+
+        await ch._on_message(ch._client, self._group_event())
+
+        sent = [c.args for c in ch._client.send_message.await_args_list]
+        assert [jid for jid, _ in sent] == ["120363000000000000@g.us"] * 2
+        assert "couldn't deliver" in sent[1][1]
+        assert ch._client.edit_message.await_args.args[2].conversation == "⚠️ Stopped — 1 step(s)"
+
+    async def test_a_failed_turn_is_answered_in_the_dm(self, captured):
+        ch = _promoting_channel()
+        ch._client = _pn_client(OTHER_PHONE)
+        ch._handler = AsyncMock(side_effect=RuntimeError("boom"))
+        event, _, _ = _make_message_event(
+            from_me=False, chat_user=TOM_LID, chat_server="lid", sender_user=TOM_LID, sender_server="lid"
+        )
+
+        await ch._on_message(ch._client, event)
+
+        ch._client.send_message.assert_awaited_once_with(f"{TOM_LID}@lid", TURN_FAILED_TEXT)
 
     async def test_send_from_another_task_skips_the_group(self, captured):
         """A scheduler reminder sent while the sender's group message is being

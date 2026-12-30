@@ -348,12 +348,7 @@ class SlackChannel(BaseChannel):
         if not self._handler:
             return
 
-        try:
-            response = await self._handler(incoming)
-        except Exception:
-            logger.exception("Agent error for Slack user %s", slack_user_id)
-            response = "⚠️ Something went wrong. Please try again."
-
+        response = (await self._run_turn(self._handler, incoming)).text
         if response:
             try:
                 await self.send(

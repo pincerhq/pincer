@@ -44,6 +44,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while the LLM was answering, e.g. by a tool timeout, was billed but counted
   against neither budget. A reply that used up `max_tokens` with no text is now
   an error, not an empty answer.
+- A chat turn whose model ends with no text is asked for its reply once more;
+  before, WhatsApp sent nothing (or only the cost) and web chat an error (#345).
+- A chat turn that fails after a tool already ran says so and asks the user to
+  check the result, instead of an error that invites doing it twice (#345).
+- WhatsApp, Signal and Telegram answer a failed turn with "Something went
+  wrong. Please try again." instead of staying silent. WhatsApp also says when
+  a reply could not be delivered, and its progress message no longer stays on
+  "Running" or says "Done" for such a turn. `pincer chat` keeps running (#345).
+- Calendar: when asked to move an event without a new time, the agent is told
+  to ask for it instead of picking one (Google and Microsoft 365) (#345).
 - Dashboard: **Settings** loads and saves the app settings again, and
   **Account** has a "My settings" section for the identity's own, such as its
   mailbox. Both are drawn from `/api/settings/schema`. The old form called

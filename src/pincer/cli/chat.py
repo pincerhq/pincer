@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from pincer.cli._shared import _create_memory_backend, _setup_logging, console, refuse_unpriced_models
 
 if TYPE_CHECKING:
     from pincer.memory.base import BaseMemoryBackend
+
+
+logger = logging.getLogger(__name__)
 
 
 async def chat() -> None:
@@ -18,6 +22,7 @@ async def chat() -> None:
 async def _chat_loop() -> None:
     from rich.markdown import Markdown
     from rich.panel import Panel
+    from rich.text import Text
 
     from pincer.config import get_settings
 
@@ -113,12 +118,18 @@ async def _chat_loop() -> None:
                 console.print(f"[dim]Today: ${today:.4f}[/dim]")
                 continue
 
-            with console.status(f"[bold green]{settings.agent_name} is thinking...[/bold green]"):
-                response = await agent.handle_message(
-                    user_id=user_id,
-                    channel=channel,
-                    text=text,
-                )
+            try:
+                with console.status(f"[bold green]{settings.agent_name} is thinking...[/bold green]"):
+                    response = await agent.handle_message(
+                        user_id=user_id,
+                        channel=channel,
+                        text=text,
+                    )
+            except Exception as e:
+                # One failed turn does not end the session
+                logger.debug("Chat turn failed", exc_info=True)
+                console.print("[red]Error:[/red]", Text(str(e)), "\n")
+                continue
 
             console.print(f"\n[bold green]{settings.agent_name}:[/bold green]")
             try:

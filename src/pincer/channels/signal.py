@@ -220,12 +220,7 @@ class SignalChannel(BaseChannel):
             raw=msg,
         )
 
-        try:
-            reply = await self._handler(incoming)
-        except Exception as exc:
-            logger.error("Message handler error: %s", exc)
-            return
-
+        reply = (await self._run_turn(self._handler, incoming)).text
         if reply:
             try:
                 await self.send(

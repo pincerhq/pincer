@@ -551,6 +551,7 @@ def test_each_calendar_gets_its_own_connection():
         "CONFLICT_MARKER",
         "UNCHECKED_MARKER",
         "ALLOW_OVERLAP_DESCRIPTION",
+        "ASK_FOR_TIME_RULE",
         "OVERLAP_RULE",
         "OVERLAP_INSTRUCTION",
         "UNCHECKED_INSTRUCTION",

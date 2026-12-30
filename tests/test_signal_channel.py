@@ -331,6 +331,22 @@ async def test_process_message_reply_send_failure_does_not_propagate() -> None:
     await ch._process_signal_message(msg)  # must not raise
 
 
+@pytest.mark.asyncio
+async def test_a_failed_turn_is_answered() -> None:
+    from pincer.channels.base import TURN_FAILED_TEXT
+    from pincer.channels.signal_client import SignalMessage
+
+    ch = SignalChannel(_make_settings())
+    ch._handler = AsyncMock(side_effect=RuntimeError("boom"))
+    ch._client = AsyncMock()
+    ch.send = AsyncMock()  # type: ignore[method-assign]
+
+    await ch._process_signal_message(SignalMessage(source="+491111111111", timestamp=43, text="hi", is_group=False))
+
+    ch.send.assert_awaited_once()
+    assert ch.send.await_args.kwargs["text"] == TURN_FAILED_TEXT
+
+
 # ── stop cancels tasks ────────────────────────────────────────────────────────
 
 
