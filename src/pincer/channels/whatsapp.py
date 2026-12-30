@@ -61,7 +61,6 @@ except ImportError:
 from pincer.channels import whatsapp_store
 from pincer.channels.approval_text import new_answer_code, norm_emoji, parse_coded_yes_no, parse_yes_no
 from pincer.channels.base import (
-    TURN_FAILED_TEXT,
     BaseChannel,
     ChannelType,
     IncomingMessage,
@@ -1516,13 +1515,8 @@ class WhatsAppChannel(BaseChannel):
 
             if self._handler:
                 token = _active_group.set((sender_phone, (chat_user, chat_server))) if is_group else None
-                failed = False
                 try:
-                    response = await self._handler(incoming)
-                except Exception:
-                    logger.exception("Agent error for WhatsApp user %s", sender_phone)
-                    failed = True
-                    response = TURN_FAILED_TEXT
+                    response, failed = await self._run_turn(self._handler, incoming)
                 finally:
                     if token is not None:
                         _active_group.reset(token)

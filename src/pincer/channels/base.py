@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, NamedTuple
+
+logger = logging.getLogger(__name__)
 
 
 class ChannelType(StrEnum):
@@ -84,6 +87,14 @@ MessageHandler = Callable[[IncomingMessage], Awaitable[str]]
 TURN_FAILED_TEXT = "⚠️ Something went wrong. Please try again."
 
 
+class TurnAnswer(NamedTuple):
+    """What a channel sends for a message. No text when the message answered a question an agent tool is
+    waiting on: that turn replies."""
+
+    text: str
+    failed: bool = False
+
+
 class BaseChannel(ABC):
     """Abstract messaging channel."""
 
@@ -109,6 +120,15 @@ class BaseChannel(ABC):
     async def send(self, user_id: str, text: str, **kwargs: Any) -> None:
         """Send a message to a user."""
         ...
+
+    async def _run_turn(self, handler: MessageHandler, incoming: IncomingMessage) -> TurnAnswer:
+        """Run the agent on a message. A turn that raised is logged and answered too: every channel gets its
+        reply here, so that none stays silent."""
+        try:
+            return TurnAnswer(await handler(incoming))
+        except Exception:
+            logger.exception("Agent error for %s user %s", self.name, incoming.user_id)
+            return TurnAnswer(TURN_FAILED_TEXT, failed=True)
 
     async def send_file(self, user_id: str, file_path: str, caption: str = "") -> None:
         """Send a file to a user. Default implementation sends a text link."""

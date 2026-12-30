@@ -142,6 +142,7 @@ def test_update_description_asks_for_a_missing_new_time() -> None:
     ]
     assert "without saying the new time" in text
     assert "never pick a time yourself" in text
+    assert "move my appointment tomorrow" in text  # the day it is on, or the new one?
 
 
 @pytest.mark.asyncio

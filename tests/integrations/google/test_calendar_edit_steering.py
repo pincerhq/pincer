@@ -78,6 +78,7 @@ def test_update_description_asks_for_a_missing_new_time(registry) -> None:
     text = _description(registry, "google__update_event")
     assert "without saying the new time" in text
     assert "never pick a time yourself" in text
+    assert "move my appointment tomorrow" in text  # the day it is on, or the new one?
 
 
 def test_update_description_and_hint_name_the_calendar(registry) -> None:

@@ -7,7 +7,7 @@ import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
-from pincer.channels.base import TURN_FAILED_TEXT, BaseChannel, ChannelType, IncomingMessage
+from pincer.channels.base import BaseChannel, ChannelType, IncomingMessage
 
 if TYPE_CHECKING:
     from pincer.channels.base import MessageHandler
@@ -220,12 +220,7 @@ class SignalChannel(BaseChannel):
             raw=msg,
         )
 
-        try:
-            reply = await self._handler(incoming)
-        except Exception:
-            logger.exception("Agent error for Signal user %s", msg.source)
-            reply = TURN_FAILED_TEXT
-
+        reply = (await self._run_turn(self._handler, incoming)).text
         if reply:
             try:
                 await self.send(

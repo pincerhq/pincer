@@ -57,6 +57,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Asks for the reply a model left blank. A new user message, as Anthropic advises: the same request again
+# would leave the model as done as it was. Sent as `LLMMessage.context`, so no transcript shows it. Saved with
+# the session, and known there by this very text (`_starts_turn`): a new wording must keep the old one known
+BLANK_REPLY_PROMPT = (
+    "[Your last response was empty, so the user received nothing. Reply to their last message now, from the "
+    "results you already have. Do not repeat steps that already ran.]"
+)
+
 # Room for a model that thinks before it writes the summary (issue #345, Q17); also the
 # tokens reserved for the summary when choosing how much to cut.
 _SUMMARY_MAX_TOKENS = 2048
@@ -269,10 +277,16 @@ def choose_hard_cut(messages: list[LLMMessage], last: LastRequest, target_tokens
     return _hard_cut(messages, last.tokens_per_char, last.overhead_chars, target_tokens, last.wire)
 
 
+def _starts_turn(message: LLMMessage) -> bool:
+    """A message from the user. Not `BLANK_REPLY_PROMPT`, a user-role message Pincer adds inside a turn; told by
+    that text, since a user's own message can have no words either (a photo alone)."""
+    return message.role == MessageRole.USER and not (message.content == "" and message.context == BLANK_REPLY_PROMPT)
+
+
 def _floor(messages: list[LLMMessage]) -> int:
-    """The index of the last user message: a cut never reaches it, so it and what follows (the current turn)
-    stay."""
-    return max((i for i, m in enumerate(messages) if m.role == MessageRole.USER), default=0)
+    """The index of the last message from the user: a cut never reaches it, so it and what follows (the current
+    turn) stay."""
+    return max((i for i, m in enumerate(messages) if _starts_turn(m)), default=0)
 
 
 def _savings(messages: list[LLMMessage], sizes: list[int]) -> list[int]:
@@ -298,7 +312,7 @@ def _hard_cut(messages: list[LLMMessage], per_char: float, overhead_chars: int, 
     while estimate > target and cut < floor:
         estimate -= per_char * savings[cut]
         cut += 1
-    while cut < floor and messages[cut].role != MessageRole.USER:
+    while cut < floor and not _starts_turn(messages[cut]):
         cut += 1
     return cut if any(m.role != MessageRole.SYSTEM for m in messages[:cut]) else 0
 

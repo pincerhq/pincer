@@ -27,7 +27,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
-from pincer.channels.base import TURN_FAILED_TEXT, BaseChannel, ChannelType, IncomingMessage, MessageHandler
+from pincer.channels.base import BaseChannel, ChannelType, IncomingMessage, MessageHandler
 from pincer.channels.group_trigger import matches_group_trigger
 from pincer.channels.telegram_formatters import markdown_to_telegram_html
 from pincer.core.approval import ApprovalOutcome, await_decision
@@ -367,15 +367,9 @@ class TelegramChannel(BaseChannel):
     async def _answer(self, incoming: IncomingMessage) -> None:
         """Run the agent on a message and send its reply; a turn that raised is answered too."""
         assert self._handler is not None
-        user_id = incoming.user_id
-        try:
-            response = await self._handler(incoming)
-        except Exception:
-            logger.exception("Agent error for Telegram user %s", user_id)
-            response = TURN_FAILED_TEXT
-        # "" when the message answered a question an agent tool is waiting on: that turn replies
+        response = (await self._run_turn(self._handler, incoming)).text
         if response:
-            await self.send(user_id, response)
+            await self.send(incoming.user_id, response)
 
     async def send(self, user_id: str, text: str, **kwargs: Any) -> None:
         assert self._bot is not None

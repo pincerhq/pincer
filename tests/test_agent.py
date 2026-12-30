@@ -14,7 +14,6 @@ import pytest
 from pincer.config import Settings
 from pincer.config.main import _RelaxedSettings
 from pincer.core.agent import (
-    _BLANK_REPLY_PROMPT,
     _CALL_PLACED_THEN_FAILED_TEXT,
     _HEADLESS_LLM_ERROR_TEXT,
     _SESSION_CLEARED_TEXT,
@@ -30,6 +29,7 @@ from pincer.core.agent import (
     _sanitize_tool_pairs,
 )
 from pincer.core.approval import ApprovalOutcome
+from pincer.core.compaction import BLANK_REPLY_PROMPT
 from pincer.core.session import SessionManager
 from pincer.exceptions import LLMError, LLMOutputTruncatedError, ToolReportedError
 from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, StreamTurnEvent, ToolCall, ToolResult
@@ -953,7 +953,7 @@ async def test_a_blank_reply_after_a_tool_is_asked_for_once_more(
         MessageRole.ASSISTANT,
     ]
     prompt = session.messages[3]
-    assert (prompt.content, prompt.context) == ("", _BLANK_REPLY_PROMPT)  # sent, but in no transcript
+    assert (prompt.content, prompt.context) == ("", BLANK_REPLY_PROMPT)  # sent, but in no transcript
     assert mock_llm.complete.await_args.kwargs["messages"][3] is prompt
 
 
@@ -1040,17 +1040,92 @@ async def test_a_refused_tool_is_not_reported_as_a_step_that_ran(
 
 
 @pytest.mark.parametrize(
-    ("name", "is_error", "acted"),
+    ("name", "content", "is_error", "acted"),
     [
-        ("email_send", False, True),
-        ("email_send", True, False),
-        ("find_tools", False, False),
-        ("load_skill", False, False),
+        ("email_send", "Email sent.", False, True),
+        ("email_send", "Error executing email_send: refused", True, False),
+        ("find_tools", "x", False, False),
+        ("load_skill", "x", False, False),
+        # Refusals and failures that tools report as an ordinary result
+        ("google__update_event", "NOT SAVED — the requested time overlaps 1 existing event(s)", False, False),
+        ("outlook__update_event", "NOT SAVED — the calendars could not be fully checked", False, False),
+        ("email_send", "email_send is not configured: missing password. Add them in Settings.", False, False),
+        ("file_write", "Error: Permission denied", False, False),
+        ("email_send", "Error sending email: 535 bad credentials", False, False),
+        ("google__add_slide", "Failed to add slide: 403", False, False),
+        ("generate_image", '{"error": "No active channel"}', False, False),
+        ("generate_image", '{"status": "success", "error": null}', False, True),
+        # Not certain that nothing happened
+        ("email_send", "Error sending email: timed out", False, True),
+        ("shell_exec", "Error: step 3 of 3 failed", False, True),
     ],
 )
-def test_which_tool_calls_count_as_a_step(name, is_error, acted):
-    result = ToolResult(tool_call_id="t", content="x", is_error=is_error)
+def test_which_tool_calls_count_as_a_step(name, content, is_error, acted):
+    result = ToolResult(tool_call_id="t", content=content, is_error=is_error)
     assert _acted(ToolCall(id="t", name=name, arguments={}), result) is acted
+
+
+def test_a_tool_without_its_settings_answers_as_the_outcome_check_expects():
+    """The wording is `ToolRegistry.execute`'s; the check reads it from the source, so a change fails here."""
+    import inspect
+
+    assert "{name} is not configured: missing {" in inspect.getsource(ToolRegistry.execute)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_blank_reply_on_the_last_step_is_not_asked_for_again(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, streamed
+):
+    """No step is left to send the prompt: it must not stay in the session, nor the turn end "in circles"."""
+    mock_llm.complete.side_effect = [_greets(), _blank()]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    limited = settings.model_copy(update={"max_tool_iterations": 2})
+    agent = Agent(limited, mock_llm, session_manager, cost_tracker, tool_registry)
+
+    assert await _reply(agent, streamed=streamed) == _STEPS_RAN_THEN_FAILED_TEXT
+
+    session = await session_manager.get_or_create("user1", "test")
+    assert [m.role for m in session.messages].count(MessageRole.USER) == 1
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("where", ["cost", "tool_result", "reply"])
+async def test_an_error_outside_the_model_request_does_not_hide_what_a_tool_did(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, streamed, where
+):
+    mock_llm.complete.side_effect = [_greets(), _DONE]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+    add_message, record_cost = session_manager.add_message, agent._record_cost
+    costs = 0
+
+    async def failing_save(session, message):
+        await add_message(session, message)
+        if (where, message.role) in {("tool_result", MessageRole.TOOL_RESULT)} or (
+            where == "reply" and message.content == "done"
+        ):
+            raise RuntimeError("database is gone")
+
+    async def failing_cost(*args):
+        nonlocal costs
+        costs += 1
+        if where == "cost" and costs == 2:
+            raise RuntimeError("database is gone")
+        return await record_cost(*args)
+
+    with (
+        patch.object(session_manager, "add_message", failing_save),
+        patch.object(agent, "_record_cost", failing_cost),
+    ):
+        text = await _reply(agent, streamed=streamed)
+
+    # The model's reply when there is one, else the notice (a streamed reply already reached the client)
+    if where == "reply":
+        assert text == "done"
+    elif where == "cost" and streamed:
+        assert text == "done\n\n" + _STEPS_RAN_THEN_FAILED_TEXT
+    else:
+        assert text == _STEPS_RAN_THEN_FAILED_TEXT
 
 
 @pytest.mark.parametrize("streamed", [False, True])

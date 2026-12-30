@@ -66,7 +66,9 @@ ALLOW_OVERLAP_DESCRIPTION = (
 )
 ASK_FOR_TIME_RULE = (
     " If the user asks to move or reschedule an event without saying the new time or day, ask for it "
-    "and change nothing: never pick a time yourself, unless they leave the choice to you (e.g. any free slot)."
+    "and change nothing: never pick a time yourself, unless they leave the choice to you (e.g. any free slot). "
+    'Ask too when a day is named but may be the day the event is on now ("move my appointment tomorrow"). '
+    'A clear new day alone ("move it to Friday") keeps the time of day.'
 )
 OVERLAP_RULE = (
     " If the new time overlaps an existing busy event (on any of the user's calendars), nothing is written "
