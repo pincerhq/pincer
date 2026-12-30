@@ -1055,7 +1055,17 @@ async def test_a_refused_tool_is_not_reported_as_a_step_that_ran(
         ("google__add_slide", "Failed to add slide: 403", False, False),
         ("generate_image", '{"error": "No active channel"}', False, False),
         ("generate_image", '{"status": "success", "error": null}', False, True),
+        ("email_send", "Email NOT sent: attachment not found", False, False),
+        ("google__send_email", "⛔ Email BLOCKED — disposable domain", False, False),
+        ("github__create_issue", "[RateLimited] Too many calls to github::create_issue — slow down", False, False),
+        ("google__remove_meet_member", "Permission denied. Only the organizer can remove members.", False, False),
+        ("google__add_meet_member", "Members API not found. This usually means:\nError: 404", False, False),
+        ("email_send", "The approval request timed out, so email_send was not run.", True, False),
         # Not certain that nothing happened
+        ("slack__post_message", "Error posting message: ", False, True),  # str(TimeoutError()) is empty
+        ("slack__post_message", "Error executing slack__post_message: TimeoutError: ", True, True),
+        ("slack__post_message", "Error executing slack__post_message: ReadTimeout: no answer", True, True),
+        ("google__create_event", "Error executing google__create_event: X: the event may or may not exist", True, True),
         ("email_send", "Error sending email: timed out", False, True),
         ("shell_exec", "Error: step 3 of 3 failed", False, True),
     ],

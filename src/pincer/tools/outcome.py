@@ -1,7 +1,8 @@
-"""Whether a tool's result says that nothing was done.
+"""Whether a tool call did something, read from its result.
 
 Many tools report a refusal or a failure as an ordinary result, for the model to read, so
-``ToolResult.is_error`` alone does not tell whether a call changed anything.
+``ToolResult.is_error`` alone does not tell whether a call changed anything. A failure does not always mean
+that nothing happened either: a request that timed out may have gone through.
 """
 
 from __future__ import annotations
@@ -14,22 +15,36 @@ from pincer.mcp.calendar_alias import NOT_CONNECTED
 
 #: Tools that run code of the model's choosing: an "Error" in their output may follow work already done
 _RUNS_CODE = frozenset({"shell_exec", "python_exec", "run_skill_script"})
-#: How such a result starts. `CONFLICT_MARKER` is the calendar overlap refusal, Google's and Microsoft 365's;
-#: "is not configured" is `ToolRegistry.execute` answering for a tool without its settings
-_NOTHING_DONE = re.compile(
+#: How the result of a refused or failed call starts. `CONFLICT_MARKER` is the calendar overlap refusal,
+#: Google's and Microsoft 365's; "is not configured" is `ToolRegistry.execute` answering for a tool without its
+#: settings; the bracketed ones are the MCP bridge's and exporter's
+_FAILED = re.compile(
     rf"\s*(?:Error\b|{re.escape(CONFLICT_MARKER)}|{re.escape(NOT_CONNECTED)}|\S+ is not configured: missing "
-    r"|(?:Failed to|Could not|Cannot|Invalid|Refusing to) )"
+    r"|(?:Failed to|Could not|Cannot|Invalid|Refusing to) |Permission denied\b|(?:The )?Members API "
+    r"|Email NOT sent\b|⛔ Email BLOCKED\b|\[(?:RateLimited|Denied|Not approved|Error)\])"
 )
+#: How the agent reports a call that raised, as opposed to one it never ran (not approved, say)
+_RAISED = "Error executing "
+_UNCERTAIN = re.compile(r"timed? ?out|may or may not", re.IGNORECASE)
 
 
-def says_nothing_done(tool_name: str, content: str) -> bool:
-    """True when the result reads as a refusal or a failure. When that is not certain (a timeout, output of
-    code that ran) the answer is False: a needless "check the result" costs less than doing a thing twice."""
+def did_something(tool_name: str, content: str, *, is_error: bool) -> bool:
+    """False when the result reads as a refusal or a failure. When it is not certain that nothing happened (a
+    timeout, a failure without a reason, output of code that ran) the answer is True: a needless "check the
+    result" costs less than doing a thing twice."""
+    if is_error:
+        return content.startswith(_RAISED) and _is_uncertain(content)
     if tool_name in _RUNS_CODE:
-        return False
-    if _NOTHING_DONE.match(content):
-        return "timed out" not in content.partition("\n")[0].lower()
-    return _is_error_object(content)
+        return True
+    if _FAILED.match(content) or _is_error_object(content):
+        return _is_uncertain(content)
+    return True
+
+
+def _is_uncertain(failure: str) -> bool:
+    """The failure's first line says so, or it names no reason: ``str(TimeoutError())`` is empty, which leaves
+    ``Error posting message:``."""
+    return failure.rstrip().endswith(":") or _UNCERTAIN.search(failure.partition("\n")[0]) is not None
 
 
 def _is_error_object(content: str) -> bool:

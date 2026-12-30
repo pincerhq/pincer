@@ -80,7 +80,7 @@ from pincer.tools.builtin.find_tools import POOL_CONTEXT_KEY as FIND_TOOLS_POOL_
 from pincer.tools.builtin.find_tools import TOOL_NAME as FIND_TOOLS
 from pincer.tools.builtin.find_tools import found_tools
 from pincer.tools.builtin.language_pref import TOOL_NAME as LANGUAGE_TOOL_NAME
-from pincer.tools.outcome import says_nothing_done
+from pincer.tools.outcome import did_something
 from pincer.tools.path_sandbox import SandboxDenied
 from pincer.utils.shield import shielded
 from pincer.voice.localtime import get_voice_timezone
@@ -699,12 +699,11 @@ def _refuse_truncated_output(response: LLMResponse, max_tokens: int) -> None:
 
 
 def _acted(tool_call: ToolCall, result: ToolResult) -> bool:
-    """Whether a tool call did something for the user: it succeeded and is not an internal lookup. A
-    refused or failed call did not, also when the tool said so in a plain result (`says_nothing_done`).
-    A dial counts by its SID alone (`_placed_call_sid`)."""
-    if result.is_error or tool_call.name in _INTERNAL_TOOLS | _DIALING_TOOLS:
+    """Whether a tool call did something for the user, or may have (see `did_something`). An internal lookup
+    did not; a dial counts by its SID alone (`_placed_call_sid`)."""
+    if tool_call.name in _INTERNAL_TOOLS | _DIALING_TOOLS:
         return False
-    return not says_nothing_done(tool_call.name, result.content)
+    return did_something(tool_call.name, result.content, is_error=result.is_error)
 
 
 @dataclass
