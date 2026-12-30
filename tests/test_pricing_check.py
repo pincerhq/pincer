@@ -693,12 +693,14 @@ def test_a_sampling_model_is_not_checked_when_the_runtime_would_never_sample(tmp
         "[mcp.server]\nenabled = true\nsampling = 1\n",  # not a table
         "[mcp.server]\nenabled = true\n[mcp.server.sampling]\nenabled = true\nmodel = 5\n",  # not a string
         '[mcp.server]\nenabled = true\n[mcp.server.sampling]\nenabled = true\nbudget_per_day = "x"\n',  # ValueError
+        "[mcp.server]\nenabled = true\n[mcp.server.sampling]\nenabled = true\nmax_tokens = inf\n",  # OverflowError
     ],
     ids=[
         "server-not-a-table",
         "sampling-not-a-table",
         "model-not-a-string",
         "budget-not-a-number",
+        "max-tokens-infinite",
     ],
 )
 def test_a_malformed_mcp_section_does_not_crash_the_check(tmp_path: Path, toml: str) -> None:
@@ -841,7 +843,9 @@ def test_an_agent_that_connects_to_no_mcp_server_never_samples(tmp_path: Path) -
     assert _first_line(pricing_problems(_settings(), served, connects_mcp=False)) == _SAMPLING_UNPRICED
 
 
-@pytest.mark.parametrize("bad", ['sampling = "true"\n', "env = 5\n", 'timeout = "x"\n', 'transport = "x"\n'])
+@pytest.mark.parametrize(
+    "bad", ['sampling = "true"\n', "env = 5\n", 'timeout = "x"\n', "timeout = inf\n", 'transport = "x"\n']
+)
 def test_a_server_the_runtime_refuses_gives_no_sampling_model(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, bad: str
 ) -> None:
@@ -849,7 +853,7 @@ def test_a_server_the_runtime_refuses_gives_no_sampling_model(
     from pincer.mcp.config import load_mcp_config
 
     config = _with_sampling(_priced(tmp_path, "claude-a"), _AGENT_SAMPLING + bad)
-    with pytest.raises((ValueError, AttributeError)):
+    with pytest.raises((ValueError, AttributeError, OverflowError)):
         load_mcp_config(config)
     assert pricing_problems(_settings(), config) is None
     assert "the price check skips the MCP sampling model" in caplog.text

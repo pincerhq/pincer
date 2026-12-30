@@ -617,7 +617,7 @@ def sampling_use(config_dir: Path | None = None) -> SamplingUse | None:
         return None
     try:
         sampling = _parse_sampling(samp_raw)
-    except (ValueError, TypeError) as e:  # float()/int() of budget_per_day, max_tokens
+    except (ValueError, TypeError, OverflowError) as e:  # float()/int() of budget_per_day, max_tokens
         _log_no_sampling_model(base_dir, e)
         return None
     if not isinstance(sampling.model, str):
@@ -630,7 +630,8 @@ def sampling_use(config_dir: Path | None = None) -> SamplingUse | None:
         return None
     try:
         servers = [_parse_server_from_toml(s) for s in mcp_raw.get("servers", [])]
-    except (ValueError, TypeError, AttributeError) as e:  # AttributeError: env or headers not a table
+    # AttributeError: env or headers not a table; OverflowError: int() of an infinite number
+    except (ValueError, TypeError, AttributeError, OverflowError) as e:
         _log_no_sampling_model(base_dir, e)
         return None
     use = SamplingUse(
