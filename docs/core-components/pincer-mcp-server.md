@@ -386,8 +386,8 @@ default     = "deny"      # catch-all default
 ### Sampling (LLM access for connected servers)
 
 In MCP, sampling is a request from a server to its client: an MCP server asks the
-client's LLM to complete something. `pincer mcp serve` answers these requests from
-the servers it connects to (`[[mcp.servers]]`). The section lives under
+client's LLM to complete something. `pincer run` and `pincer mcp serve` answer these
+requests from the servers they connect to (`[[mcp.servers]]`). The section lives under
 `[mcp.server]` for historical reasons, but it has nothing to do with the exported
 server: clients of Pincer's own server can't sample through it.
 
@@ -404,22 +404,36 @@ name     = "trusted_server"
 sampling = true          # only servers that opt in can sample (default false)
 ```
 
-Requires `PINCER_ANTHROPIC_API_KEY`, and a `[pricing]` entry for `model`.
+Which LLM answers depends on the command:
+
+- `pincer run` uses the agent's default provider, with its failover providers. On a
+  provider other than `anthropic`, leaving out `model` uses that provider's own default
+  model. So does a `claude-*` `model` on a provider that speaks the OpenAI API.
+- `pincer mcp serve` calls the Anthropic API and requires `PINCER_ANTHROPIC_API_KEY`.
+
+The model that is sent needs a `[pricing]` entry, unless its provider is free (a
+compatible endpoint with no API key). `pincer run` refuses to start without one when a
+server has opted in.
+
 Disabled by default, and off for every server until its `[[mcp.servers]]` entry sets
 `sampling = true` (or `PINCER_MCP_SERVER_<n>_SAMPLING=true`): a server that samples
 chooses the prompts that reach the model and spends Pincer's LLM key and budget, so
 enable it only for servers you trust. There is no per-request confirmation.
 
 - Pincer advertises sampling only when it is enabled and has an LLM to answer
-  with. `pincer run` and the embedded shell have no sampling LLM yet (#350), so
-  servers connected there can't sample; enabling it logs a warning.
-- `model` always answers: a server's model preferences don't override it.
+  with; otherwise enabling it logs a warning.
+- A server's model preferences don't override `model`.
 - `budget_per_day` counts each call's priced cost, input and output tokens alike.
   Requests are answered one at a time, so concurrent ones can't spend past it.
+  Each Pincer process counts it separately, from zero at startup. Sampling also counts
+  against `PINCER_DAILY_BUDGET_USD`, which all processes share.
 - A refused request (sampling off, daily budget, unsupported content such as audio,
   tools or stop sequences) comes back to the server as an MCP error, never as model text.
   When the LLM call itself fails, the server gets `[Sampling error: the request failed]`;
   the error is only logged.
+- A model that can't turn reasoning off can use up a small `max_tokens` before it writes
+  anything. The server then gets an error saying so, not an empty reply.
+- A request the server drops while the LLM is answering still counts against both budgets.
 
 ---
 

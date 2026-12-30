@@ -58,7 +58,7 @@ def _patch_chat(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cost_usd: float
 
     monkeypatch.setattr("pincer.config.get_settings", lambda: mock_settings)
     # A MagicMock names no real model to price; the price check has its own tests (test_pricing_entry_points)
-    monkeypatch.setattr("pincer.cli.chat.refuse_unpriced_models", lambda settings: None)
+    monkeypatch.setattr("pincer.cli.chat.refuse_unpriced_models", lambda settings, **_: None)
     monkeypatch.setattr("pincer.core.session.SessionManager", MagicMock(return_value=mock_session))
     monkeypatch.setattr("pincer.llm.cost_tracker.CostTracker", MagicMock(return_value=mock_cost))
     monkeypatch.setattr("pincer.llm.router.LLMRouter", MagicMock(return_value=mock_router))

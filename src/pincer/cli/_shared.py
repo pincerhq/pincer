@@ -115,14 +115,15 @@ def _create_memory_backend(settings: Settings):  # type: ignore[return]
     return SqlMemoryBackend(settings.db_path)
 
 
-def refuse_unpriced_models(settings: Settings) -> None:
+def refuse_unpriced_models(settings: Settings, *, connects_mcp: bool = True) -> None:
     """Stop when a model Pincer will call has no valid `[pricing]` entry (issue #357):
-    a cost it shows is never a guess. `pincer run` calls it before `-d` forks, so the refusal reaches the terminal."""
+    a cost it shows is never a guess. `pincer run` calls it before `-d` forks, so the refusal reaches the terminal.
+    A command that connects to no MCP server passes `connects_mcp=False`: it never samples."""
     import typer
 
     from pincer.llm.pricing_check import pricing_problems
 
-    problems = pricing_problems(settings)
+    problems = pricing_problems(settings, connects_mcp=connects_mcp)
     if problems is None:
         return
     from rich.text import Text

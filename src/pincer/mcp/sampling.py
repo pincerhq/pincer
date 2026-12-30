@@ -38,9 +38,11 @@ if TYPE_CHECKING:
     from mcp.client.session import ClientRequestContext
     from mcp.types import CreateMessageRequestParams, CreateMessageResult, ErrorData
 
+    from pincer.config import Settings
     from pincer.config.pricing import PriceTable
     from pincer.llm.base import BaseLLMProvider
-    from pincer.llm.cost_tracker import CostTracker
+    from pincer.llm.cost_tracker import CostTracker, MeteredLLM
+    from pincer.mcp.config import MCPConfig, MCPSamplingConfig
 
 logger = logging.getLogger("pincer.mcp.sampling")
 
@@ -54,6 +56,10 @@ SAMPLING_MODEL_UNPRICED = (
     "[Sampling: no [pricing] entry for the sampling model {model!r} in pincer.toml / pincer.local.toml, "
     "request not sent]"
 )
+# A reasoning model that can't switch reasoning off can spend the whole limit on it
+SAMPLING_NO_TEXT = "[Sampling error: max_tokens ({tokens}) was used up before any text was written]"
+# How long shutdown waits for requests already sent, so that their cost is recorded
+_DRAIN_SECONDS = 5.0
 
 
 class SamplingRefusedError(Exception):
@@ -72,8 +78,14 @@ class SamplingFailedError(SamplingRefusedError):
 # fragments, and the server is a third party, so the details stay in Pincer's log
 SAMPLING_FAILED = "[Sampling error: the request failed]"
 
-# The LLM API's stop reasons as MCP names them; one MCP has no name for passes through as is
-_MCP_STOP_REASONS = {"end_turn": "endTurn", "max_tokens": "maxTokens", "stop_sequence": "stopSequence"}
+# The LLM APIs' stop reasons (Anthropic's, and OpenAI's "stop") as MCP names them; one MCP has no
+# name for passes through as is
+_MCP_STOP_REASONS = {
+    "end_turn": "endTurn",
+    "max_tokens": "maxTokens",
+    "stop_sequence": "stopSequence",
+    "stop": "endTurn",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +114,7 @@ class LLMBackend(ABC):
     """
     Abstract interface for an LLM that can process sampling requests.
 
-    Implementors: AgentLLMBackend (embedded mode) and StandaloneLLMBackend.
+    Implementors: AgentLLMBackend (inside the agent) and StandaloneLLMBackend (`pincer mcp serve`).
     """
 
     @abstractmethod
@@ -134,16 +146,96 @@ class LLMBackend(ABC):
         return None
 
 
+def agent_sampling_model(settings: Settings, model: str) -> str:
+    """The model the agent's default provider is asked for when it samples.
+
+    Args:
+        settings: The agent's settings.
+        model:    The model asked for; "" when `[mcp.server.sampling]` names none.
+
+    Returns:
+        `model`, or the provider's own default model where `model` can't be sent: a `claude-*` id on
+        an OpenAI-wire provider, as for the summarizer, or no model on any provider but `anthropic`
+        (a compatible endpoint may serve no Claude model). On `anthropic`, no model means
+        `DEFAULT_SAMPLING_MODEL`.
+    """
+    from pincer.llm.router import provider_default_model, wire_safe_model
+    from pincer.mcp.config import DEFAULT_SAMPLING_MODEL
+
+    name = settings.default_provider
+    if not model and name == SAMPLING_PROVIDER:
+        return DEFAULT_SAMPLING_MODEL
+    return wire_safe_model(settings, name, model) or provider_default_model(settings, name)
+
+
+def _instead_of_unpriced(model: str, default: str) -> str:
+    """`default`, sent because `model` has no price."""
+    logger.info("MCP sampling: no [pricing] entry for the requested model %r; using %r", model, default)
+    return default
+
+
+async def _pinned_reply(
+    llm: MeteredLLM,
+    messages: list[dict[str, Any]],
+    model: str,
+    max_tokens: int,
+    system: str | None,
+) -> SamplingReply:
+    """One sampling request, with the pinned effort and thinking of Pincer's internal calls."""
+    response = await llm.complete(
+        _to_llm_messages(messages),
+        model=model,
+        max_tokens=max_tokens,
+        system=system,
+        reasoning_effort=STRUCTURED_CALL_EFFORT,
+        thinking=STRUCTURED_CALL_THINKING,
+        pinned=True,
+    )
+    return SamplingReply(
+        text=response.content,
+        # The model the API reports (a dated snapshot of an alias), else the one sent
+        model=response.model or response.request_model or model,
+        stop_reason=_MCP_STOP_REASONS.get(response.stop_reason, response.stop_reason) or None,
+        # None for an unpriced failover: billed already, so the handler estimates it instead of losing it
+        cost_usd=llm.cost_of(response),
+    )
+
+
 class AgentLLMBackend(LLMBackend):
     """
-    LLM backend backed by the running Pincer agent's LLM router.
+    LLM backend that uses the running agent's LLM router (`pincer run`, the embedded shell).
 
-    Used in embedded mode to route sampling requests through the same
-    LLM provider that the agent uses (inherits API key, rate limits, etc.).
+    Requests go to the default provider, with the agent's failover. Each one passes the daily
+    budget check first and is recorded in the agent's cost log after (`MeteredLLM`); like the
+    agent's other internal calls it pins its own effort and thinking, not the operator's.
+
+    Args:
+        llm:      The agent's LLM; the agent owns it and closes it.
+        costs:    The agent's initialized cost tracker, with its price table; the agent owns it and closes it.
+        settings: The settings the router was built from.
+        model:    The configured sampling model; "" when none is set (see `agent_sampling_model`).
     """
 
-    def __init__(self, llm_router: Any) -> None:
-        self._router = llm_router
+    def __init__(self, llm: BaseLLMProvider, costs: CostTracker, settings: Settings, model: str) -> None:
+        from pincer.llm.cost_tracker import MeteredLLM
+
+        self._llm = MeteredLLM(llm, costs, settings.default_provider)
+        self._settings = settings
+        self._prices = costs.prices
+        self.default_model = agent_sampling_model(settings, model)
+
+    def can_price(self, model: str) -> bool:
+        """Whether the default provider's calls to a model can be counted against the budgets.
+
+        Args:
+            model: The model name that would be sent.
+
+        Returns:
+            True when the model has a `[pricing]` entry, or the default provider is free.
+        """
+        from pincer.llm.router import is_free_provider
+
+        return model in self._prices or is_free_provider(self._settings, self._settings.default_provider)
 
     async def complete(
         self,
@@ -152,15 +244,10 @@ class AgentLLMBackend(LLMBackend):
         max_tokens: int = 1024,
         system: str | None = None,
     ) -> SamplingReply:
-        if system:
-            messages = [{"role": MessageRole.SYSTEM.value, "content": system}, *messages]
-        try:
-            result: Any = await self._router.complete(messages, model=model, max_tokens=max_tokens)
-            return SamplingReply(text=str(result), model=model or "")
-        except AttributeError:
-            # Fallback: try chat() / generate() depending on router interface
-            response = await self._router.chat(messages)
-            return SamplingReply(text=response if isinstance(response, str) else str(response), model=model or "")
+        sent = agent_sampling_model(self._settings, model) if model else self.default_model
+        if not self.can_price(sent):
+            sent = _instead_of_unpriced(sent, self.default_model)
+        return await _pinned_reply(self._llm, messages, sent, max_tokens, system)
 
 
 class StandaloneLLMBackend(LLMBackend):
@@ -209,24 +296,8 @@ class StandaloneLLMBackend(LLMBackend):
     ) -> SamplingReply:
         sent = model or self._default_model
         if sent not in self._prices:
-            logger.info(
-                "MCP sampling: no [pricing] entry for the requested model %r; using %r", sent, self._default_model
-            )
-            sent = self._default_model
-        response = await self._llm.complete(
-            _to_llm_messages(messages),
-            model=sent,
-            max_tokens=max_tokens,
-            system=system,
-            reasoning_effort=STRUCTURED_CALL_EFFORT,
-            thinking=STRUCTURED_CALL_THINKING,
-            pinned=True,
-        )
-        stop = _MCP_STOP_REASONS.get(response.stop_reason, response.stop_reason) or None
-        # Priced as the cost log prices it: under the model sent, for the provider that served it
-        cost = self._prices.cost(response.provider or SAMPLING_PROVIDER, sent, response.usage)
-        # The model the API reports (a dated snapshot of an alias), else the one sent
-        return SamplingReply(text=response.content, model=response.model or sent, stop_reason=stop, cost_usd=cost)
+            sent = _instead_of_unpriced(sent, self._default_model)
+        return await _pinned_reply(self._llm, messages, sent, max_tokens, system)
 
 
 class MeteringUnavailableBackend(LLMBackend):
@@ -351,6 +422,7 @@ class SamplingHandler:
         # Check, call and charge run one request at a time: concurrent requests that all passed the
         # check before any was charged would spend past the daily budget
         self._lock = asyncio.Lock()
+        self._sent: set[asyncio.Task[SamplingReply]] = set()  # each holds the lock until it is charged
 
     @property
     def answers(self) -> bool:
@@ -380,8 +452,8 @@ class SamplingHandler:
         Raises:
             SamplingRefusedError: sampling is disabled, has no backend, or the budget is spent
                 or can't be checked; nothing was sent. `reply` says why.
-            SamplingFailedError: the backend failed on the request. `reply` is a fixed message;
-                the error itself is only logged.
+            SamplingFailedError: the backend failed on the request (`reply` is a fixed message; the
+                error itself is only logged), or the reply hit the token limit with no text.
         """
         if not self.enabled:
             raise SamplingRefusedError("[Sampling disabled — set mcp.server.sampling.enabled = true to enable]")
@@ -389,8 +461,34 @@ class SamplingHandler:
         if self._backend is None:
             raise SamplingRefusedError("[Sampling: no LLM backend configured]")
 
-        async with self._lock:
-            return await self._sample_within_budget(self._backend, messages, model, max_tokens, system)
+        # A server can drop its request (or its tool call times out) while the LLM answers, which cancels
+        # this coroutine. The provider bills the call all the same, so it runs on and is charged.
+        await self._lock.acquire()
+        task = asyncio.create_task(self._sample_within_budget(self._backend, messages, model, max_tokens, system))
+        self._sent.add(task)
+        task.add_done_callback(self._finished)
+        return await asyncio.shield(task)
+
+    def _finished(self, task: asyncio.Task[SamplingReply]) -> None:
+        self._sent.discard(task)
+        self._lock.release()
+        if not task.cancelled():
+            task.exception()  # logged already; read here so asyncio doesn't report it when nobody waits
+
+    async def drain(self, timeout: float = _DRAIN_SECONDS) -> None:
+        """Let requests already sent finish and be charged, before the LLM and the cost log close.
+
+        Args:
+            timeout: Seconds to wait; a request still running then is cancelled and not charged.
+        """
+        if not self._sent:
+            return
+        _, running = await asyncio.wait(self._sent, timeout=timeout)
+        if running:
+            logger.warning("MCP sampling: a request was still running at shutdown; its cost is not recorded")
+            for task in running:
+                task.cancel()
+            await asyncio.wait(running)
 
     async def _sample_within_budget(
         self,
@@ -429,6 +527,8 @@ class SamplingHandler:
         cost = reply.cost_usd if reply.cost_usd is not None else self._estimate(messages, system, reply.text)
         self._budget.record(cost)
         logger.debug("Sampling: $%.5f (remaining budget: $%.4f)", cost, self._budget.remaining())
+        if not reply.text and reply.stop_reason == "maxTokens":
+            raise SamplingFailedError(SAMPLING_NO_TEXT.format(tokens=tokens))
         return reply
 
     def _estimate(self, messages: list[dict[str, Any]], system: str | None, reply: str) -> float:
@@ -493,3 +593,103 @@ class SamplingHandler:
     def is_exhausted(self) -> bool:
         """True if the daily budget is spent."""
         return self._budget.exhausted
+
+
+# ── Wiring ─────────────────────────────────────────────────────────────────────
+
+
+def enabled_sampling(config: MCPConfig) -> MCPSamplingConfig | None:
+    """The `[mcp.server.sampling]` settings, when sampling is on.
+
+    Args:
+        config: The MCP configuration.
+
+    Returns:
+        The settings, or None when sampling is off or not configured.
+    """
+    sampling = getattr(getattr(config, "server", None), "sampling", None)
+    return sampling if sampling is not None and sampling.enabled else None
+
+
+def refuse_unpriced(model: str) -> MeteringUnavailableBackend:
+    """Stand in for a backend whose model has no price, logging that once.
+
+    Args:
+        model: The sampling model with no `[pricing]` entry.
+
+    Returns:
+        A backend that refuses every request, naming the model.
+    """
+    logger.error(
+        "MCP sampling: no [pricing] entry for the sampling model %r; every sampling request will be refused", model
+    )
+    return MeteringUnavailableBackend(SAMPLING_MODEL_UNPRICED.format(model=model))
+
+
+def build_agent_backend(
+    config: MCPConfig, llm: BaseLLMProvider, costs: CostTracker, settings: Settings
+) -> LLMBackend | None:
+    """Build the sampling backend that uses the running agent's LLM.
+
+    Args:
+        config:   The MCP configuration.
+        llm:      The agent's LLM.
+        costs:    The agent's initialized cost tracker.
+        settings: The agent's settings.
+
+    Returns:
+        The backend; None when sampling is off or no server opted in; one that refuses every
+        request when the model it would use has no price.
+    """
+    sampling = enabled_sampling(config)
+    if sampling is None or not any(s.can_sample for s in config.servers):
+        return None
+    backend = AgentLLMBackend(llm, costs, settings, str(sampling.model))
+    if not backend.can_price(backend.default_model):
+        return refuse_unpriced(backend.default_model)
+    return backend
+
+
+def build_sampling_handler(config: MCPConfig, backend: LLMBackend | None) -> SamplingHandler:
+    """Build the handler `[mcp.server.sampling]` describes.
+
+    Args:
+        config:  The MCP configuration.
+        backend: What answers the requests; None when there is no LLM to answer with.
+
+    Returns:
+        The handler, disabled when sampling is off.
+    """
+    sampling = enabled_sampling(config)
+    if sampling is None:
+        return SamplingHandler(enabled=False)
+    return SamplingHandler(
+        llm_backend=backend,
+        enabled=True,
+        budget_per_day=sampling.budget_per_day,
+        max_tokens=sampling.max_tokens,
+        default_model=sampling.model or None,
+    )
+
+
+def client_sampling_handler(config: MCPConfig, handler: SamplingHandler) -> SamplingHandler | None:
+    """Decide what the client manager answers sampling requests with, warning when sampling is
+    enabled but no server will get an answer.
+
+    Args:
+        config:  The MCP configuration.
+        handler: The handler built from it.
+
+    Returns:
+        `handler`, or None when no server opted in or it can't answer, so that the capability
+        isn't advertised.
+    """
+    if not handler.enabled:
+        return None
+    if not any(s.can_sample for s in config.servers):
+        logger.warning("MCP sampling is enabled but no [[mcp.servers]] entry sets sampling = true")
+        return None
+    if not handler.answers:
+        logger.warning("MCP sampling is enabled but has no LLM backend here; connected servers can't sample")
+        return None
+    return handler

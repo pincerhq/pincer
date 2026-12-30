@@ -55,9 +55,9 @@ _DOTENV_CANDIDATES = (".env", "../.env")
 # How the MCP env switches read a value (case-insensitive); anything else is neither
 _ENV_TRUE = ("true", "1", "yes")
 _ENV_FALSE = ("false", "0", "no")
-# The env switches that decide whether the standalone MCP server samples
+# The env switches that decide whether Pincer samples, besides the PINCER_MCP_SERVER_<n>_* servers
 _SAMPLING_SWITCHES = ("PINCER_MCP_ENABLED", "PINCER_MCP_SERVER_EXPORT_ENABLED")
-# What the standalone server samples with when [mcp.server.sampling] names no model
+# What Anthropic samples with when [mcp.server.sampling] names no model
 DEFAULT_SAMPLING_MODEL = "claude-sonnet-5-5"
 # The tools exposed to MCP clients when ``expose_tools`` is not set: conservative, read-only plus
 # skills. Calendar is today's events only (owner ruling, #297): full list/search is opt-in.
@@ -176,6 +176,11 @@ class MCPServerConfig:
                 f"MCP server '{self.name}': sampling must be true or false (unquoted), got {self.sampling!r}"
             )
 
+    @property
+    def can_sample(self) -> bool:
+        """Whether this server gets its sampling requests answered, once sampling is enabled."""
+        return self.enabled and self.sampling
+
 
 @dataclass(frozen=True)
 class MCPApprovalPolicyConfig:
@@ -202,7 +207,7 @@ class MCPSamplingConfig:
     """Sampling configuration — allows MCP server to handle LLM inference requests."""
 
     enabled: bool = False
-    model: str = DEFAULT_SAMPLING_MODEL
+    model: str = ""  # "" when none is set: whoever samples picks its default
     budget_per_day: float = 5.00
     max_tokens: int = 1024
 
@@ -492,7 +497,7 @@ def _parse_sampling(samp_raw: dict[str, Any]) -> MCPSamplingConfig:
     """Parse a raw [mcp.server.sampling] table."""
     return MCPSamplingConfig(
         enabled=samp_raw.get("enabled", False),
-        model=samp_raw.get("model", DEFAULT_SAMPLING_MODEL),
+        model=samp_raw.get("model", ""),
         budget_per_day=float(samp_raw.get("budget_per_day", 5.00)),
         max_tokens=int(samp_raw.get("max_tokens", 1024)),
     )
@@ -513,8 +518,9 @@ def _export_enabled(toml_enabled: bool, env: Mapping[str, str] | None = None) ->
     return value in _ENV_TRUE if value else toml_enabled
 
 
-def _sampling_switches() -> dict[str, str]:
-    """The sampling env switches as `load_mcp_config` sees them once it has loaded .env.
+def _sampling_env() -> tuple[dict[str, str], list[MCPServerConfig]]:
+    """The sampling env switches and the env-defined servers, as `load_mcp_config` sees them once it
+    has loaded .env.
 
     Runs the runtime's own loader, so `PYTHON_DOTENV_DISABLED`, `${VAR}` interpolation and the
     order of the candidate files behave exactly as there, then takes back what it added: it
@@ -523,7 +529,7 @@ def _sampling_switches() -> dict[str, str]:
     before = set(os.environ)
     try:
         _load_dotenv_into_environ()
-        return {key: os.environ[key] for key in _SAMPLING_SWITCHES if key in os.environ}
+        return {key: os.environ[key] for key in _SAMPLING_SWITCHES if key in os.environ}, _load_env_servers()
     finally:
         for key in set(os.environ) - before:
             del os.environ[key]
@@ -560,20 +566,39 @@ def _sections_mergeable(base: dict[str, Any], local: dict[str, Any]) -> bool:
     return not (isinstance(local.get("server"), dict) and not isinstance(base.get("server", {}), dict))
 
 
-def sampling_model(config_dir: Path | None = None) -> str | None:
-    """The model the standalone MCP server would sample with, per pincer.toml with
-    pincer.local.toml merged on top (as `load_mcp_config` merges them) in `config_dir`
-    (default: cwd) and the MCP env switches; None when it would never sample.
+@dataclass(frozen=True)
+class SamplingUse:
+    """Who samples, by the MCP config, and with which model."""
 
-    It samples only when MCP is on (`[mcp] enabled`, default on, and `PINCER_MCP_ENABLED` not
-    false), the server is on (`PINCER_MCP_SERVER_EXPORT_ENABLED` when set, else `[mcp.server]
-    enabled`, default off; `pincer mcp serve` exits without it) and `[mcp.server.sampling]
-    enabled` (default off) is set, all with the runtime's precedence and truthiness. The two
-    switches are read from os.environ, then from .env as `load_mcp_config` would load it, without
-    copying .env into os.environ.
+    model: str  # as configured; "" when none is set
+    standalone: bool  # `pincer mcp serve` samples
+    agent: bool  # `pincer run` samples
+
+
+def _merge_env_servers(toml: list[MCPServerConfig], env: list[MCPServerConfig]) -> list[MCPServerConfig]:
+    """The toml servers with the env ones added; an env server replaces the toml one of its name."""
+    return list(({s.name: s for s in toml} | {s.name: s for s in env}).values())
+
+
+def sampling_use(config_dir: Path | None = None) -> SamplingUse | None:
+    """Who would sample, and with which model, per pincer.toml with pincer.local.toml merged on
+    top (as `load_mcp_config` merges them) and the MCP env variables.
+
+    Both need MCP on (`[mcp] enabled`, default on, and `PINCER_MCP_ENABLED` not false) and
+    `[mcp.server.sampling] enabled` (default off). `pincer mcp serve` also needs the server on
+    (`PINCER_MCP_SERVER_EXPORT_ENABLED` when set, else `[mcp.server] enabled`, default off; it
+    exits without it). `pincer run` needs an enabled server that sets `sampling`. Precedence and
+    truthiness are the runtime's. The env is read from os.environ, then from .env as
+    `load_mcp_config` would load it, without copying .env into os.environ.
 
     For the startup price check: a config it can't read, parse or make sense of is logged and
     gives None (the MCP config's own load refuses it), so the check never crashes over it.
+
+    Args:
+        config_dir: Where the toml files are (default: cwd).
+
+    Returns:
+        Who samples; None when nobody does.
     """
     base_dir = config_dir or Path.cwd()
     try:
@@ -592,18 +617,29 @@ def sampling_model(config_dir: Path | None = None) -> str | None:
         return None
     try:
         sampling = _parse_sampling(samp_raw)
-    except (ValueError, TypeError) as e:  # float()/int() of budget_per_day, max_tokens
+    except (ValueError, TypeError, OverflowError) as e:  # float()/int() of budget_per_day, max_tokens
         _log_no_sampling_model(base_dir, e)
         return None
     if not isinstance(sampling.model, str):
         _log_no_sampling_model(base_dir, "[mcp.server.sampling] model is not a string")
         return None
-    switches = _sampling_switches()
+    switches, env_servers = _sampling_env()
     if _env_disables_mcp(switches) or not mcp_raw.get("enabled", True):
         return None
-    if not (_export_enabled(server.get("enabled", False), switches) and sampling.enabled):
+    if not sampling.enabled:
         return None
-    return sampling.model
+    try:
+        servers = [_parse_server_from_toml(s) for s in mcp_raw.get("servers", [])]
+    # AttributeError: env or headers not a table; OverflowError: int() of an infinite number
+    except (ValueError, TypeError, AttributeError, OverflowError) as e:
+        _log_no_sampling_model(base_dir, e)
+        return None
+    use = SamplingUse(
+        sampling.model,
+        standalone=bool(_export_enabled(server.get("enabled", False), switches)),
+        agent=any(s.can_sample for s in _merge_env_servers(servers, env_servers)),
+    )
+    return use if use.standalone or use.agent else None
 
 
 def _log_no_sampling_model(base_dir: Path, why: object) -> None:
@@ -746,11 +782,7 @@ def load_mcp_config(config_dir: Path | None = None, pincer_vars: dict[str, str] 
     toml_servers = toml_cfg.servers if toml_cfg else []
     env_servers = _load_env_servers(pincer_vars)
 
-    # Env servers override TOML servers with the same name
-    toml_by_name = {s.name: s for s in toml_servers}
-    for env_srv in env_servers:
-        toml_by_name[env_srv.name] = env_srv
-    merged_servers = list(toml_by_name.values())
+    merged_servers = _merge_env_servers(toml_servers, env_servers)
 
     max_servers = int(os.environ.get("PINCER_MCP_MAX_SERVERS", toml_cfg.max_servers if toml_cfg else 10))
     tool_prefix_env = os.environ.get("PINCER_MCP_TOOL_PREFIX", "")

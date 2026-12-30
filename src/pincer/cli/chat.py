@@ -26,7 +26,7 @@ async def _chat_loop() -> None:
     except Exception as e:
         console.print(f"[red]Configuration error:[/red] {e}")
         return
-    refuse_unpriced_models(settings)
+    refuse_unpriced_models(settings, connects_mcp=False)
 
     _setup_logging("WARNING")
 
