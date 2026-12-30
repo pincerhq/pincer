@@ -164,6 +164,52 @@ def test_the_standalone_api_starts_when_every_model_is_priced(
     assert builds == [1]
 
 
+def _unpriced_agent_sampling(path: Path) -> None:
+    """Every model is priced but the one a connected MCP server would sample with."""
+    _price(path, "claude-a")
+    with (path / "pincer.toml").open("a", encoding="utf-8") as f:
+        f.write(
+            '[mcp.server.sampling]\nenabled = true\nmodel = "claude-s"\n'
+            '[[mcp.servers]]\nname = "x"\ncommand = "x"\nsampling = true\n'
+        )
+
+
+@pytest.mark.parametrize(("command", "starts"), [("run", False), ("chat", True)])
+def test_only_an_agent_with_mcp_clients_needs_a_price_for_their_sampling_model(
+    pricing_dir: Path, monkeypatch: pytest.MonkeyPatch, command: str, starts: bool
+) -> None:
+    """`pincer chat` connects to no MCP server, so it never calls that model (PR #532 review)."""
+    started: list[str] = []
+
+    def stop_here(*_: Any) -> None:
+        started.append(command)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(f"pincer.cli.{command}._setup_logging", stop_here)
+    _unpriced_agent_sampling(pricing_dir)
+
+    result = runner.invoke(app, [command], terminal_width=400)
+
+    assert bool(started) is starts, result.output
+    assert ("claude-s: sampling on anthropic" in result.output) is not starts
+
+
+def test_the_standalone_api_starts_without_a_price_for_the_agents_sampling_model(
+    pricing_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Its agent connects to no MCP server either."""
+    from fastapi.testclient import TestClient
+
+    _unpriced_agent_sampling(pricing_dir)
+    app, builds = _standalone_app(monkeypatch, tmp_path)
+    monkeypatch.chdir(pricing_dir)  # where the MCP config is read from
+
+    with TestClient(app):
+        pass
+
+    assert builds == [1]
+
+
 async def test_the_api_agent_prices_calls_from_the_pricing_config(
     pricing_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

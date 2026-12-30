@@ -110,7 +110,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # model it will call has no price (issue #357).
         from pincer.llm.pricing_check import pricing_problems
 
-        problems = pricing_problems(get_settings_relaxed())
+        # This agent connects to no MCP server, so it never samples
+        problems = pricing_problems(get_settings_relaxed(), connects_mcp=False)
         if problems is not None:
             raise RuntimeError(problems)
         try:

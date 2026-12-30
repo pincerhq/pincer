@@ -176,6 +176,11 @@ class MCPServerConfig:
                 f"MCP server '{self.name}': sampling must be true or false (unquoted), got {self.sampling!r}"
             )
 
+    @property
+    def can_sample(self) -> bool:
+        """Whether this server gets its sampling requests answered, once sampling is enabled."""
+        return self.enabled and self.sampling
+
 
 @dataclass(frozen=True)
 class MCPApprovalPolicyConfig:
@@ -570,12 +575,9 @@ class SamplingUse:
     agent: bool  # `pincer run` samples
 
 
-def _opted_in(raw_servers: list[dict[str, Any]], env_servers: list[MCPServerConfig]) -> bool:
-    """Whether an enabled server sets `sampling`; an env server replaces the toml one of its name."""
-    env_names = {s.name for s in env_servers}
-    return any(s.enabled and s.sampling for s in env_servers) or any(
-        s.get("enabled", True) and s.get("sampling") is True for s in raw_servers if s["name"] not in env_names
-    )
+def _merge_env_servers(toml: list[MCPServerConfig], env: list[MCPServerConfig]) -> list[MCPServerConfig]:
+    """The toml servers with the env ones added; an env server replaces the toml one of its name."""
+    return list(({s.name: s for s in toml} | {s.name: s for s in env}).values())
 
 
 def sampling_use(config_dir: Path | None = None) -> SamplingUse | None:
@@ -626,10 +628,15 @@ def sampling_use(config_dir: Path | None = None) -> SamplingUse | None:
         return None
     if not sampling.enabled:
         return None
+    try:
+        servers = [_parse_server_from_toml(s) for s in mcp_raw.get("servers", [])]
+    except (ValueError, TypeError, AttributeError) as e:  # AttributeError: env or headers not a table
+        _log_no_sampling_model(base_dir, e)
+        return None
     use = SamplingUse(
         sampling.model,
         standalone=bool(_export_enabled(server.get("enabled", False), switches)),
-        agent=_opted_in(mcp_raw.get("servers", []), env_servers),
+        agent=any(s.can_sample for s in _merge_env_servers(servers, env_servers)),
     )
     return use if use.standalone or use.agent else None
 
@@ -774,11 +781,7 @@ def load_mcp_config(config_dir: Path | None = None, pincer_vars: dict[str, str] 
     toml_servers = toml_cfg.servers if toml_cfg else []
     env_servers = _load_env_servers(pincer_vars)
 
-    # Env servers override TOML servers with the same name
-    toml_by_name = {s.name: s for s in toml_servers}
-    for env_srv in env_servers:
-        toml_by_name[env_srv.name] = env_srv
-    merged_servers = list(toml_by_name.values())
+    merged_servers = _merge_env_servers(toml_servers, env_servers)
 
     max_servers = int(os.environ.get("PINCER_MCP_MAX_SERVERS", toml_cfg.max_servers if toml_cfg else 10))
     tool_prefix_env = os.environ.get("PINCER_MCP_TOOL_PREFIX", "")

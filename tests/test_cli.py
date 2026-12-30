@@ -14,7 +14,7 @@ def _no_price_check(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests run `run` / `chat` on MagicMock settings, which name no real model to price;
     the price check has its own tests (test_pricing_entry_points)."""
     monkeypatch.setattr("pincer.cli.run.refuse_unpriced_models", lambda settings: None)
-    monkeypatch.setattr("pincer.cli.chat.refuse_unpriced_models", lambda settings: None)
+    monkeypatch.setattr("pincer.cli.chat.refuse_unpriced_models", lambda settings, **_: None)
 
 
 runner = CliRunner()

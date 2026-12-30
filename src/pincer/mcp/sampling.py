@@ -35,15 +35,13 @@ from pincer.exceptions import BudgetCheckFailedError, DailyBudgetReachedError
 from pincer.llm.base import ImageContent, LLMMessage, MessageRole
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from mcp.client.session import ClientRequestContext
     from mcp.types import CreateMessageRequestParams, CreateMessageResult, ErrorData
 
     from pincer.config import Settings
     from pincer.config.pricing import PriceTable
-    from pincer.llm.base import BaseLLMProvider, LLMResponse
-    from pincer.llm.cost_tracker import CostTracker
+    from pincer.llm.base import BaseLLMProvider
+    from pincer.llm.cost_tracker import CostTracker, MeteredLLM
     from pincer.mcp.config import MCPConfig, MCPSamplingConfig
 
 logger = logging.getLogger("pincer.mcp.sampling")
@@ -58,6 +56,10 @@ SAMPLING_MODEL_UNPRICED = (
     "[Sampling: no [pricing] entry for the sampling model {model!r} in pincer.toml / pincer.local.toml, "
     "request not sent]"
 )
+# A reasoning model that can't switch reasoning off can spend the whole limit on it
+SAMPLING_NO_TEXT = "[Sampling error: max_tokens ({tokens}) was used up before any text was written]"
+# How long shutdown waits for requests already sent, so that their cost is recorded
+_DRAIN_SECONDS = 5.0
 
 
 class SamplingRefusedError(Exception):
@@ -75,10 +77,6 @@ class SamplingFailedError(SamplingRefusedError):
 # What the server is told when the backend failed: provider errors can carry URLs, org ids or key
 # fragments, and the server is a third party, so the details stay in Pincer's log
 SAMPLING_FAILED = "[Sampling error: the request failed]"
-# A reasoning model that can't switch reasoning off can spend the whole limit on it
-SAMPLING_NO_TEXT = "[Sampling error: max_tokens ({tokens}) was used up before any text was written]"
-# How long shutdown waits for requests already sent, so that their cost is recorded
-_DRAIN_SECONDS = 5.0
 
 # The LLM APIs' stop reasons (Anthropic's, and OpenAI's "stop") as MCP names them; one MCP has no
 # name for passes through as is
@@ -177,12 +175,11 @@ def _instead_of_unpriced(model: str, default: str) -> str:
 
 
 async def _pinned_reply(
-    llm: BaseLLMProvider,
+    llm: MeteredLLM,
     messages: list[dict[str, Any]],
     model: str,
     max_tokens: int,
     system: str | None,
-    cost: Callable[[LLMResponse], float | None],
 ) -> SamplingReply:
     """One sampling request, with the pinned effort and thinking of Pincer's internal calls."""
     response = await llm.complete(
@@ -199,7 +196,8 @@ async def _pinned_reply(
         # The model the API reports (a dated snapshot of an alias), else the one sent
         model=response.model or response.request_model or model,
         stop_reason=_MCP_STOP_REASONS.get(response.stop_reason, response.stop_reason) or None,
-        cost_usd=cost(response),
+        # None for an unpriced failover: billed already, so the handler estimates it instead of losing it
+        cost_usd=llm.cost_of(response),
     )
 
 
@@ -249,22 +247,7 @@ class AgentLLMBackend(LLMBackend):
         sent = agent_sampling_model(self._settings, model) if model else self.default_model
         if not self.can_price(sent):
             sent = _instead_of_unpriced(sent, self.default_model)
-        return await _pinned_reply(self._llm, messages, sent, max_tokens, system, self._cost)
-
-    def _cost(self, response: LLMResponse) -> float | None:
-        """What the cost log recorded: priced for the provider and model that answered, which after a
-        failover are not the ones asked. None when that model has no price: the reply is billed already,
-        so the handler estimates its cost instead of losing it."""
-        from pincer.config.pricing import UnpricedModelError
-        from pincer.llm.router import is_free_provider
-
-        provider = response.provider or self._settings.default_provider
-        if is_free_provider(self._settings, provider):
-            return 0.0
-        try:
-            return self._prices.cost(provider, response.request_model or response.model, response.usage)
-        except UnpricedModelError:
-            return None
+        return await _pinned_reply(self._llm, messages, sent, max_tokens, system)
 
 
 class StandaloneLLMBackend(LLMBackend):
@@ -314,12 +297,7 @@ class StandaloneLLMBackend(LLMBackend):
         sent = model or self._default_model
         if sent not in self._prices:
             sent = _instead_of_unpriced(sent, self._default_model)
-
-        def cost(response: LLMResponse) -> float:
-            # Priced as the cost log prices it: under the model sent, for the provider that served it
-            return self._prices.cost(response.provider or SAMPLING_PROVIDER, sent, response.usage)
-
-        return await _pinned_reply(self._llm, messages, sent, max_tokens, system, cost)
+        return await _pinned_reply(self._llm, messages, sent, max_tokens, system)
 
 
 class MeteringUnavailableBackend(LLMBackend):
@@ -660,11 +638,11 @@ def build_agent_backend(
         settings: The agent's settings.
 
     Returns:
-        The backend; None when sampling is off; one that refuses every request when the model it
-        would use has no price.
+        The backend; None when sampling is off or no server opted in; one that refuses every
+        request when the model it would use has no price.
     """
     sampling = enabled_sampling(config)
-    if sampling is None:
+    if sampling is None or not any(s.can_sample for s in config.servers):
         return None
     backend = AgentLLMBackend(llm, costs, settings, str(sampling.model))
     if not backend.can_price(backend.default_model):
@@ -703,12 +681,15 @@ def client_sampling_handler(config: MCPConfig, handler: SamplingHandler) -> Samp
         handler: The handler built from it.
 
     Returns:
-        `handler`, or None when it can't answer, so that the capability isn't advertised.
+        `handler`, or None when no server opted in or it can't answer, so that the capability
+        isn't advertised.
     """
-    if not handler.answers:
-        if handler.enabled:
-            logger.warning("MCP sampling is enabled but has no LLM backend here; connected servers can't sample")
+    if not handler.enabled:
         return None
-    if not any(s.enabled and s.sampling for s in config.servers):
+    if not any(s.can_sample for s in config.servers):
         logger.warning("MCP sampling is enabled but no [[mcp.servers]] entry sets sampling = true")
+        return None
+    if not handler.answers:
+        logger.warning("MCP sampling is enabled but has no LLM backend here; connected servers can't sample")
+        return None
     return handler

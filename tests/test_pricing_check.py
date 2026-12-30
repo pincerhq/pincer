@@ -833,6 +833,28 @@ def test_an_env_server_decides_over_the_toml_one_of_its_name(
     assert (problems is not None) is checked
 
 
+def test_an_agent_that_connects_to_no_mcp_server_never_samples(tmp_path: Path) -> None:
+    """`pincer chat` and the standalone API; the `pincer mcp serve` model is still checked (PR #532 review)."""
+    agent_only = _with_sampling(_priced(tmp_path, "claude-a"), _OPTED_IN)
+    assert pricing_problems(_settings(), agent_only, connects_mcp=False) is None
+    served = _with_sampling(agent_only, "[mcp.server]\nenabled = true\n")
+    assert _first_line(pricing_problems(_settings(), served, connects_mcp=False)) == _SAMPLING_UNPRICED
+
+
+@pytest.mark.parametrize("bad", ['sampling = "true"\n', "env = 5\n", 'timeout = "x"\n', 'transport = "x"\n'])
+def test_a_server_the_runtime_refuses_gives_no_sampling_model(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad: str
+) -> None:
+    """The MCP config doesn't load then, so nothing samples; the check says so and doesn't crash."""
+    from pincer.mcp.config import load_mcp_config
+
+    config = _with_sampling(_priced(tmp_path, "claude-a"), _AGENT_SAMPLING + bad)
+    with pytest.raises((ValueError, AttributeError)):
+        load_mcp_config(config)
+    assert pricing_problems(_settings(), config) is None
+    assert "the price check skips the MCP sampling model" in caplog.text
+
+
 def test_on_an_openai_default_the_agents_own_sampling_model_is_the_one_checked(tmp_path: Path) -> None:
     """claude-s is never sent there, so only the provider's own model needs a price."""
     settings = _settings(anthropic_api_key="", openai_api_key="sk-test", default_provider="openai", openai_model="m")

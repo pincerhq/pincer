@@ -50,22 +50,24 @@ class ModelUse:
     role: str  # "chat" | "summary" | "voice" | "sampling"
 
 
-def models_to_price(settings: Settings, config_dir: Path | None = None) -> list[ModelUse]:
+def models_to_price(settings: Settings, config_dir: Path | None = None, *, connects_mcp: bool = True) -> list[ModelUse]:
     """Every model Pincer will call that costs money: the chat model of every provider with
     credentials, the summary model, the voice turn model when voice is on, and the MCP
     sampling models when the standalone MCP server or the agent would sample (the toml read from
     `config_dir`, default cwd, plus the MCP env variables). A free provider (a keyless compatible endpoint) is
-    left out, and so is a claude-* id an OpenAI-wire provider would never send. `daily_budget_usd` plays no part."""
+    left out, and so is a claude-* id an OpenAI-wire provider would never send. `daily_budget_usd` plays no part.
+    `connects_mcp=False` is for an agent that connects to no MCP server (`pincer chat`, the standalone
+    API): none can ask it to sample, so its sampling model is left out."""
     uses = [use for use in _model_uses(settings) if not is_free_provider(settings, use.provider)]
-    return uses + _sampling_uses(settings, config_dir)
+    return uses + _sampling_uses(settings, config_dir, connects_mcp)
 
 
-def _sampling_uses(settings: Settings, config_dir: Path | None) -> list[ModelUse]:
+def _sampling_uses(settings: Settings, config_dir: Path | None, connects_mcp: bool) -> list[ModelUse]:
     """The models MCP sampling calls, by the toml and the MCP env variables the runtime honours
     (`sampling_use`, which reads .env without copying it into os.environ): the standalone server
-    calls the Anthropic API directly, the agent its default provider. An unreadable or malformed
-    MCP config gives no model: the MCP config's own load reports it, and this check must not crash
-    startup over it."""
+    calls the Anthropic API directly, the agent (when it `connects_mcp`) its default provider. An
+    unreadable or malformed MCP config gives no model: the MCP config's own load reports it, and
+    this check must not crash startup over it."""
     from pincer.mcp.config import DEFAULT_SAMPLING_MODEL, sampling_use
     from pincer.mcp.sampling import SAMPLING_PROVIDER, agent_sampling_model
 
@@ -75,7 +77,7 @@ def _sampling_uses(settings: Settings, config_dir: Path | None) -> list[ModelUse
     targets: list[tuple[str, str]] = []
     if use.standalone:
         targets.append((SAMPLING_PROVIDER, use.model or DEFAULT_SAMPLING_MODEL))
-    if use.agent:
+    if use.agent and connects_mcp:
         targets.append((settings.default_provider, agent_sampling_model(settings, use.model)))
     return [
         ModelUse(name, model, "sampling")
@@ -212,14 +214,14 @@ def _uses(uses: list[ModelUse]) -> str:
     return ", ".join(f"{u.role} on {u.provider}" for u in uses)
 
 
-def check_pricing(settings: Settings, config_dir: Path | None = None) -> PricingReport:
+def check_pricing(settings: Settings, config_dir: Path | None = None, *, connects_mcp: bool = True) -> PricingReport:
     """Load the `[pricing]` section of `config_dir` (default: cwd) and check every model in
-    `models_to_price` against it."""
+    `models_to_price` against it (`connects_mcp`: see there)."""
     try:
         table = load_price_table(config_dir)
     except PricingError as e:
         return PricingReport(e.errors, {}, [])
-    uses = models_to_price(settings, config_dir)
+    uses = models_to_price(settings, config_dir, connects_mcp=connects_mcp)
     missing: dict[str, list[ModelUse]] = {}
     for use in uses:
         if use.model not in table:
@@ -230,10 +232,10 @@ def check_pricing(settings: Settings, config_dir: Path | None = None) -> Pricing
     )
 
 
-def pricing_problems(settings: Settings, config_dir: Path | None = None) -> str | None:
+def pricing_problems(settings: Settings, config_dir: Path | None = None, *, connects_mcp: bool = True) -> str | None:
     """None when the `[pricing]` section is valid and prices every model in `models_to_price`;
     otherwise the message to refuse with."""
-    report = check_pricing(settings, config_dir)
+    report = check_pricing(settings, config_dir, connects_mcp=connects_mcp)
     return None if report.ok else report.message()
 
 

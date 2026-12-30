@@ -200,15 +200,18 @@ def _router(monkeypatch, settings, *leaves):  # type: ignore[no-untyped-def]
     return router
 
 
-async def _agent_backend(settings, llm, model: str = "claude-a"):  # type: ignore[no-untyped-def]
+async def _agent_backend(settings, llm, model: str = "claude-a", *, opt_in: bool = True):  # type: ignore[no-untyped-def]
     from pincer.config.pricing import load_price_table
     from pincer.llm.cost_tracker import CostTracker
-    from pincer.mcp.config import MCPConfig, MCPSamplingConfig, MCPServerExportConfig
+    from pincer.mcp.config import MCPConfig, MCPSamplingConfig, MCPServerConfig, MCPServerExportConfig, MCPTransport
 
     prices = load_price_table()
     costs = CostTracker(settings.db_path, settings.daily_budget_usd, prices)
     await costs.initialize()
-    config = MCPConfig(server=MCPServerExportConfig(sampling=MCPSamplingConfig(enabled=True, model=model)))
+    config = MCPConfig(
+        servers=[MCPServerConfig(name="x", transport=MCPTransport.STDIO, command="x", sampling=opt_in)],
+        server=MCPServerExportConfig(sampling=MCPSamplingConfig(enabled=True, model=model)),
+    )
     return build_agent_backend(config, llm, costs, settings)
 
 
@@ -341,6 +344,15 @@ async def test_with_an_unpriced_sampling_model_the_agent_refuses_every_request(t
     assert len(_errors(caplog)) == 1
 
 
+async def test_with_no_server_opted_in_an_unpriced_sampling_model_is_no_error(tmp_path, monkeypatch, caplog):  # type: ignore[no-untyped-def]
+    """No server can send a request, so there is none to refuse (PR #532 review)."""
+    settings = _settings(tmp_path)
+    router = _router(monkeypatch, settings, _Leaf("anthropic", "claude-a"))
+
+    assert await _agent_backend(settings, router, model="claude-unpriced", opt_in=False) is None
+    assert _errors(caplog) == []
+
+
 async def test_a_reply_cut_off_before_any_text_is_an_error_and_is_charged(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
     """A reasoning model can spend the whole limit on reasoning: billed, with nothing to return."""
     settings = _settings(tmp_path)
@@ -373,7 +385,7 @@ async def _dropped_request(tmp_path, monkeypatch):  # type: ignore[no-untyped-de
     backend = await _agent_backend(settings, _router(monkeypatch, settings, leaf))
     handler = SamplingHandler(llm_backend=backend, enabled=True, budget_per_day=1.0)
     request = asyncio.create_task(handler.sample(_HI))
-    await leaf.started.wait()
+    await asyncio.wait_for(leaf.started.wait(), timeout=5)
     request.cancel()
     with pytest.raises(asyncio.CancelledError):
         await request
