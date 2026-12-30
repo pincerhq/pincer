@@ -1947,7 +1947,7 @@ async def _check_elevenlabs_voices(settings: Settings) -> None:
         console.print(f"[bold red]ElevenLabs voice {vid}: {problem}[/bold red]")
     if bad_voices and uses_default_voice(settings):
         console.print(
-            "[bold red]That is the default voice, and no other is configured: calls will fail. "
+            "[bold red]That is the default voice, and no other is configured: calls may fail. "
             f"{SET_VOICE_ID_HINT}.[/bold red]"
         )
     elif bad_voices and is_media_streams(settings):
@@ -1965,7 +1965,7 @@ async def _check_elevenlabs_voices(settings: Settings) -> None:
     # Twilio silently swaps in its own default when the pairing is
     # wrong. No Twilio alert, no error in our logs — the only symptom
     # is a stranger's voice on the phone. Say so at startup.
-    if settings.voice_engine.lower().strip() == "conversation_relay":
+    if not is_media_streams(settings):
         mismatched = await asyncio.to_thread(voice_language_mismatches, settings)
         for problem in mismatched.values():
             console.print(f"[yellow]Voice/language mismatch: {problem}[/yellow]")

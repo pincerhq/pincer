@@ -25,6 +25,18 @@ logger = logging.getLogger(__name__)
 API_BASE = "https://api.elevenlabs.io"
 REQUEST_TIMEOUT_S = 10.0
 
+# Shared by the startup messages and `pincer doctor`
+# (a refused voice may also mean a bad key, no quota left or an ElevenLabs outage)
+SET_VOICE_ID_HINT = (
+    "Check the ElevenLabs API key, plan and quota (the log has the HTTP status), "
+    "or run `pincer voice list` and set PINCER_ELEVENLABS_VOICE_ID"
+)
+FIX_VOICE_ID_HINT = "Run `pincer voice list` and fix PINCER_ELEVENLABS_VOICE_ID / _EN / _DE / _UK"
+SUBSTITUTE_VOICE_HINT = (
+    "Set PINCER_ELEVENLABS_VOICE_ID or the language's own _EN / _DE / _UK voice, "
+    "or drop the language from PINCER_VOICE_SUPPORTED_LANGUAGES"
+)
+
 
 class VoiceLookupError(Exception):
     """Network/transport failure talking to ElevenLabs — NOT proof a voice is bad."""
@@ -165,7 +177,10 @@ def probe_voice(api_key: str, voice_id: str, model: str = "eleven_flash_v2_5") -
             )
     except httpx.HTTPError as e:
         raise VoiceLookupError(f"ElevenLabs unreachable: {e}") from e
-    return resp.status_code == 200
+    if resp.status_code != 200:
+        logger.warning("ElevenLabs refused voice %s: HTTP %s %s", voice_id, resp.status_code, resp.text[:200])
+        return False
+    return True
 
 
 def voice_usable(api_key: str, voice_id: str) -> bool:
@@ -193,7 +208,7 @@ def ulaw_to_wav(ulaw_bytes: bytes, sample_rate: int = 8000) -> bytes:
 
 # ── Startup validation cache ──────────────────────────────────────────────────
 # Resolved voice IDs are validated once at startup; a definitively-bad ID is
-# remembered so the ConversationRelay TwiML builder can fall back to the
+# remembered so the ConversationRelay TwiML builder can fall back to
 # Twilio's default voice (T4.5) and media_streams startup can fail loudly (T4.4).
 
 _invalid_voice_ids: set[str] = set()
@@ -281,15 +296,6 @@ def configured_voice_ids(settings: Any) -> set[str]:
     }
     ids.discard("")
     return ids
-
-
-# Shared by the startup messages and `pincer doctor`
-SET_VOICE_ID_HINT = "Run `pincer voice list` and set PINCER_ELEVENLABS_VOICE_ID"
-FIX_VOICE_ID_HINT = "Run `pincer voice list` and fix PINCER_ELEVENLABS_VOICE_ID / _EN / _DE / _UK"
-SUBSTITUTE_VOICE_HINT = (
-    "Set PINCER_ELEVENLABS_VOICE_ID or the language's own _EN / _DE / _UK voice, "
-    "or drop the language from PINCER_VOICE_SUPPORTED_LANGUAGES"
-)
 
 
 def uses_default_voice(settings: Any) -> bool:

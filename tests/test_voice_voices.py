@@ -184,7 +184,7 @@ class TestDefaultVoice:
     """Issue #529: the checks cover the built-in default, not only configured IDs."""
 
     @staticmethod
-    def _engine(engine, **kwargs):
+    def _settings_for_engine(engine, **kwargs):
         s = _settings(**kwargs)
         s.voice_engine = engine
         s.voice_supported_languages = "en,de,uk"
@@ -192,7 +192,7 @@ class TestDefaultVoice:
         return s
 
     def test_default_validated_on_media_streams(self):
-        s = self._engine("media_streams")
+        s = self._settings_for_engine("media_streams")
         with (
             patch("pincer.voice.voices.get_voice", return_value=None),
             patch("pincer.voice.voices.probe_voice", return_value=False),
@@ -200,17 +200,17 @@ class TestDefaultVoice:
             assert set(validate_voices_in_use(s)) == {ELEVENLABS_DEFAULT_VOICE_ID}
 
     def test_default_not_in_use_with_a_configured_voice(self):
-        s = self._engine("media_streams", elevenlabs_voice_id_en="en-v")
+        s = self._settings_for_engine("media_streams", elevenlabs_voice_id_en="en-v")
         assert voices.voice_ids_in_use(s) == {"en-v"}
         assert "for de, uk calls" in voices.substitute_voice_warning(s)
 
     def test_default_not_in_use_on_conversation_relay(self):
-        assert voices.voice_ids_in_use(self._engine("conversation_relay")) == set()
-        partial = self._engine("conversation_relay", elevenlabs_voice_id_en="en-v")
+        assert voices.voice_ids_in_use(self._settings_for_engine("conversation_relay")) == set()
+        partial = self._settings_for_engine("conversation_relay", elevenlabs_voice_id_en="en-v")
         assert voices.substitute_voice_warning(partial) == ""
 
     def test_no_substitutes_when_nothing_is_configured(self):
-        assert voices.substitute_voice_warning(self._engine("media_streams")) == ""
+        assert voices.substitute_voice_warning(self._settings_for_engine("media_streams")) == ""
 
     async def test_startup_warns_about_an_unusable_default_but_goes_on(self, capsys):
         from pincer.cli.run import _check_elevenlabs_voices
@@ -219,15 +219,45 @@ class TestDefaultVoice:
             patch("pincer.voice.voices.get_voice", return_value=None),
             patch("pincer.voice.voices.probe_voice", return_value=False),
         ):
-            await _check_elevenlabs_voices(self._engine("media_streams"))
-        assert "set PINCER_ELEVENLABS_VOICE_ID" in " ".join(capsys.readouterr().out.split())
+            await _check_elevenlabs_voices(self._settings_for_engine("media_streams"))
+        output = " ".join(capsys.readouterr().out.split())
+        assert "set PINCER_ELEVENLABS_VOICE_ID" in output
+        assert "API key, plan and quota" in output
+
+    @pytest.mark.parametrize("status", [401, 429, 503])
+    def test_refused_probe_logs_the_http_status(self, status, caplog):
+        """A bad key or no quota is not a bad voice ID: the log must tell them apart."""
+        resp = _response(status)
+        resp.text = "the reason"
+        with patch("httpx.Client", return_value=_fake_client([resp])):
+            assert voices.probe_voice("el-key", "v1") is False
+        assert f"HTTP {status} the reason" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("engine", "checked"), [("conversation_relay", True), ("unknown", True), (" Media_Streams ", False)]
+    )
+    async def test_pairing_is_checked_whenever_calls_run_on_conversation_relay(self, engine, checked):
+        """An unrecognized engine value runs ConversationRelay, see `get_voice_engine`."""
+        from pincer.cli.run import _check_elevenlabs_voices
+        from pincer.security.doctor import SecurityDoctor
+
+        s = self._settings_for_engine(engine, elevenlabs_voice_id="v1")
+        s.voice_enabled = True
+        with (
+            patch("pincer.voice.voices.get_voice", return_value=voices.VoiceInfo("v1", "V", "cloned")),
+            patch("pincer.voice.voices.voice_language_mismatches", return_value={}) as pairing,
+        ):
+            await _check_elevenlabs_voices(s)
+            assert pairing.called is checked
+            result = SecurityDoctor()._check_voice_language_pairing(s)
+        assert result.status.value == ("pass" if checked else "skipped")
 
     async def test_startup_is_quiet_with_a_usable_default(self, capsys):
         from pincer.cli.run import _check_elevenlabs_voices
 
         janet = voices.VoiceInfo(ELEVENLABS_DEFAULT_VOICE_ID, "Janet", "professional")
         with patch("pincer.voice.voices.get_voice", return_value=janet) as lookup:
-            await _check_elevenlabs_voices(self._engine("media_streams"))
+            await _check_elevenlabs_voices(self._settings_for_engine("media_streams"))
         lookup.assert_called_once_with("el-key", ELEVENLABS_DEFAULT_VOICE_ID)
         assert capsys.readouterr().out == ""
 
@@ -241,13 +271,13 @@ class TestDefaultVoice:
             patch("pincer.voice.voices.probe_voice", return_value=False),
             pytest.raises(typer.Exit),
         ):
-            await _check_elevenlabs_voices(self._engine("media_streams", elevenlabs_voice_id="dead"))
+            await _check_elevenlabs_voices(self._settings_for_engine("media_streams", elevenlabs_voice_id="dead"))
 
     async def test_startup_warns_about_languages_without_a_voice(self, capsys):
         from pincer.cli.run import _check_elevenlabs_voices
 
         with patch("pincer.voice.voices.get_voice", return_value=voices.VoiceInfo("en-v", "V", "cloned")):
-            await _check_elevenlabs_voices(self._engine("media_streams", elevenlabs_voice_id_en="en-v"))
+            await _check_elevenlabs_voices(self._settings_for_engine("media_streams", elevenlabs_voice_id_en="en-v"))
         assert "No voice configured for de, uk calls" in " ".join(capsys.readouterr().out.split())
 
     @pytest.mark.parametrize(
@@ -261,7 +291,7 @@ class TestDefaultVoice:
     def test_doctor(self, usable, configured, status, text):
         from pincer.security.doctor import SecurityDoctor
 
-        s = self._engine("media_streams", elevenlabs_voice_id_en=configured)
+        s = self._settings_for_engine("media_streams", elevenlabs_voice_id_en=configured)
         s.voice_enabled = True
         with patch("pincer.voice.voices.voice_usable", return_value=usable):
             result = SecurityDoctor()._check_voice_elevenlabs_voices(s)
@@ -272,7 +302,7 @@ class TestDefaultVoice:
         """An English-only model must not hide an unusable default voice."""
         from pincer.security.doctor import SecurityDoctor
 
-        s = self._engine("media_streams")
+        s = self._settings_for_engine("media_streams")
         s.voice_enabled = True
         s.elevenlabs_model = "eleven_flash_v2"
         with patch("pincer.voice.voices.voice_usable", return_value=False):
@@ -286,7 +316,7 @@ class TestDefaultVoice:
     def test_doctor_lookup_failure_warns(self):
         from pincer.security.doctor import SecurityDoctor
 
-        s = self._engine("media_streams")
+        s = self._settings_for_engine("media_streams")
         s.voice_enabled = True
         with patch("pincer.voice.voices.voice_usable", side_effect=VoiceLookupError("down")):
             result = SecurityDoctor()._check_voice_elevenlabs_voices(s)
@@ -316,7 +346,7 @@ class TestDefaultVoice:
         ],
     )
     def test_voice_test_command_names_the_fallback(self, engine, provider, real_voice, monkeypatch, tmp_path):
-        s = self._engine(engine)
+        s = self._settings_for_engine(engine)
         s.cr_tts_provider = provider
         result, output, sample = self._run_voice_test(s, monkeypatch, tmp_path)
         assert result.exit_code == 0, output
@@ -326,14 +356,14 @@ class TestDefaultVoice:
         assert ("On conversation_relay" in output) is bool(real_voice)
 
     def test_voice_test_command_for_a_language_without_a_voice(self, monkeypatch, tmp_path):
-        s = self._engine("media_streams", elevenlabs_voice_id_en="en-v")
+        s = self._settings_for_engine("media_streams", elevenlabs_voice_id_en="en-v")
         result, output, sample = self._run_voice_test(s, monkeypatch, tmp_path, "--language", "de")
         assert result.exit_code == 0, output
         assert sample.call_args.args[1] == "en-v"
         assert "No voice configured for de calls, using en-v" in output
 
     def test_voice_test_command_with_an_unusable_default(self, monkeypatch, tmp_path):
-        s = self._engine("media_streams")
+        s = self._settings_for_engine("media_streams")
         result, output, _ = self._run_voice_test(s, monkeypatch, tmp_path, side_effect=VoiceLookupError("refused"))
         assert result.exit_code == 1
         assert "No voice configured for en calls" in output

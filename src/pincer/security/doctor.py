@@ -2549,7 +2549,9 @@ class SecurityDoctor:
                 "Voice not enabled",
                 category="voice",
             )
-        if str(getattr(cfg, "voice_engine", "")).lower().strip() != "conversation_relay":
+        from pincer.voice.language import is_media_streams
+
+        if is_media_streams(cfg):
             return CheckResult(
                 "voice_language_pairing",
                 CheckStatus.SKIPPED,
