@@ -18,7 +18,7 @@ import logging
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from pincer.channels.base import BaseChannel, ChannelType, IncomingMessage, MessageHandler
+from pincer.channels.base import TURN_FAILED_TEXT, BaseChannel, ChannelType, IncomingMessage, MessageHandler
 
 if TYPE_CHECKING:
     from pincer.config import Settings
@@ -484,7 +484,7 @@ class DiscordChannel(BaseChannel):
             return await self._handler(incoming)
         except Exception:
             logger.exception("Agent error for Discord user %s", user_id)
-            return "\u26a0\ufe0f Something went wrong. Please try again."
+            return TURN_FAILED_TEXT
 
     async def _handle_dm(self, message: Any) -> None:
         """Handle a DM message."""

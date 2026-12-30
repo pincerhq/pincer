@@ -14,15 +14,17 @@ import pytest
 from pincer.config import Settings
 from pincer.config.main import _RelaxedSettings
 from pincer.core.agent import (
-    _BLANK_REPLY_TEXT,
+    _BLANK_REPLY_PROMPT,
     _CALL_PLACED_THEN_FAILED_TEXT,
     _HEADLESS_LLM_ERROR_TEXT,
     _SESSION_CLEARED_TEXT,
+    _STEPS_RAN_THEN_FAILED_TEXT,
     MEMORY_BLOCK_HEADER,
     Agent,
     AgentResponse,
     StreamChunk,
     StreamEventType,
+    _acted,
     _is_tool_pair_error,
     _placed_call_sid,
     _sanitize_tool_pairs,
@@ -947,8 +949,12 @@ async def test_a_blank_reply_after_a_tool_is_asked_for_once_more(
         MessageRole.USER,
         MessageRole.ASSISTANT,
         MessageRole.TOOL_RESULT,  # the tool ran once
-        MessageRole.ASSISTANT,  # and the blank response was not saved
+        MessageRole.USER,  # the prompt for the reply; the blank response was not saved
+        MessageRole.ASSISTANT,
     ]
+    prompt = session.messages[3]
+    assert (prompt.content, prompt.context) == ("", _BLANK_REPLY_PROMPT)  # sent, but in no transcript
+    assert mock_llm.complete.await_args.kwargs["messages"][3] is prompt
 
 
 @pytest.mark.parametrize("streamed", [False, True])
@@ -960,10 +966,91 @@ async def test_two_blank_replies_after_a_tool_give_a_fixed_reply(
     mock_llm.stream_turn = _steps_from(mock_llm.complete)
     agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
 
-    assert (await _reply(agent, streamed=streamed)).strip() == _BLANK_REPLY_TEXT
+    assert (await _reply(agent, streamed=streamed)).strip() == _STEPS_RAN_THEN_FAILED_TEXT
 
     session = await session_manager.get_or_create("user1", "test")
-    assert [m.content for m in session.messages if m.role == MessageRole.ASSISTANT] == ["", _BLANK_REPLY_TEXT]
+    saved = [m.content.strip() for m in session.messages if m.role == MessageRole.ASSISTANT]
+    assert saved == ["", _STEPS_RAN_THEN_FAILED_TEXT]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("error", [LLMError("overloaded 529"), RuntimeError("connection reset")])
+@pytest.mark.parametrize("blank_first", [False, True])
+async def test_a_failure_after_a_tool_ran_says_so_instead_of_failing(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, streamed, error, blank_first
+):
+    """An error would tell the user to try again, and the tool's effect would happen twice."""
+    mock_llm.complete.side_effect = [_greets(), *([_blank()] if blank_first else []), error]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+
+    assert await _reply(agent, streamed=streamed) == _STEPS_RAN_THEN_FAILED_TEXT
+
+    session = await session_manager.get_or_create("user1", "test")
+    assert session.messages[-1].content == _STEPS_RAN_THEN_FAILED_TEXT
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_reply_cut_off_after_a_tool_ran_says_so(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, streamed
+):
+    mock_llm.complete.side_effect = [_greets(), _cut_off_before_any_text()]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+
+    assert await _reply(agent, streamed=streamed) == _STEPS_RAN_THEN_FAILED_TEXT
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_session_cleared_after_a_tool_ran_does_not_ask_for_a_resend(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, streamed
+):
+    mock_llm.complete.side_effect = [_greets(), *[LLMError(_ANTHROPIC_NO_TOOLS)] * 5]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+
+    assert await _reply(agent, streamed=streamed) == _STEPS_RAN_THEN_FAILED_TEXT
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_refused_tool_is_not_reported_as_a_step_that_ran(
+    settings, mock_llm, session_manager, cost_tracker, streamed
+):
+    registry = ToolRegistry()
+    ran = AsyncMock(return_value="sent")
+
+    async def greet(name: str) -> str:
+        return await ran(name)
+
+    registry.register(
+        name="greet",
+        description="Greet",
+        handler=greet,
+        parameters={"type": "object", "properties": {"name": {"type": "string"}}},
+        require_approval=True,
+    )
+    mock_llm.complete.side_effect = [_greets(), _blank(), _blank()]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    deny = AsyncMock(return_value=ApprovalOutcome.DENIED)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, registry, approval_callback=deny)
+
+    with pytest.raises(LLMError, match="no text"):
+        await _reply(agent, streamed=streamed)
+    ran.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("name", "is_error", "acted"),
+    [
+        ("email_send", False, True),
+        ("email_send", True, False),
+        ("find_tools", False, False),
+        ("load_skill", False, False),
+    ],
+)
+def test_which_tool_calls_count_as_a_step(name, is_error, acted):
+    result = ToolResult(tool_call_id="t", content="x", is_error=is_error)
+    assert _acted(ToolCall(id="t", name=name, arguments={}), result) is acted
 
 
 @pytest.mark.parametrize("streamed", [False, True])

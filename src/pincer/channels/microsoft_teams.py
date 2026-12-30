@@ -26,7 +26,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from pincer.channels.approval_text import new_answer_code, parse_coded_yes_no, parse_yes_no
-from pincer.channels.base import BaseChannel, ChannelType, IncomingMessage, MessageHandler
+from pincer.channels.base import TURN_FAILED_TEXT, BaseChannel, ChannelType, IncomingMessage, MessageHandler
 from pincer.core.approval import ApprovalOutcome, PromptQueue, await_decision, prompt_queue_timeout
 
 if TYPE_CHECKING:
@@ -370,7 +370,7 @@ class MicrosoftTeamsChannel(BaseChannel):
             response = await self._handler(incoming)
         except Exception:
             logger.exception("Agent error for Teams user %s", user_id)
-            response = "⚠️ Something went wrong. Please try again."
+            response = TURN_FAILED_TEXT
         finally:
             self._active_reply_fns.pop(user_id, None)
 

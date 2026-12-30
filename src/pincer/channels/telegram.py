@@ -27,7 +27,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
-from pincer.channels.base import BaseChannel, ChannelType, IncomingMessage, MessageHandler
+from pincer.channels.base import TURN_FAILED_TEXT, BaseChannel, ChannelType, IncomingMessage, MessageHandler
 from pincer.channels.group_trigger import matches_group_trigger
 from pincer.channels.telegram_formatters import markdown_to_telegram_html
 from pincer.core.approval import ApprovalOutcome, await_decision
@@ -363,6 +363,19 @@ class TelegramChannel(BaseChannel):
             raise ValueError(
                 f"TelegramChannel: invalid chat_id {user_id!r} (expected a numeric Telegram user/chat ID)"
             ) from e
+
+    async def _answer(self, incoming: IncomingMessage) -> None:
+        """Run the agent on a message and send its reply; a turn that raised is answered too."""
+        assert self._handler is not None
+        user_id = incoming.user_id
+        try:
+            response = await self._handler(incoming)
+        except Exception:
+            logger.exception("Agent error for Telegram user %s", user_id)
+            response = TURN_FAILED_TEXT
+        # "" when the message answered a question an agent tool is waiting on: that turn replies
+        if response:
+            await self.send(user_id, response)
 
     async def send(self, user_id: str, text: str, **kwargs: Any) -> None:
         assert self._bot is not None
@@ -751,8 +764,7 @@ class TelegramChannel(BaseChannel):
                 channel_type=ChannelType.TELEGRAM,
             )
 
-            response = await self._handler(incoming)
-            await self.send(str(message.from_user.id), response)
+            await self._answer(incoming)
 
         @router.message(F.photo)
         async def handle_photo(message: Message) -> None:
@@ -785,8 +797,7 @@ class TelegramChannel(BaseChannel):
                 channel_type=ChannelType.TELEGRAM,
             )
 
-            response = await self._handler(incoming)
-            await self.send(str(message.from_user.id), response)
+            await self._answer(incoming)
 
         @router.message(F.document)
         async def handle_document(message: Message) -> None:
@@ -834,8 +845,7 @@ class TelegramChannel(BaseChannel):
                     channel_type=ChannelType.TELEGRAM,
                 )
 
-            response = await self._handler(incoming)
-            await self.send(str(message.from_user.id), response)
+            await self._answer(incoming)
 
         @router.message(F.text)
         async def handle_text(message: Message) -> None:
@@ -885,5 +895,4 @@ class TelegramChannel(BaseChannel):
                 channel_type=ChannelType.TELEGRAM,
             )
 
-            response = await self._handler(incoming)
-            await self.send(user_id, response)
+            await self._answer(incoming)

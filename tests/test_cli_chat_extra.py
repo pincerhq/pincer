@@ -102,3 +102,22 @@ async def test_the_reply_footer_shows_the_turn_s_total_cost(monkeypatch: pytest.
     await _chat_loop()
 
     assert "[dim]$0.1094[/dim]" in printed
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_does_not_end_the_session(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from pincer.exceptions import LLMError
+
+    _session, _cost, mock_agent, mock_llm = _patch_chat(monkeypatch, tmp_path, cost_usd=0.01)
+    reply = mock_agent.handle_message.return_value
+    mock_agent.handle_message.side_effect = [LLMError("no text [/red]"), reply]
+
+    import pincer.cli.chat as _cli_mod
+
+    inputs = iter(["thanks", "hello", "/quit"])
+    monkeypatch.setattr(_cli_mod.console, "input", lambda _prompt: next(inputs))
+
+    await _cli_mod._chat_loop()
+
+    assert mock_agent.handle_message.await_count == 2
+    mock_llm.close.assert_awaited_once()

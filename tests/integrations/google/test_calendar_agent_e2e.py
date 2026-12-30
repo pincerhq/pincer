@@ -45,7 +45,7 @@ from calendar_support import BUILTIN_CALENDAR_TOOLS
 from integrations.google.fake_calendar import FakeCalendarFactory, FakeCalendarService
 from pincer.config import Settings
 from pincer.config.pricing import load_price_table
-from pincer.core.agent import _BLANK_REPLY_TEXT, Agent
+from pincer.core.agent import _STEPS_RAN_THEN_FAILED_TEXT, Agent
 from pincer.core.session import SessionManager
 from pincer.llm.base import BaseLLMProvider, LLMMessage, LLMResponse, MessageRole, ToolCall
 from pincer.llm.cost_tracker import CostTracker
@@ -287,7 +287,7 @@ async def test_a_move_answered_with_blank_text_still_gets_a_reply(
     finally:
         await sessions.close()
 
-    assert reply.text == _BLANK_REPLY_TEXT
+    assert reply.text == _STEPS_RAN_THEN_FAILED_TEXT
     assert reply.tool_calls_made == 1
     (event,) = fake.events_on("primary")
     assert fake.start_of("primary", event["id"]) == _kyiv(day, "16:00")

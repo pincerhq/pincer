@@ -1100,6 +1100,22 @@ class TestGroupReplyTarget:
         assert ch._client.edit_message.await_args.args[2].conversation == "⚠️ Stopped — 1 step(s)"
         assert TOM_LID not in ch._progress
 
+    async def test_a_reply_that_cannot_be_sent_is_reported(self, captured):
+        """The turn's work is done: silence, or a "Done" bubble, would hide that the answer was lost."""
+        ch = _promoting_channel()
+        ch._client = _pn_client(OTHER_PHONE)
+        ch._client.edit_message = AsyncMock()
+        ch._client.send_message = AsyncMock(side_effect=[RuntimeError("socket closed"), None])
+        ch._progress[TOM_LID] = {"id": "P1", "jid": "g", "tools": ["google__update_event"]}
+        ch._handler = AsyncMock(return_value="Moved to 16:00.")
+
+        await ch._on_message(ch._client, self._group_event())
+
+        sent = [c.args for c in ch._client.send_message.await_args_list]
+        assert [jid for jid, _ in sent] == ["120363000000000000@g.us"] * 2
+        assert "couldn't deliver" in sent[1][1]
+        assert ch._client.edit_message.await_args.args[2].conversation == "⚠️ Stopped — 1 step(s)"
+
     async def test_a_failed_turn_is_answered_in_the_dm(self, captured):
         ch = _promoting_channel()
         ch._client = _pn_client(OTHER_PHONE)

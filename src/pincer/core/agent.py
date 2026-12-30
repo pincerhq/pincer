@@ -185,10 +185,19 @@ TOOL_LIST_KEY = "tool_list"
 _TURN_LOG = (
     "Chat turn: session=%s requests=%d input=%d cache_read=%d cache_write_5m=%d cache_write_1h=%d output=%d cost=$%.6f"
 )
-# The model ended the turn with no text, twice, after tools ran: says neither that they worked nor that they failed
-_BLANK_REPLY_TEXT = (
-    "I ran the steps for this, but couldn't write a summary. Please check the result before asking again."
+# A turn that cannot finish after a tool ran: what the tool did stands, so the user must not be told to
+# simply try again (that would book, send or pay twice). True of a tool that only read, too
+_STEPS_RAN_THEN_FAILED_TEXT = (
+    "Some steps for this already ran, but I couldn't finish my reply. Please check the result before asking again."
 )
+# Asks for the reply a model left blank. A new user message, as Anthropic advises: the same request again
+# would leave the model as done as it was. Sent as `LLMMessage.context`, so no transcript shows it
+_BLANK_REPLY_PROMPT = (
+    "[Your last response was empty, so the user received nothing. Reply to their last message now, from the "
+    "results you already have. Do not repeat steps that already ran.]"
+)
+# Tools that only look up what the model may use: running one is no step of the user's request
+_INTERNAL_TOOLS = frozenset({FIND_TOOLS, _LOAD_SKILL_TOOL})
 _CALL_PLACED_THEN_FAILED_TEXT = (
     "I placed the call, but then hit an error and could not finish my reply. "
     "The call's result will follow when it ends."
@@ -380,12 +389,12 @@ class _PairRecovery(StrEnum):
     RAISE = "raise"  # not a tool-pairing error
 
 
-def _asks_for_resend(outcome: _PairRecovery, call_sids: list[str]) -> bool:
+def _asks_for_resend(outcome: _PairRecovery, unfinished: str | None) -> bool:
     """Whether a chat turn whose history was rejected ends by asking the user to resend: only when the
-    session was cleared and the turn placed no call. After a dial the resend would dial again, the cleared
-    session no longer showing the call (issue #354); such a turn ends as any failure after a dial does, with
-    the placed-call reply, which the cleared session then keeps."""
-    return outcome is _PairRecovery.CLEARED and not call_sids
+    session was cleared and nothing the turn did stands (``unfinished``, see `_unfinished_text`). After a dial
+    the resend would dial again, the cleared session no longer showing the call (issue #354); such a turn ends
+    as any failure after a dial or another tool does, with the reply that says so, which the session keeps."""
+    return outcome is _PairRecovery.CLEARED and unfinished is None
 
 
 @dataclass
@@ -686,13 +695,23 @@ def _refuse_truncated_output(response: LLMResponse, max_tokens: int) -> None:
     raise LLMOutputTruncatedError(response.output_tokens, max_tokens)
 
 
-def _blank_reply_text(response: LLMResponse, *, retried: bool, ran_tools: bool) -> str | None:
-    """What to do with a completed response that has neither text nor tool calls (issue #345).
+def _unfinished_text(call_sids: list[str], *, acted: bool) -> str | None:
+    """What a turn that cannot finish says instead of failing, or None when nothing it did stands (the
+    error is raised). A ringing call must reach the channel, which waits for its report; the effects of
+    any other tool that ran (``acted``) must reach the user, who would otherwise ask for them again."""
+    if call_sids:
+        return _CALL_PLACED_THEN_FAILED_TEXT
+    return _STEPS_RAN_THEN_FAILED_TEXT if acted else None
 
-    None: ask once more. The blank response is not saved, so the request is the same one. When it
-    was already asked again: a fixed reply if tools ran, since their effects stand and the user must
-    hear of them, else an error.
-    """
+
+def _acted(tool_call: ToolCall, result: ToolResult) -> bool:
+    """Whether a tool call did something for the user: it succeeded and is not an internal lookup. A
+    refused or failed call did not. A dial counts by its SID alone (`_placed_call_sid`): one refused by
+    a limit returns a plain result, not an error."""
+    return not result.is_error and tool_call.name not in _INTERNAL_TOOLS | _DIALING_TOOLS
+
+
+def _log_blank_reply(response: LLMResponse, *, retried: bool) -> None:
     logger.warning(
         "The reply step completed with no text (model=%s stop_reason=%s output_tokens=%d); %s",
         response.model,
@@ -700,11 +719,6 @@ def _blank_reply_text(response: LLMResponse, *, retried: bool, ran_tools: bool) 
         response.output_tokens,
         "giving up" if retried else "asking once more",
     )
-    if not retried:
-        return None
-    if not ran_tools:
-        raise LLMError("the reply step completed with no text")
-    return _BLANK_REPLY_TEXT
 
 
 def _consent_refused(tool_call: ToolCall) -> ToolResult:
@@ -1400,6 +1414,7 @@ class Agent:
         blank_retried = False
         # A call has its own handling of a turn with nothing to say
         on_call = call_gate is not None or (channel_name or channel) == "voice"
+        acted = False  # a tool did something for the user (never set on a call)
         consecutive_errors = 0
         recovery = _Recovery()
         repeats = _RepeatedCallGuard(call_gate) if call_gate is not None else None
@@ -1434,23 +1449,23 @@ class Agent:
                 if outcome is _PairRecovery.RETRY:
                     _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
                     continue
-                if _asks_for_resend(outcome, call_sids):
+                unfinished = _unfinished_text(call_sids, acted=acted)
+                if _asks_for_resend(outcome, unfinished):
                     final_text = _SESSION_CLEARED_TEXT
                     break
-                # A cleared session after a dial goes on to the placed-call reply (see `_asks_for_resend`)
-                if call_sids:
-                    # A call is already ringing: an error response would hide
-                    # it from the channel, which then never waits for its report.
-                    logger.warning("LLM failed after the turn placed %s: %s", call_sids, e)
-                    final_text = _CALL_PLACED_THEN_FAILED_TEXT
-                    break
-                raise
-            except Exception:
-                # A raw SDK or transport error: after a dial it must not hide the ringing call either
-                if not call_sids:
+                # A cleared session after a tool ran goes on to the reply that says so (see `_asks_for_resend`)
+                if unfinished is None:
                     raise
-                logger.exception("LLM request failed after the turn placed %s", call_sids)
-                final_text = _CALL_PLACED_THEN_FAILED_TEXT
+                logger.warning("LLM failed after the turn's tools ran (placed calls: %s): %s", call_sids, e)
+                final_text = unfinished
+                break
+            except Exception:
+                # A raw SDK or transport error: it must not hide what the turn did either
+                unfinished = _unfinished_text(call_sids, acted=acted)
+                if unfinished is None:
+                    raise
+                logger.exception("LLM request failed after the turn's tools ran (placed calls: %s)", call_sids)
+                final_text = unfinished
                 break
 
             total_cost += await self._record_cost(response, session.session_id)
@@ -1460,11 +1475,11 @@ class Agent:
             try:
                 _refuse_truncated_output(response, self._settings.max_tokens)
             except LLMOutputTruncatedError as e:
-                if not call_sids:
+                unfinished = _unfinished_text(call_sids, acted=acted)
+                if unfinished is None:
                     raise
-                # As for any LLM error after a dial: the ringing call must reach the channel.
-                logger.warning("LLM failed after the turn placed %s: %s", call_sids, e)
-                final_text = _CALL_PLACED_THEN_FAILED_TEXT
+                logger.warning("LLM failed after the turn's tools ran (placed calls: %s): %s", call_sids, e)
+                final_text = unfinished
                 break
 
             # If the LLM wants to use tools
@@ -1512,6 +1527,7 @@ class Agent:
                         tool_call_id=result.tool_call_id,
                     )
                     await self._sessions.add_message(session, result_msg)
+                    acted = acted or (not on_call and _acted(tool_call, result))
                     if (sid := _placed_call_sid(tool_call.name, result)) and sid not in call_sids:
                         call_sids.append(sid)
 
@@ -1561,14 +1577,16 @@ class Agent:
                 continue
 
             if not on_call and not response.content.strip():
-                if call_sids:
-                    final_text = _CALL_PLACED_THEN_FAILED_TEXT
-                    break
-                blank_text = _blank_reply_text(response, retried=blank_retried, ran_tools=tool_calls_count > 0)
-                if blank_text is None:
+                give_up = blank_retried or bool(call_sids)  # a ringing call is reported at once
+                _log_blank_reply(response, retried=give_up)
+                if not give_up:
                     blank_retried = True
+                    await self._ask_for_blank_reply(session)
                     continue
-                final_text = blank_text
+                unfinished = _unfinished_text(call_sids, acted=acted)
+                if unfinished is None:
+                    raise LLMError("the reply step completed with no text")
+                final_text = unfinished
                 break
 
             # No tool calls — we have the final answer
@@ -1848,6 +1866,11 @@ class Agent:
         text = _BUDGET_REACHED_TEXT.format(limit=self._settings.daily_budget_usd)
         return _BudgetStop(text, _BUDGET_STOPPED_MARKER, check_failed=False)
 
+    async def _ask_for_blank_reply(self, session: Session) -> None:
+        """Ask the model for the reply it left blank. Kept in the session: the next response's thinking is
+        bound to the history it was made from. The blank response itself is not saved."""
+        await self._sessions.add_message(session, LLMMessage(role=MessageRole.USER, context=_BLANK_REPLY_PROMPT))
+
     async def _record_cost(self, response: LLMResponse, session_id: str | None) -> float:
         """Record one completed request (see `record_response`) and return its cost."""
         return await record_response(self._costs, self._llm, response, self._settings.default_provider, session_id)
@@ -1948,7 +1971,7 @@ class Agent:
         reply_response: LLMResponse | None = None  # the response `reply` came from, when it came whole
         step_text = ""  # what the current step streamed
         blank_retried = False
-        ran_tools = False
+        acted = False  # a tool did something for the user
         ending: str | None = None  # no request answers the turn's last tools
         budget_stop: _BudgetStop | None = None
         try:
@@ -1988,11 +2011,11 @@ class Agent:
                         if outcome is _PairRecovery.RETRY:
                             _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
                             continue
-                        if _asks_for_resend(outcome, call_sids):
+                        if _asks_for_resend(outcome, _unfinished_text(call_sids, acted=acted)):
                             yield StreamChunk(StreamEventType.DONE, _SESSION_CLEARED_TEXT, cost_usd=total_cost)
                             return
                         if outcome is _PairRecovery.CLEARED:
-                            # After a dial: straight to the placed-call reply (see `_asks_for_resend`)
+                            # After a tool ran: straight to the reply that says so (see `_asks_for_resend`)
                             raise
                     logger.exception("Stream failed after %d chars", len(step_text))
                     if not step_text.strip():
@@ -2018,20 +2041,14 @@ class Agent:
 
                 if not response.has_tool_calls:
                     if not step_text.strip():
-                        if call_sids:
-                            # The outer handler turns this into the placed-call text
+                        give_up = blank_retried or bool(call_sids)  # a ringing call is reported at once
+                        _log_blank_reply(response, retried=give_up)
+                        if give_up:
+                            # The outer handler says what the turn did, when it did something
                             raise LLMError("the reply step completed with no text")
-                        blank_text = _blank_reply_text(response, retried=blank_retried, ran_tools=ran_tools)
-                        if blank_text is None:
-                            blank_retried = True
-                            continue
-                        separator = _step_separator(full_text)
-                        full_text += separator + blank_text
-                        # Before the yield: a client gone during it still leaves the text saved
-                        step_text = blank_text
-                        yield StreamChunk(StreamEventType.TEXT, separator + blank_text)
-                        reply = blank_text
-                        break
+                        blank_retried = True
+                        await self._ask_for_blank_reply(session)
+                        continue
                     reply = step_text
                     reply_response = response
                     break
@@ -2050,7 +2067,6 @@ class Agent:
                 skills_loaded: list[str] = []
                 found: list[str] = []  # tools find_tools reported this step
                 for tool_call in response.tool_calls:
-                    ran_tools = True
                     yield StreamChunk(StreamEventType.TOOL_START, f"Using {tool_call.name}...")
                     result = await self._execute_tool(
                         tool_call, user_id, channel, channel_user_id=channel_user_id, turn=turn
@@ -2061,6 +2077,7 @@ class Agent:
                         tool_call_id=result.tool_call_id,
                     )
                     await self._sessions.add_message(session, result_msg)
+                    acted = acted or _acted(tool_call, result)
                     sid = _placed_call_sid(tool_call.name, result)
                     if sid and sid not in call_sids:
                         call_sids.append(sid)
@@ -2124,17 +2141,17 @@ class Agent:
                 await self._save_interrupted(session, step_text)
             raise
         except Exception:
-            if not call_sids:
+            unfinished = _unfinished_text(call_sids, acted=acted)
+            if unfinished is None:
                 raise
-            # As on the non-stream path: a call is already ringing, and an error would hide it
-            # from the channel, which then never waits for its report.
-            logger.exception("Streamed turn failed after it placed %s", call_sids)
+            # As on the non-stream path: an error would hide what the turn did
+            logger.exception("Streamed turn failed after its tools ran (placed calls: %s)", call_sids)
             # The client already received whatever was streamed, so the notice follows it
-            tail = ("\n\n" if full_text.strip() else "") + _CALL_PLACED_THEN_FAILED_TEXT
+            tail = ("\n\n" if full_text.strip() else "") + unfinished
             full_text += tail
             yield StreamChunk(StreamEventType.TEXT, tail)
             # The failed step's text is in no saved message: it goes with the notice
-            reply = step_text + ("\n\n" if step_text.strip() else "") + _CALL_PLACED_THEN_FAILED_TEXT
+            reply = step_text + ("\n\n" if step_text.strip() else "") + unfinished
 
         if budget_stop is not None:
             # A refusal, not a reply (PR #366 review): no streamed text, no onboarding question,

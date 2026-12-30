@@ -22,7 +22,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any
 
-from pincer.channels.base import BaseChannel, ChannelType, IncomingMessage, MessageHandler
+from pincer.channels.base import TURN_FAILED_TEXT, BaseChannel, ChannelType, IncomingMessage, MessageHandler
 from pincer.channels.slack_formatters import build_approval_blocks, markdown_to_mrkdwn
 
 if TYPE_CHECKING:
@@ -352,7 +352,7 @@ class SlackChannel(BaseChannel):
             response = await self._handler(incoming)
         except Exception:
             logger.exception("Agent error for Slack user %s", slack_user_id)
-            response = "⚠️ Something went wrong. Please try again."
+            response = TURN_FAILED_TEXT
 
         if response:
             try:
