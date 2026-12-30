@@ -61,6 +61,7 @@ except ImportError:
 from pincer.channels import whatsapp_store
 from pincer.channels.approval_text import new_answer_code, norm_emoji, parse_coded_yes_no, parse_yes_no
 from pincer.channels.base import (
+    TURN_FAILED_TEXT,
     BaseChannel,
     ChannelType,
     IncomingMessage,
@@ -671,13 +672,13 @@ class WhatsAppChannel(BaseChannel):
         except Exception:
             logger.debug("WA progress edit failed", exc_info=True)
 
-    async def _finalize_progress(self, user_id: str) -> None:
-        """Mark the status message as done once the final reply is about to land."""
+    async def _finalize_progress(self, user_id: str, *, failed: bool = False) -> None:
+        """Mark the status message as done, or as failed, once the final reply is about to land."""
         state = self._progress.pop(user_id, None)
         if not state or not self._client:
             return
         tools = state.get("tools") or []
-        summary = f"✅ Done — {len(tools)} step(s)"
+        summary = f"⚠️ Stopped — {len(tools)} step(s)" if failed else f"✅ Done — {len(tools)} step(s)"
         try:
             new_msg = _WAMessageProto()
             new_msg.conversation = summary
@@ -1499,8 +1500,14 @@ class WhatsAppChannel(BaseChannel):
             if self._handler:
                 token = _active_group.set((sender_phone, (chat_user, chat_server))) if is_group else None
                 try:
-                    response = await self._handler(incoming)
-                    await self._finalize_progress(sender_phone)
+                    failed = False
+                    try:
+                        response = await self._handler(incoming)
+                    except Exception:
+                        logger.exception("Agent error for WhatsApp user %s", sender_phone)
+                        failed = True
+                        response = TURN_FAILED_TEXT
+                    await self._finalize_progress(sender_phone, failed=failed)
                 finally:
                     if token is not None:
                         _active_group.reset(token)
@@ -1510,7 +1517,7 @@ class WhatsAppChannel(BaseChannel):
                         self._remember_pincer_message(await client.send_message(reply_jid, chunk))
                     logger.debug("WA reply sent to %s (%d chars)", chat_jid, len(response))
                 else:
-                    logger.debug("WA handler returned empty response")
+                    logger.warning("WA handler returned an empty response; nothing sent to %s", chat_jid)
             else:
                 logger.warning("WA no handler registered")
 

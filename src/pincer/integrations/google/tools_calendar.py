@@ -18,6 +18,7 @@ from pincer.core.clock import CALL_TIMEZONE_KEY, load_zone
 from pincer.integrations.google import calendar_writer
 from pincer.integrations.google.calendar_conflicts import (
     ALLOW_OVERLAP_DESCRIPTION,
+    ASK_FOR_TIME_RULE,
     CHECK_TIMEOUT_S,
     OVERLAP_RULE,
     OwnEvent,
@@ -1125,7 +1126,7 @@ def register_calendar_tools(registry: ToolRegistry, factory: GoogleServiceFactor
             "event keeps its ID. Use this — not google__create_event — for any change to an event; without "
             "the ID, find it first with google__search_events (and calendar_id, if not primary). "
             "Times without a UTC offset are read in the calendar's timezone, as listed; the event keeps "
-            "its own timezone." + OVERLAP_RULE
+            "its own timezone." + ASK_FOR_TIME_RULE + OVERLAP_RULE
         ),
         handler=_h(google__update_event),
         parameters={

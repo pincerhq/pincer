@@ -80,6 +80,9 @@ class IncomingMessage:
 # Type for the callback the channel calls when a message arrives
 MessageHandler = Callable[[IncomingMessage], Awaitable[str]]
 
+# What the user gets when the handler raised: a failed turn is never silent (issue #345)
+TURN_FAILED_TEXT = "⚠️ Something went wrong. Please try again."
+
 
 class BaseChannel(ABC):
     """Abstract messaging channel."""

@@ -14,6 +14,7 @@ import pytest
 from pincer.config import Settings
 from pincer.config.main import _RelaxedSettings
 from pincer.core.agent import (
+    _BLANK_REPLY_TEXT,
     _CALL_PLACED_THEN_FAILED_TEXT,
     _HEADLESS_LLM_ERROR_TEXT,
     _SESSION_CLEARED_TEXT,
@@ -905,6 +906,95 @@ async def test_a_completed_stream_with_text_is_delivered_and_saved(
     assert chunks[-1].content == "Hello there"
     session = await session_manager.get_or_create("user1", "test")
     assert session.messages[-1].content == "Hello there"
+
+
+def _greets() -> LLMResponse:
+    return LLMResponse(
+        content="",
+        tool_calls=[ToolCall(id="g1", name="greet", arguments={"name": "Ann"})],
+        model="test",
+        stop_reason="tool_use",
+    )
+
+
+def _blank(content: str = "") -> LLMResponse:
+    return LLMResponse(content=content, model="test", output_tokens=1, stop_reason="end_turn")
+
+
+async def _reply(agent: Agent, *, streamed: bool) -> str:
+    """The turn's reply on either path; a streamed one must equal its joined TEXT chunks."""
+    if not streamed:
+        return (await agent.handle_message("user1", "test", "hi", memory=False)).text
+    chunks = [c async for c in agent.handle_message_stream("user1", "test", "hi", memory=False)]
+    assert chunks[-1].type == StreamEventType.DONE
+    assert chunks[-1].content == "".join(c.content for c in chunks if c.type == StreamEventType.TEXT)
+    return chunks[-1].content
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_blank_reply_after_a_tool_is_asked_for_once_more(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, streamed
+):
+    """Issue #345, test 6: the event was moved, and no response was returned."""
+    mock_llm.complete.side_effect = [_greets(), _blank(), _DONE]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+
+    assert await _reply(agent, streamed=streamed) == "done"
+
+    session = await session_manager.get_or_create("user1", "test")
+    assert [m.role for m in session.messages] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL_RESULT,  # the tool ran once
+        MessageRole.ASSISTANT,  # and the blank response was not saved
+    ]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("content", ["", " \n"])
+async def test_two_blank_replies_after_a_tool_give_a_fixed_reply(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, streamed, content
+):
+    mock_llm.complete.side_effect = [_greets(), _blank(content), _blank(content)]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+
+    assert (await _reply(agent, streamed=streamed)).strip() == _BLANK_REPLY_TEXT
+
+    session = await session_manager.get_or_create("user1", "test")
+    assert [m.content for m in session.messages if m.role == MessageRole.ASSISTANT] == ["", _BLANK_REPLY_TEXT]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_two_blank_replies_without_a_tool_are_an_error(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, streamed
+):
+    mock_llm.complete.side_effect = [_blank(), _blank()]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+
+    with pytest.raises(LLMError, match="no text"):
+        await _reply(agent, streamed=streamed)
+
+
+async def test_a_blank_reply_after_placing_a_call_returns_the_call(settings, mock_llm, session_manager, cost_tracker):
+    mock_llm.complete.side_effect = [_two_dials_then_text()[0], _blank()]
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, _dialing_registry(_DIAL_RESULTS))
+
+    result = await agent.handle_message("user1", "test", "call them", memory=False)
+
+    assert result.text == _CALL_PLACED_THEN_FAILED_TEXT
+    assert result.call_sids == ["CA9"]
+
+
+async def test_a_blank_reply_on_a_phone_call_is_left_to_the_call(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry
+):
+    mock_llm.complete.side_effect = [_blank()]
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+
+    assert (await agent.handle_message("user1", "voice", "hi", memory=False)).text == ""
 
 
 async def _placed_call_reply_chunks(agent, session_manager) -> tuple[list[str], str, str]:

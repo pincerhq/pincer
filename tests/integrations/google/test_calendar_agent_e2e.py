@@ -45,7 +45,7 @@ from calendar_support import BUILTIN_CALENDAR_TOOLS
 from integrations.google.fake_calendar import FakeCalendarFactory, FakeCalendarService
 from pincer.config import Settings
 from pincer.config.pricing import load_price_table
-from pincer.core.agent import Agent
+from pincer.core.agent import _BLANK_REPLY_TEXT, Agent
 from pincer.core.session import SessionManager
 from pincer.llm.base import BaseLLMProvider, LLMMessage, LLMResponse, MessageRole, ToolCall
 from pincer.llm.cost_tracker import CostTracker
@@ -269,6 +269,28 @@ async def test_create_then_move_updates_the_one_event(tmp_path, fake, berlin_set
     assert len(events) == 1, [(e["summary"], e["start"]) for e in events]
     assert fake.start_of("primary", events[0]["id"]) == _kyiv(day, "17:00")
     assert not any(BUILTIN_CALENDAR_TOOLS & names for names in llm.offered)
+
+
+async def test_a_move_answered_with_blank_text_still_gets_a_reply(
+    tmp_path, fake, berlin_settings, registry, costs, monkeypatch
+) -> None:
+    """Issue #345, test 6 on WhatsApp: the event moved, but no response was returned."""
+    llm = ScriptedLLM()
+    sessions = await _sessions(tmp_path)
+    try:
+        agent = _agent(berlin_settings, llm, sessions, costs, registry)
+        day = _tomorrow()
+        await _say(agent, "whatsapp", f'create "Standup" on {day} at 10:00')
+        say = llm._say
+        monkeypatch.setattr(llm, "_say", lambda _text: say(""))
+        reply = await agent.handle_message(OWNER, "whatsapp", 'move "Standup" to 16:00', memory=False)
+    finally:
+        await sessions.close()
+
+    assert reply.text == _BLANK_REPLY_TEXT
+    assert reply.tool_calls_made == 1
+    (event,) = fake.events_on("primary")
+    assert fake.start_of("primary", event["id"]) == _kyiv(day, "16:00")
 
 
 async def test_rename_from_another_channel_renames_the_event(tmp_path, fake, berlin_settings, registry, costs) -> None:

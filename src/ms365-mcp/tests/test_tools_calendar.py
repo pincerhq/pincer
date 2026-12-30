@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -21,10 +22,8 @@ from ms365.tools_calendar import (
     outlook__search_events,
     outlook__tentative_event,
     outlook__update_event,
+    register_calendar_tools,
 )
-
-if TYPE_CHECKING:
-    from unittest.mock import MagicMock
 
 
 @pytest.mark.asyncio
@@ -133,6 +132,16 @@ async def test_update_event(mock_client: MagicMock) -> None:
     mock_client.patch.return_value = {}
     result = await outlook__update_event(mock_client, event_id="evt-1", subject="Updated Meeting")
     assert "updated" in result
+
+
+def test_update_description_asks_for_a_missing_new_time() -> None:
+    registry = MagicMock()
+    register_calendar_tools(registry, AsyncMock())
+    (text,) = [
+        c.kwargs["description"] for c in registry.register.call_args_list if c.kwargs["name"] == "outlook__update_event"
+    ]
+    assert "without saying the new time" in text
+    assert "never pick a time yourself" in text
 
 
 @pytest.mark.asyncio

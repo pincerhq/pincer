@@ -185,6 +185,10 @@ TOOL_LIST_KEY = "tool_list"
 _TURN_LOG = (
     "Chat turn: session=%s requests=%d input=%d cache_read=%d cache_write_5m=%d cache_write_1h=%d output=%d cost=$%.6f"
 )
+# The model ended the turn with no text, twice, after tools ran: says neither that they worked nor that they failed
+_BLANK_REPLY_TEXT = (
+    "I ran the steps for this, but couldn't write a summary. Please check the result before asking again."
+)
 _CALL_PLACED_THEN_FAILED_TEXT = (
     "I placed the call, but then hit an error and could not finish my reply. "
     "The call's result will follow when it ends."
@@ -680,6 +684,27 @@ def _refuse_truncated_output(response: LLMResponse, max_tokens: int) -> None:
     else:
         return
     raise LLMOutputTruncatedError(response.output_tokens, max_tokens)
+
+
+def _blank_reply_text(response: LLMResponse, *, retried: bool, ran_tools: bool) -> str | None:
+    """What to do with a completed response that has neither text nor tool calls (issue #345).
+
+    None: ask once more. The blank response is not saved, so the request is the same one. When it
+    was already asked again: a fixed reply if tools ran, since their effects stand and the user must
+    hear of them, else an error.
+    """
+    logger.warning(
+        "The reply step completed with no text (model=%s stop_reason=%s output_tokens=%d); %s",
+        response.model,
+        response.stop_reason,
+        response.output_tokens,
+        "giving up" if retried else "asking once more",
+    )
+    if not retried:
+        return None
+    if not ran_tools:
+        raise LLMError("the reply step completed with no text")
+    return _BLANK_REPLY_TEXT
 
 
 def _consent_refused(tool_call: ToolCall) -> ToolResult:
@@ -1372,6 +1397,9 @@ class Agent:
         budget_stop: _BudgetStop | None = None
         last_response: LLMResponse | None = None
         reply_response: LLMResponse | None = None  # the response whose text is the final answer
+        blank_retried = False
+        # A call has its own handling of a turn with nothing to say
+        on_call = call_gate is not None or (channel_name or channel) == "voice"
         consecutive_errors = 0
         recovery = _Recovery()
         repeats = _RepeatedCallGuard(call_gate) if call_gate is not None else None
@@ -1522,7 +1550,7 @@ class Agent:
                         logger.warning("Circuit breaker: %d consecutive tool errors", consecutive_errors)
                         final_text = (
                             response.content
-                            if response.content
+                            if response.content.strip()
                             else "I'm having repeated tool failures. Let me respond with what I have."
                         )
                         break
@@ -1532,6 +1560,17 @@ class Agent:
                 # Continue loop — LLM will see tool results
                 continue
 
+            if not on_call and not response.content.strip():
+                if call_sids:
+                    final_text = _CALL_PLACED_THEN_FAILED_TEXT
+                    break
+                blank_text = _blank_reply_text(response, retried=blank_retried, ran_tools=tool_calls_count > 0)
+                if blank_text is None:
+                    blank_retried = True
+                    continue
+                final_text = blank_text
+                break
+
             # No tool calls — we have the final answer
             final_text = response.content
             reply_response = response
@@ -1540,7 +1579,7 @@ class Agent:
             # Loop exhausted
             final_text = (
                 last_response.content
-                if last_response and last_response.content
+                if last_response and last_response.content.strip()
                 else "I seem to be going in circles. Let me give you what I have so far."
             )
 
@@ -1908,6 +1947,8 @@ class Agent:
         reply = ""  # the reply: saved as the turn's final assistant message
         reply_response: LLMResponse | None = None  # the response `reply` came from, when it came whole
         step_text = ""  # what the current step streamed
+        blank_retried = False
+        ran_tools = False
         ending: str | None = None  # no request answers the turn's last tools
         budget_stop: _BudgetStop | None = None
         try:
@@ -1977,9 +2018,20 @@ class Agent:
 
                 if not response.has_tool_calls:
                     if not step_text.strip():
-                        # An empty reply is never sent: the outer handler turns this into
-                        # the placed-call text when a call is ringing
-                        raise LLMError("the reply step completed with no text")
+                        if call_sids:
+                            # The outer handler turns this into the placed-call text
+                            raise LLMError("the reply step completed with no text")
+                        blank_text = _blank_reply_text(response, retried=blank_retried, ran_tools=ran_tools)
+                        if blank_text is None:
+                            blank_retried = True
+                            continue
+                        separator = _step_separator(full_text)
+                        full_text += separator + blank_text
+                        # Before the yield: a client gone during it still leaves the text saved
+                        step_text = blank_text
+                        yield StreamChunk(StreamEventType.TEXT, separator + blank_text)
+                        reply = blank_text
+                        break
                     reply = step_text
                     reply_response = response
                     break
@@ -1998,6 +2050,7 @@ class Agent:
                 skills_loaded: list[str] = []
                 found: list[str] = []  # tools find_tools reported this step
                 for tool_call in response.tool_calls:
+                    ran_tools = True
                     yield StreamChunk(StreamEventType.TOOL_START, f"Using {tool_call.name}...")
                     result = await self._execute_tool(
                         tool_call, user_id, channel, channel_user_id=channel_user_id, turn=turn
