@@ -260,7 +260,7 @@ class TestRelayWebSocket:
     def test_repeated_tts_errors_trigger_fallback_and_mark_voice(self):
         """Twilio 64111 ('Error converting tokens to speech') twice → the call
         takes the spoken-apology fallback and the voice is blacklisted so the
-        next call builds Google-fallback TwiML — never a silent call."""
+        next call uses Twilio's default voice — never a silent call."""
         from types import SimpleNamespace
 
         from pincer.voice import voices
@@ -294,6 +294,29 @@ class TestRelayWebSocket:
             assert voices.is_voice_invalid("cr-bad-voice", settings)
         finally:
             voices._reset_validation_cache_for_tests()
+
+    def test_repeated_tts_errors_without_a_configured_voice(self):
+        """Twilio's own voice failed: the call still ends with the apology,
+        and there is no voice of ours to mark unusable."""
+        from types import SimpleNamespace
+
+        from pincer.voice import voices
+
+        voices._reset_validation_cache_for_tests()
+        engine = FakeEngine()
+        _register(engine, "CA_tts_none")
+        app = FastAPI()
+        app.include_router(twiml_server.twilio_router)
+        twiml_server.init_voice_routes(engine, SimpleNamespace(elevenlabs_voice_id="", cr_tts_provider="elevenlabs"))
+        error_msg = {"type": "error", "description": "Error converting tokens to speech, code: 64111"}
+        with TestClient(app).websocket_connect(_signed("/api/apps/twilio/relay")) as ws:
+            ws.send_text(json.dumps({"type": "setup", "callSid": "CA_tts_none", "from": "+1"}))
+            ws.send_text(json.dumps(error_msg))
+            ws.send_text(json.dumps(error_msg))
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "flush"}))
+
+        assert engine.fallbacks == ["CA_tts_none"]
+        assert voices._invalid_voice_ids == set()
 
     def test_single_tts_error_does_not_end_call(self):
         engine = FakeEngine()

@@ -5,8 +5,8 @@ One function builds the <Connect> TwiML for both engines and both directions,
 so a voice/provider change happens in exactly one place. ConversationRelay
 TTS is settings-driven: with an ElevenLabs voice configured (or
 PINCER_CR_TTS_PROVIDER=elevenlabs) the relay speaks with that voice; a voice
-ID that failed startup validation falls back to the Google voice with a
-WARNING — the call still happens (T4.5).
+ID that failed startup validation falls back to Twilio's default voice for
+the language with a WARNING — the call still happens (T4.5).
 """
 
 from __future__ import annotations
@@ -32,6 +32,18 @@ def _extract_host(base_url: str) -> str:
     return host.rstrip("/")
 
 
+def _usable_relay_voice(settings: Any, language: str, provider: str) -> str:
+    """The `voice` attribute value, or "" to omit it so Twilio applies its own
+    default voice for the language: no ElevenLabs voice is configured, or it
+    failed startup validation or live synthesis (Twilio 64111)."""
+    from pincer.voice.language import elevenlabs_voice_for, relay_voice_attr
+    from pincer.voice.voices import is_voice_invalid
+
+    if provider == "elevenlabs" and is_voice_invalid(elevenlabs_voice_for(settings, language), settings):
+        return ""
+    return relay_voice_attr(settings, language, provider)
+
+
 def build_connect_twiml(
     settings: Any,
     call_sid: str = "",
@@ -47,13 +59,11 @@ def build_connect_twiml(
     from pincer.voice.language import (
         CR_PROVIDER_ATTR,
         cr_tts_provider,
+        elevenlabs_voice_for,
         relay_language,
-        relay_voice_attr,
         resolve_call_language,
         supported_languages,
-        voice_for,
     )
-    from pincer.voice.voices import is_voice_invalid
     from pincer.voice.webhook_auth import WS_MONITOR_PATH, WS_RELAY_PATH, WS_STREAM_PATH, signed_ws_query
 
     lang = resolve_call_language(settings, language)
@@ -105,19 +115,18 @@ def build_connect_twiml(
         relay_auth = signed_ws_query(settings, WS_RELAY_PATH).replace("&", "&amp;")
         relay_url = f"wss://{_extract_host(base_url)}/api/apps/twilio/relay{relay_auth}"
         provider = cr_tts_provider(settings, lang)
-        voice_attr = f' voice="{relay_voice_attr(settings, lang, provider)}"'
-        if provider == "elevenlabs" and is_voice_invalid(voice_for(settings, lang), settings):
-            # Voice failed startup validation or live synthesis (Twilio 64111).
-            # Omitting the attribute makes Twilio apply its documented
+        voice = _usable_relay_voice(settings, lang, provider)
+        voice_attr = f' voice="{voice}"' if voice else ""
+        if not voice and elevenlabs_voice_for(settings, lang):
+            # Configured but unusable. Omitting the attribute makes Twilio apply its documented
             # per-language default ElevenLabs voice — a guaranteed-valid
             # pairing in every supported language (better than Google, which
             # doesn't cover the full ConversationRelay language matrix).
             logger.warning(
                 "Configured ElevenLabs voice %s is unusable — using Twilio's default %s ElevenLabs voice",
-                voice_for(settings, lang),
+                elevenlabs_voice_for(settings, lang),
                 relay_language(lang),
             )
-            voice_attr = ""
 
         # No robotic <Say> pre-roll on ConversationRelay: the call opening
         # (introduction + consent/AI-disclosure, Sprint 0) is passed as
@@ -141,8 +150,8 @@ def build_connect_twiml(
             if other == lang:
                 continue
             other_provider = cr_tts_provider(settings, other)
-            other_voice = relay_voice_attr(settings, other, other_provider)
-            if other_provider == "elevenlabs" and is_voice_invalid(voice_for(settings, other), settings):
+            other_voice = _usable_relay_voice(settings, other, other_provider)
+            if not other_voice:
                 continue  # Twilio's per-language default voice is the safe fallback
             language_elements += (
                 f'<Language code="{relay_language(other)}" '
