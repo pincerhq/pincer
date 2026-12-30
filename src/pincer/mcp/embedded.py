@@ -8,6 +8,7 @@ This thin shell wires MCPServiceCore to the running agent:
 - Registers agent's built-in tools for server-side export
 - Registers live data resources (memory, calendar, email summaries)
 - Registers ask_user as a special server-side tool
+- Answers connected servers' sampling requests with the agent's LLM
 - Handles agent.mcp_shell reference for status/health access
 
 Usage (inside cli.py / _run_agent)::
@@ -29,6 +30,7 @@ from pincer.mcp.config import mcp_tool_name, missing_export_log_level
 if TYPE_CHECKING:
     from pincer.core.agent import Agent
     from pincer.mcp.config import MCPConfig
+    from pincer.mcp.sampling import LLMBackend
 
 logger = logging.getLogger("pincer.mcp.embedded")
 
@@ -72,6 +74,7 @@ class EmbeddedMCPShell:
             config=self._mcp_config,
             approval_backend=approval_backend,
             client_tool_registry=agent.tool_registry,
+            llm_backend=self._build_llm_backend(),
             audit_log=getattr(agent, "_audit_log", None),
         )
 
@@ -113,6 +116,21 @@ class EmbeddedMCPShell:
             self._core = None
 
     # ── Private helpers ────────────────────────────────────────────────────────
+
+    def _build_llm_backend(self) -> LLMBackend | None:
+        """What answers connected servers' sampling requests: the agent's own LLM, or None when
+        sampling is off."""
+        from pincer.mcp.sampling import build_agent_backend, enabled_sampling
+
+        if enabled_sampling(self._mcp_config) is None:
+            return None
+        agent = self._agent
+        return build_agent_backend(
+            self._mcp_config,
+            agent._llm,  # noqa: SLF001
+            agent._costs,  # noqa: SLF001
+            agent._settings,  # noqa: SLF001
+        )
 
     def _register_agent_tools_for_export(self) -> None:
         """Register agent built-in tools in the server-side registry for MCP export."""

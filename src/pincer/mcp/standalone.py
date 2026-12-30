@@ -27,10 +27,11 @@ from typing import TYPE_CHECKING, Any
 
 from pincer.mcp.config import DEFAULT_SAMPLING_MODEL, mcp_tool_name
 from pincer.mcp.sampling import (
-    SAMPLING_MODEL_UNPRICED,
     SAMPLING_PROVIDER,
     MeteringUnavailableBackend,
     StandaloneLLMBackend,
+    enabled_sampling,
+    refuse_unpriced,
 )
 
 if TYPE_CHECKING:
@@ -178,12 +179,8 @@ class StandaloneMCPShell:
 
     async def _build_llm_backend(self) -> LLMBackend | None:
         """The sampling backend, set up once at startup: None when sampling is off or has no API key."""
-        server_cfg = getattr(self._config, "server", None)
-        if server_cfg is None:
-            return None
-
-        sampling_cfg = getattr(server_cfg, "sampling", None)
-        if sampling_cfg is None or not getattr(sampling_cfg, "enabled", False):
+        sampling_cfg = enabled_sampling(self._config)
+        if sampling_cfg is None:
             return None
 
         from pydantic import SecretStr
@@ -214,15 +211,11 @@ class StandaloneMCPShell:
             )
             await provider.close()
             return MeteringUnavailableBackend()
-        model = getattr(sampling_cfg, "model", DEFAULT_SAMPLING_MODEL)
+        model = sampling_cfg.model or DEFAULT_SAMPLING_MODEL
         if model not in prices:
-            logger.error(
-                "MCP sampling: no [pricing] entry for the sampling model %r; every sampling request will be refused",
-                model,
-            )
             await provider.close()
             await costs.close()
-            return MeteringUnavailableBackend(SAMPLING_MODEL_UNPRICED.format(model=model))
+            return refuse_unpriced(model)
         return StandaloneLLMBackend(provider, costs, default_model=model, prices=prices)
 
     def _register_standalone_tools(self) -> None:

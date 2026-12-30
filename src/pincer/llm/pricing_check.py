@@ -53,26 +53,35 @@ class ModelUse:
 def models_to_price(settings: Settings, config_dir: Path | None = None) -> list[ModelUse]:
     """Every model Pincer will call that costs money: the chat model of every provider with
     credentials, the summary model, the voice turn model when voice is on, and the MCP
-    sampling model when the standalone MCP server would sample (its toml read from `config_dir`,
-    default cwd, plus the MCP env switches). A free provider (a keyless compatible endpoint) is
+    sampling models when the standalone MCP server or the agent would sample (the toml read from
+    `config_dir`, default cwd, plus the MCP env variables). A free provider (a keyless compatible endpoint) is
     left out, and so is a claude-* id an OpenAI-wire provider would never send. `daily_budget_usd` plays no part."""
     uses = [use for use in _model_uses(settings) if not is_free_provider(settings, use.provider)]
     return uses + _sampling_uses(settings, config_dir)
 
 
 def _sampling_uses(settings: Settings, config_dir: Path | None) -> list[ModelUse]:
-    """The standalone MCP server's sampling model, which calls the Anthropic API directly, when
-    it would sample by the toml and the MCP env switches the runtime honours (`sampling_model`,
-    which reads the switches from os.environ and then .env, without copying .env into
-    os.environ). An unreadable or malformed MCP config gives no model: the MCP
-    config's own load reports it, and this check must not crash startup over it."""
-    from pincer.mcp.config import sampling_model
-    from pincer.mcp.sampling import SAMPLING_PROVIDER
+    """The models MCP sampling calls, by the toml and the MCP env variables the runtime honours
+    (`sampling_use`, which reads .env without copying it into os.environ): the standalone server
+    calls the Anthropic API directly, the agent its default provider. An unreadable or malformed
+    MCP config gives no model: the MCP config's own load reports it, and this check must not crash
+    startup over it."""
+    from pincer.mcp.config import DEFAULT_SAMPLING_MODEL, sampling_use
+    from pincer.mcp.sampling import SAMPLING_PROVIDER, agent_sampling_model
 
-    model = sampling_model(config_dir)
-    if model is None or not has_credentials(settings, SAMPLING_PROVIDER):
+    use = sampling_use(config_dir)
+    if use is None:
         return []
-    return [ModelUse(SAMPLING_PROVIDER, model, "sampling")]
+    targets: list[tuple[str, str]] = []
+    if use.standalone:
+        targets.append((SAMPLING_PROVIDER, use.model or DEFAULT_SAMPLING_MODEL))
+    if use.agent:
+        targets.append((settings.default_provider, agent_sampling_model(settings, use.model)))
+    return [
+        ModelUse(name, model, "sampling")
+        for name, model in dict.fromkeys(targets)
+        if has_credentials(settings, name) and not is_free_provider(settings, name)
+    ]
 
 
 def _model_uses(settings: Settings) -> list[ModelUse]:

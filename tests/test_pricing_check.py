@@ -587,7 +587,7 @@ def test_the_sampling_check_agrees_with_the_runtime_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str], toml: str
 ) -> None:
     """The check samples exactly when the runtime's MCP config would, whichever switch decides."""
-    from pincer.mcp.config import load_mcp_config, sampling_model
+    from pincer.mcp.config import load_mcp_config, sampling_use
 
     monkeypatch.setattr("pincer.mcp.config._load_dotenv_into_environ", lambda: None)
     for var, value in env.items():
@@ -595,7 +595,8 @@ def test_the_sampling_check_agrees_with_the_runtime_config(
     (tmp_path / "pincer.toml").write_text(toml, encoding="utf-8")
     runtime = load_mcp_config(tmp_path)
     samples = runtime.enabled and runtime.server.enabled and runtime.server.sampling.enabled
-    assert sampling_model(tmp_path) == (runtime.server.sampling.model if samples else None)
+    use = sampling_use(tmp_path)
+    assert (use.model if use else None) == (runtime.server.sampling.model if samples else None)
 
 
 @pytest.mark.parametrize("local", ["mcp = []\n", "mcp = {}\n", 'mcp = ""\n'])
@@ -630,12 +631,12 @@ def test_sections_that_cant_be_merged_are_logged_not_raised(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, base: str, local: str
 ) -> None:
     """`_merge_mcp_raw` would raise TypeError on these; the check logs them and skips sampling."""
-    from pincer.mcp.config import sampling_model
+    from pincer.mcp.config import sampling_use
 
     config = _with_sampling(_priced(tmp_path, "claude-a"), base)
     (config / "pincer.local.toml").write_text(local, encoding="utf-8")
     with caplog.at_level("WARNING", logger="pincer.mcp.config"):
-        assert sampling_model(config) is None
+        assert sampling_use(config) is None
         assert pricing_problems(_settings(), config) is None
     assert "can't be merged" in caplog.text
 
@@ -644,7 +645,7 @@ def test_sections_that_cant_be_merged_are_logged_not_raised(
 def test_an_unreadable_local_toml_does_not_crash_the_check(tmp_path: Path, kind: str) -> None:
     """The sampling lookup leaves it to the MCP config's own load, like a malformed section; the
     price table, which can't be known without the file, refuses naming it (#370)."""
-    from pincer.mcp.config import sampling_model
+    from pincer.mcp.config import sampling_use
 
     config = _with_sampling(_priced(tmp_path, "claude-a"))
     local = config / "pincer.local.toml"
@@ -658,7 +659,7 @@ def test_an_unreadable_local_toml_does_not_crash_the_check(tmp_path: Path, kind:
     else:
         local.write_text("[mcp\n", encoding="utf-8")
     try:
-        assert sampling_model(config) is None
+        assert sampling_use(config) is None
         problems = pricing_problems(_settings(), config)
         assert problems is not None
         assert problems.startswith(
@@ -778,11 +779,11 @@ def test_the_process_environment_wins_over_the_env_file(tmp_path: Path, monkeypa
 
 def test_an_unreadable_mcp_config_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """The check skips the sampling model, but says why instead of skipping it silently."""
-    from pincer.mcp.config import sampling_model
+    from pincer.mcp.config import sampling_use
 
     (tmp_path / "pincer.local.toml").mkdir()
     with caplog.at_level("WARNING", logger="pincer.mcp.config"):
-        assert sampling_model(tmp_path) is None
+        assert sampling_use(tmp_path) is None
     assert f"MCP config in {tmp_path} can't be read" in caplog.text
     assert "the price check skips the MCP sampling model" in caplog.text
 
@@ -790,6 +791,52 @@ def test_an_unreadable_mcp_config_is_logged(tmp_path: Path, caplog: pytest.LogCa
 def test_a_sampling_model_is_not_checked_without_an_anthropic_key(tmp_path: Path) -> None:
     settings = _settings(anthropic_api_key="", openai_api_key="sk-test", default_provider="openai", openai_model="m")
     assert pricing_problems(settings, _with_sampling(_priced(tmp_path, "claude-a", "m"))) is None
+
+
+# ── the agent samples too (issue #350) ───────────────────────────────────────
+
+_AGENT_SAMPLING = (
+    '[mcp.server.sampling]\nenabled = true\nmodel = "claude-s"\n[[mcp.servers]]\nname = "x"\ncommand = "x"\n'
+)
+_OPTED_IN = _AGENT_SAMPLING + "sampling = true\n"
+
+
+def test_the_agents_sampling_model_is_checked_without_the_export(tmp_path: Path) -> None:
+    assert _first_line(pricing_problems(_settings(), _with_sampling(_priced(tmp_path, "claude-a"), _OPTED_IN))) == (
+        _SAMPLING_UNPRICED
+    )
+
+
+@pytest.mark.parametrize(
+    "toml",
+    [
+        _AGENT_SAMPLING,
+        _OPTED_IN + "enabled = false\n",
+        _OPTED_IN.replace("sampling]\nenabled = true", "sampling]\nenabled = false"),
+        "[mcp]\nenabled = false\n" + _OPTED_IN,
+    ],
+    ids=["no-opt-in", "server-disabled", "sampling-off", "mcp-off"],
+)
+def test_the_agents_sampling_model_is_not_checked_when_no_server_can_sample(tmp_path: Path, toml: str) -> None:
+    assert pricing_problems(_settings(), _with_sampling(_priced(tmp_path, "claude-a"), toml)) is None
+
+
+@pytest.mark.parametrize(("value", "checked"), [("true", True), ("false", False)])
+def test_an_env_server_decides_over_the_toml_one_of_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str, checked: bool
+) -> None:
+    monkeypatch.setenv("PINCER_MCP_SERVER_1_NAME", "x")
+    monkeypatch.setenv("PINCER_MCP_SERVER_1_COMMAND", "x")
+    monkeypatch.setenv("PINCER_MCP_SERVER_1_SAMPLING", value)
+    toml = _AGENT_SAMPLING if checked else _OPTED_IN
+    problems = pricing_problems(_settings(), _with_sampling(_priced(tmp_path, "claude-a"), toml))
+    assert (problems is not None) is checked
+
+
+def test_on_an_openai_default_the_agents_own_sampling_model_is_the_one_checked(tmp_path: Path) -> None:
+    """claude-s is never sent there, so only the provider's own model needs a price."""
+    settings = _settings(anthropic_api_key="", openai_api_key="sk-test", default_provider="openai", openai_model="m")
+    assert pricing_problems(settings, _with_sampling(_priced(tmp_path, "claude-a", "m"), _OPTED_IN)) is None
 
 
 # ── gpt-6 on the Responses API (slice 8): nothing to refuse ──────────────────

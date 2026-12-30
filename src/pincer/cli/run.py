@@ -744,14 +744,17 @@ async def _build_core(settings: Settings) -> CoreComponents:
 
         mcp_cfg = _mcp_cfg  # already loaded above; avoids re-reading config files
         if mcp_cfg is not None and mcp_cfg.enabled and mcp_cfg.servers:
-            # No sampling_handler: `pincer run` has no sampling LLM backend yet (#350), so it doesn't
-            # advertise sampling and connected servers can't sample. `pincer mcp serve` does.
+            from pincer.mcp.sampling import build_agent_backend, build_sampling_handler, client_sampling_handler
+
+            # Servers that opted in can sample through the agent's own LLM
+            sampling = build_sampling_handler(mcp_cfg, build_agent_backend(mcp_cfg, llm, cost_tracker, settings))
             mcp_manager = MCPClientManager(
                 config=mcp_cfg,
                 tool_registry=tools,
                 audit_logger=audit_logger,
                 local_upload_root=_workspace_local(settings) / "uploads",
                 local_file_fetch=_workspace_fetch(settings),
+                sampling_handler=client_sampling_handler(mcp_cfg, sampling),
             )
             connection_results = await mcp_manager.start()
             for server_name, ok in connection_results.items():

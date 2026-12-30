@@ -47,6 +47,13 @@ class CostTracker:
         self._service = None
 
     @property
+    def prices(self) -> PriceTable:
+        """The price table calls are recorded with; raises when the tracker was built without one."""
+        if self._prices is None:
+            raise RuntimeError("CostTracker has no price table: pass prices= to record LLM calls")
+        return self._prices
+
+    @property
     def service(self) -> CostService:
         if self._service is None:
             raise RuntimeError("CostTracker not initialized")

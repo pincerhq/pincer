@@ -28,6 +28,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MCP servers can sample through the agent's LLM under `pincer run` (#350).**
+  Only `pincer mcp serve` answered sampling requests before. With
+  `[mcp.server.sampling]` enabled, a server with `sampling = true` now gets its
+  answer from the default provider, with failover, within `budget_per_day` and
+  `PINCER_DAILY_BUDGET_USD`, and calls to priced models are in the cost log. **If
+  you already have both switches on, such servers start spending under
+  `pincer run`**, which refuses to start when the sampling model has no
+  `[pricing]` entry. On a default provider other than `anthropic`, its own model
+  is used when `model` is not set, and in place of a `claude-*` one on an
+  OpenAI-wire provider. For code using `pincer.mcp`: `AgentLLMBackend` takes the
+  LLM, cost tracker, settings and model, and `MCPSamplingConfig.model` is empty
+  when not set.
+- **MCP sampling counts requests the server dropped (#350).** A request cancelled
+  while the LLM was answering, e.g. by a tool timeout, was billed but counted
+  against neither budget. A reply that used up `max_tokens` with no text is now
+  an error, not an empty answer.
 - Dashboard: **Settings** loads and saves the app settings again, and
   **Account** has a "My settings" section for the identity's own, such as its
   mailbox. Both are drawn from `/api/settings/schema`. The old form called
@@ -1763,8 +1779,7 @@ mounting a directory. Install the new `remote-skills` extra
     server picks the prompts and spends Pincer's LLM key and budget. Any value
     other than an unquoted `true` / `false` (e.g. `"false"`) is a config error.
   - Pincer advertises the sampling capability only when sampling is enabled and
-    has an LLM to answer with. `pincer run` and the embedded shell have none yet
-    (#350), so they don't advertise it, and log a warning if it is enabled.
+    has an LLM to answer with, and logs a warning if it is enabled without one.
   - The configured `model` always answers; a server's model preferences don't
     override it. The server's system prompt is sent as the system prompt, and
     the reply names the model that answered and why it stopped.
