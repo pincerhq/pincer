@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from ms365.calendar_conflicts import (
     ALLOW_OVERLAP_DESCRIPTION,
+    ASK_FOR_TIME_RULE,
     OVERLAP_RULE,
     OwnEvent,
     Span,
@@ -502,7 +503,7 @@ def register_calendar_tools(registry: ToolRegistry, resolve_client: ClientResolv
     )
     registry.register(
         name="outlook__update_event",
-        description="Update fields on an existing calendar event." + OVERLAP_RULE,
+        description="Update fields on an existing calendar event." + ASK_FOR_TIME_RULE + OVERLAP_RULE,
         handler=_h(outlook__update_event),
         parameters={
             "type": "object",

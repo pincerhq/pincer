@@ -9,8 +9,9 @@ the CLI, image generation) do not change. New code uses the service directly.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
+from pincer.config.pricing import UnpricedModelError
 from pincer.db import ensure_schema_current
 from pincer.db.engine import get_database_url
 from pincer.exceptions import BudgetCheckFailedError, DailyBudgetReachedError
@@ -45,6 +46,13 @@ class CostTracker:
         """Drop the service. The engine is shared, so the process disposes it
         at shutdown (`dispose_engines`), not each store that used it."""
         self._service = None
+
+    @property
+    def prices(self) -> PriceTable:
+        """The price table calls are recorded with; raises when the tracker was built without one."""
+        if self._prices is None:
+            raise RuntimeError("CostTracker has no price table: pass prices= to record LLM calls")
+        return self._prices
 
     @property
     def service(self) -> CostService:
@@ -98,6 +106,28 @@ class CostTracker:
         return await self.service.get_budget_status()
 
 
+class _Billed(NamedTuple):
+    """What one completed request is priced as."""
+
+    provider: str
+    model: str
+    is_free: bool
+
+
+def _billed(llm: BaseLLMProvider, response: LLMResponse, default_provider: str) -> _Billed:
+    """The provider that actually served the request (a failover may differ from the configured
+    primary) and the model name that was sent; free when the router says that provider is (a
+    keyless local endpoint)."""
+    from pincer.llm.router import LLMRouter
+
+    provider = response.provider or default_provider
+    return _Billed(
+        provider,
+        response.request_model or response.model,
+        llm.is_free(provider) if isinstance(llm, LLMRouter) else False,
+    )
+
+
 async def record_response(
     costs: CostTracker,
     llm: BaseLLMProvider,
@@ -105,21 +135,14 @@ async def record_response(
     default_provider: str,
     session_id: str | None = None,
 ) -> float:
-    """Record one completed request and return its cost.
-
-    It is attributed to the provider that actually served it (a failover may
-    differ from the configured primary), priced under the model name that was
-    sent, and free when the router says that provider is (a keyless local endpoint).
-    """
-    from pincer.llm.router import LLMRouter
-
-    provider = response.provider or default_provider
+    """Record one completed request, priced as `_billed` says, and return its cost."""
+    billed = _billed(llm, response, default_provider)
     return await costs.record(
-        provider=provider,
-        model=response.request_model or response.model,
+        provider=billed.provider,
+        model=billed.model,
         usage=response.usage,
         session_id=session_id,
-        is_free=llm.is_free(provider) if isinstance(llm, LLMRouter) else False,
+        is_free=billed.is_free,
     )
 
 
@@ -171,6 +194,23 @@ class MeteredLLM(BaseLLMProvider):
         )
         await record_response(self._costs, self._llm, response, self._default_provider)
         return response
+
+    def cost_of(self, response: LLMResponse) -> float | None:
+        """What the cost log recorded for a response of `complete`.
+
+        Args:
+            response: The response.
+
+        Returns:
+            USD; None when the model that answered has no price, so the call was not recorded.
+        """
+        billed = _billed(self._llm, response, self._default_provider)
+        if billed.is_free:
+            return 0.0
+        try:
+            return self._costs.prices.cost(billed.provider, billed.model, response.usage)
+        except UnpricedModelError:
+            return None
 
     async def close(self) -> None:
         """Nothing to close: the wrapped provider belongs to whoever built it."""

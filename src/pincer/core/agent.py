@@ -28,7 +28,14 @@ from pincer.config.llm import STRUCTURED_CALL_EFFORT, STRUCTURED_CALL_THINKING, 
 from pincer.config.pricing import TokenUsage
 from pincer.core.approval import ApprovalOutcome, approval_tool_message, as_outcome
 from pincer.core.clock import CALL_TIMEZONE_KEY, current_time_block
-from pincer.core.compaction import LastRequest, SentRequest, choose_halving_cut, droppable_share, kept_summaries
+from pincer.core.compaction import (
+    BLANK_REPLY_PROMPT,
+    LastRequest,
+    SentRequest,
+    choose_halving_cut,
+    droppable_share,
+    kept_summaries,
+)
 from pincer.core.log_once import LogOnce
 from pincer.core.onboarding import (
     EXTRACTION_PROMPT_TEMPLATE,
@@ -74,6 +81,7 @@ from pincer.tools.builtin.find_tools import POOL_CONTEXT_KEY as FIND_TOOLS_POOL_
 from pincer.tools.builtin.find_tools import TOOL_NAME as FIND_TOOLS
 from pincer.tools.builtin.find_tools import found_tools
 from pincer.tools.builtin.language_pref import TOOL_NAME as LANGUAGE_TOOL_NAME
+from pincer.tools.outcome import did_something
 from pincer.tools.path_sandbox import SandboxDenied
 from pincer.utils.shield import shielded
 from pincer.voice.localtime import get_voice_timezone
@@ -186,6 +194,13 @@ TOOL_LIST_KEY = "tool_list"
 _TURN_LOG = (
     "Chat turn: session=%s requests=%d input=%d cache_read=%d cache_write_5m=%d cache_write_1h=%d output=%d cost=$%.6f"
 )
+# A turn that cannot finish after a tool ran: what the tool did stands, so the user must not be told to
+# simply try again (that would book, send or pay twice). True of a tool that only read, too
+_STEPS_RAN_THEN_FAILED_TEXT = (
+    "Some steps for this already ran, but I couldn't finish my reply. Please check the result before asking again."
+)
+# Tools that only look up what the model may use: running one is no step of the user's request
+_INTERNAL_TOOLS = frozenset({FIND_TOOLS, _LOAD_SKILL_TOOL})
 _CALL_PLACED_THEN_FAILED_TEXT = (
     "I placed the call, but then hit an error and could not finish my reply. "
     "The call's result will follow when it ends."
@@ -377,12 +392,13 @@ class _PairRecovery(StrEnum):
     RAISE = "raise"  # not a tool-pairing error
 
 
-def _asks_for_resend(outcome: _PairRecovery, call_sids: list[str]) -> bool:
+def _asks_for_resend(outcome: _PairRecovery, unfinished: str | None) -> bool:
     """Whether a chat turn whose history was rejected ends by asking the user to resend: only when the
-    session was cleared and the turn placed no call. After a dial the resend would dial again, the cleared
-    session no longer showing the call (issue #354); such a turn ends as any failure after a dial does, with
-    the placed-call reply, which the cleared session then keeps."""
-    return outcome is _PairRecovery.CLEARED and not call_sids
+    session was cleared and nothing the turn did stands (``unfinished``, see `_TurnProgress.unfinished_text`).
+    After a dial the resend would dial again, the cleared session no longer showing the call (issue #354); such
+    a turn ends as any failure after a dial or another tool does, with the reply that says so, which the session
+    keeps."""
+    return outcome is _PairRecovery.CLEARED and unfinished is None
 
 
 @dataclass
@@ -681,6 +697,42 @@ def _refuse_truncated_output(response: LLMResponse, max_tokens: int) -> None:
     else:
         return
     raise LLMOutputTruncatedError(response.output_tokens, max_tokens)
+
+
+def _acted(tool_call: ToolCall, result: ToolResult) -> bool:
+    """Whether a tool call did something for the user, or may have (see `did_something`). An internal lookup
+    did not; a dial counts by its SID alone (`_placed_call_sid`)."""
+    if tool_call.name in _INTERNAL_TOOLS | _DIALING_TOOLS:
+        return False
+    return did_something(tool_call.name, result.content, is_error=result.is_error)
+
+
+@dataclass
+class _TurnProgress:
+    """What a turn has already done, for the reply it gives when it cannot finish."""
+
+    on_call: bool = False  # a call has its own handling of a turn with nothing to say
+    call_sids: list[str] = field(default_factory=list)  # the calls it placed
+    acted: bool = False  # another tool did something for the user (never set on a call)
+    blank_retried: bool = False  # the model was asked for a reply it left blank
+
+    def record(self, tool_call: ToolCall, result: ToolResult) -> str:
+        """Note a finished tool call, before anything that can fail (saving its result, say). Returns the
+        SID of the call it placed, or ""."""
+        self.acted = self.acted or (not self.on_call and _acted(tool_call, result))
+        sid = _placed_call_sid(tool_call.name, result)
+        if sid and sid not in self.call_sids:
+            self.call_sids.append(sid)
+        return sid
+
+    @property
+    def unfinished_text(self) -> str | None:
+        """What the turn says instead of failing, or None when nothing it did stands (the error is
+        raised). A ringing call must reach the channel, which waits for its report; the effects of any
+        other tool that ran must reach the user, who would otherwise ask for them again."""
+        if self.call_sids:
+            return _CALL_PLACED_THEN_FAILED_TEXT
+        return _STEPS_RAN_THEN_FAILED_TEXT if self.acted else None
 
 
 def _consent_refused(tool_call: ToolCall) -> ToolResult:
@@ -1368,185 +1420,176 @@ class Agent:
         turn_requests = 0
         tool_calls_count = 0
         turn_text = ""  # the tool steps' text, joined as a streamed turn shows it
-        call_sids: list[str] = []
         final_text = ""
         budget_stop: _BudgetStop | None = None
         last_response: LLMResponse | None = None
         reply_response: LLMResponse | None = None  # the response whose text is the final answer
+        done = _TurnProgress(on_call=call_gate is not None or (channel_name or channel) == "voice")
         calendar_zones = CalendarReplyZones()
         consecutive_errors = 0
         recovery = _Recovery()
         repeats = _RepeatedCallGuard(call_gate) if call_gate is not None else None
 
         # ── ReAct Loop ───────────────────────────────────
-        for _iteration in range(self._settings.max_tool_iterations):
-            # Checked again after every request, tool rounds included: the call that
-            # crossed the limit was recorded, the next one is never made.
-            if turn_requests and (budget_stop := await self._budget_stop()) is not None:
-                final_text = budget_stop.text
-                break
+        last_iteration = self._settings.max_tool_iterations - 1
+        try:
+            for iteration in range(self._settings.max_tool_iterations):
+                # Checked again after every request, tool rounds included: the call that
+                # crossed the limit was recorded, the next one is never made.
+                if turn_requests and (budget_stop := await self._budget_stop()) is not None:
+                    final_text = budget_stop.text
+                    break
 
-            # Proactive sanitization: fix orphaned pairs before they reach the API
-            if await self._repair_tool_pairs(session):
-                # A message it removed (a step's last result, say) took its record with it
-                _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
-
-            try:
-                response: LLMResponse = await self._llm.complete(
-                    messages=recovery.view(session),
-                    tools=tool_schemas,
-                    system=system_prompt,
-                    tool_plan=tool_plan,
-                )
-                last_response = response
-                recovery.settled(session)
-                self._note_request(session, response, system_prompt, tool_schemas, tool_plan=tool_plan)
-                # The image stays in the history for good (see `_image_contents`): dropping
-                # it would change the history under the turn's thinking blocks.
-            except LLMError as e:
-                outcome = await self._recover_from_rejected_history(session, e, recovery)
-                if outcome is _PairRecovery.RETRY:
+                # Proactive sanitization: fix orphaned pairs before they reach the API
+                if await self._repair_tool_pairs(session):
+                    # A message it removed (a step's last result, say) took its record with it
                     _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
-                    continue
-                if _asks_for_resend(outcome, call_sids):
-                    final_text = _SESSION_CLEARED_TEXT
-                    break
-                # A cleared session after a dial goes on to the placed-call reply (see `_asks_for_resend`)
-                if call_sids:
-                    # A call is already ringing: an error response would hide
-                    # it from the channel, which then never waits for its report.
-                    logger.warning("LLM failed after the turn placed %s: %s", call_sids, e)
-                    final_text = _CALL_PLACED_THEN_FAILED_TEXT
-                    break
-                raise
-            except Exception:
-                # A raw SDK or transport error: after a dial it must not hide the ringing call either
-                if not call_sids:
-                    raise
-                logger.exception("LLM request failed after the turn placed %s", call_sids)
-                final_text = _CALL_PLACED_THEN_FAILED_TEXT
-                break
 
-            total_cost += await self._record_cost(response, session.session_id)
-            turn_usage += response.usage
-            turn_requests += 1
-
-            try:
-                _refuse_truncated_output(response, self._settings.max_tokens)
-            except LLMOutputTruncatedError as e:
-                if not call_sids:
-                    raise
-                # As for any LLM error after a dial: the ringing call must reach the channel.
-                logger.warning("LLM failed after the turn placed %s: %s", call_sids, e)
-                final_text = _CALL_PLACED_THEN_FAILED_TEXT
-                break
-
-            # If the LLM wants to use tools
-            if response.has_tool_calls:
-                if response.content.strip():
-                    turn_text += _step_separator(turn_text) + response.content
-                logger.info(
-                    "LLM requested tools: %s",
-                    [tc.name for tc in response.tool_calls],
-                )
-                # Save the assistant's tool-call message
-                assistant_msg = LLMMessage.from_response(response)
-                await self._sessions.add_message(session, assistant_msg)
-
-                # Execute each tool
-                iteration_had_error = False
-                skills_loaded: list[str] = []
-                found: list[str] = []  # tools find_tools reported this step
-                ran_new_call = False
-                for tool_call in response.tool_calls:
-                    tool_calls_count += 1
-                    if repeats is not None and repeats.is_repeat(tool_call):
-                        result = repeats.repeat_result(tool_call)
-                    elif call_gate is not None:
-                        result = await self._execute_call_tool(
-                            tool_call,
-                            user_id,
-                            channel,
-                            channel_user_id,
-                            call_gate,
-                            channel_name=channel_name,
-                            turn=turn,
-                        )
-                        if repeats is not None:
-                            repeats.record(tool_call, result)
-                        ran_new_call = True
-                    else:
-                        result = await self._execute_tool(
-                            tool_call, user_id, channel, channel_name, channel_user_id, turn=turn
-                        )
-
-                    result_msg = LLMMessage(
-                        role=MessageRole.TOOL_RESULT,
-                        content=result.content
-                        if result.is_error
-                        else calendar_zones.record(tool_call.name, result.content),
-                        tool_call_id=result.tool_call_id,
+                try:
+                    response: LLMResponse = await self._llm.complete(
+                        messages=recovery.view(session),
+                        tools=tool_schemas,
+                        system=system_prompt,
+                        tool_plan=tool_plan,
                     )
-                    await self._sessions.add_message(session, result_msg)
-                    if (sid := _placed_call_sid(tool_call.name, result)) and sid not in call_sids:
-                        call_sids.append(sid)
-
-                    if result.is_error:
-                        iteration_had_error = True
-                    else:
-                        _note_reselection(tool_call, result, skills_loaded, found)
-
-                # A batch that also ran a new call goes back to the model, which
-                # has not seen that result yet.
-                if repeats is not None and repeats.exhausted and not ran_new_call:
-                    final_text = repeats.no_progress_line()
-                    break
-
-                if (skills_loaded or found) and call_gate is None:
-                    reselected = await self._reselect_mid_turn(
-                        _reselect_pool(tool_plan, self._tools),
-                        text,
-                        session.messages,
-                        skills_loaded,
-                        session,
-                        selects=selects,
-                        found=found,
-                    )
-                    tool_schemas, rebuild_prompt = _adopt_reselection(
-                        reselected, tool_schemas, tool_plan, result_msg, session.messages
-                    )
-                    if rebuild_prompt:
-                        # Read again: the turn may have changed it (set_preferred_language)
-                        language = await self._preferred_language(user_id, read=read_language)
-                        system_prompt = await build_prompt(_schema_names(tool_schemas), language)
-
-                if iteration_had_error:
-                    consecutive_errors += 1
-                    if consecutive_errors >= _MAX_CONSECUTIVE_ERRORS:
-                        logger.warning("Circuit breaker: %d consecutive tool errors", consecutive_errors)
-                        final_text = (
-                            response.content
-                            if response.content
-                            else "I'm having repeated tool failures. Let me respond with what I have."
-                        )
+                    last_response = response
+                    recovery.settled(session)
+                    self._note_request(session, response, system_prompt, tool_schemas, tool_plan=tool_plan)
+                    # The image stays in the history for good (see `_image_contents`): dropping
+                    # it would change the history under the turn's thinking blocks.
+                except LLMError as e:
+                    outcome = await self._recover_from_rejected_history(session, e, recovery)
+                    if outcome is _PairRecovery.RETRY:
+                        _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
+                        continue
+                    if _asks_for_resend(outcome, done.unfinished_text):
+                        final_text = _SESSION_CLEARED_TEXT
                         break
-                else:
-                    consecutive_errors = 0
+                    # A cleared session after a tool ran goes on to the reply that says so (see `_asks_for_resend`)
+                    raise
 
-                # Continue loop — LLM will see tool results
-                continue
+                total_cost += await self._record_cost(response, session.session_id)
+                turn_usage += response.usage
+                turn_requests += 1
+                _refuse_truncated_output(response, self._settings.max_tokens)
 
-            # No tool calls — we have the final answer
-            final_text = calendar_zones.apply(response.content)
-            reply_response = response if final_text == response.content else None
-            break
-        else:
-            # Loop exhausted
-            final_text = (
-                last_response.content
-                if last_response and last_response.content
-                else "I seem to be going in circles. Let me give you what I have so far."
-            )
+                # If the LLM wants to use tools
+                if response.has_tool_calls:
+                    if response.content.strip():
+                        turn_text += _step_separator(turn_text) + response.content
+                    logger.info(
+                        "LLM requested tools: %s",
+                        [tc.name for tc in response.tool_calls],
+                    )
+                    # Save the assistant's tool-call message
+                    assistant_msg = LLMMessage.from_response(response)
+                    await self._sessions.add_message(session, assistant_msg)
+
+                    # Execute each tool
+                    iteration_had_error = False
+                    skills_loaded: list[str] = []
+                    found: list[str] = []  # tools find_tools reported this step
+                    ran_new_call = False
+                    for tool_call in response.tool_calls:
+                        tool_calls_count += 1
+                        if repeats is not None and repeats.is_repeat(tool_call):
+                            result = repeats.repeat_result(tool_call)
+                        elif call_gate is not None:
+                            result = await self._execute_call_tool(
+                                tool_call,
+                                user_id,
+                                channel,
+                                channel_user_id,
+                                call_gate,
+                                channel_name=channel_name,
+                                turn=turn,
+                            )
+                            if repeats is not None:
+                                repeats.record(tool_call, result)
+                            ran_new_call = True
+                        else:
+                            result = await self._execute_tool(
+                                tool_call, user_id, channel, channel_name, channel_user_id, turn=turn
+                            )
+
+                        done.record(tool_call, result)
+                        result_msg = LLMMessage(
+                            role=MessageRole.TOOL_RESULT,
+                            content=result.content
+                            if result.is_error
+                            else calendar_zones.record(tool_call.name, result.content),
+                            tool_call_id=result.tool_call_id,
+                        )
+                        await self._sessions.add_message(session, result_msg)
+
+                        if result.is_error:
+                            iteration_had_error = True
+                        else:
+                            _note_reselection(tool_call, result, skills_loaded, found)
+
+                    # A batch that also ran a new call goes back to the model, which
+                    # has not seen that result yet.
+                    if repeats is not None and repeats.exhausted and not ran_new_call:
+                        final_text = repeats.no_progress_line()
+                        break
+
+                    if (skills_loaded or found) and call_gate is None:
+                        reselected = await self._reselect_mid_turn(
+                            _reselect_pool(tool_plan, self._tools),
+                            text,
+                            session.messages,
+                            skills_loaded,
+                            session,
+                            selects=selects,
+                            found=found,
+                        )
+                        tool_schemas, rebuild_prompt = _adopt_reselection(
+                            reselected, tool_schemas, tool_plan, result_msg, session.messages
+                        )
+                        if rebuild_prompt:
+                            # Read again: the turn may have changed it (set_preferred_language)
+                            language = await self._preferred_language(user_id, read=read_language)
+                            system_prompt = await build_prompt(_schema_names(tool_schemas), language)
+
+                    if iteration_had_error:
+                        consecutive_errors += 1
+                        if consecutive_errors >= _MAX_CONSECUTIVE_ERRORS:
+                            logger.warning("Circuit breaker: %d consecutive tool errors", consecutive_errors)
+                            final_text = (
+                                response.content
+                                if response.content.strip()
+                                else "I'm having repeated tool failures. Let me respond with what I have."
+                            )
+                            break
+                    else:
+                        consecutive_errors = 0
+
+                    # Continue loop — LLM will see tool results
+                    continue
+
+                if not done.on_call and not response.content.strip():
+                    await self._ask_for_blank_reply(session, response, done, last_step=iteration == last_iteration)
+                    continue
+
+                # No tool calls — we have the final answer
+                final_text = calendar_zones.apply(response.content)
+                reply_response = response if final_text == response.content else None
+                break
+            else:
+                # Loop exhausted
+                final_text = (
+                    last_response.content
+                    if last_response and last_response.content.strip()
+                    else "I seem to be going in circles. Let me give you what I have so far."
+                )
+        except Exception:
+            unfinished = done.unfinished_text
+            if unfinished is None:
+                raise
+            # An error, whatever raised it, would hide what the turn did
+            logger.exception("Turn failed after its tools ran (placed calls: %s)", done.call_sids)
+            final_text = unfinished
+            reply_response = None
 
         # ── Save the reply, with the warm question on a fresh session ──────
         # A budget stop is no reply: it is neither saved, remembered, nor asked after; only the
@@ -1555,8 +1598,8 @@ class Agent:
         if budget_stop is not None:
             await self._sessions.add_message(session, _budget_marker(budget_stop))
         else:
-            final_text = await self._save_reply(
-                session, onboarding, user_id, channel, final_text, streamed=False, response=reply_response
+            final_text = await self._save_chat_reply(
+                done, session, onboarding, user_id, channel, final_text, streamed=False, response=reply_response
             )
             reply = final_text
 
@@ -1574,7 +1617,7 @@ class Agent:
             cost_usd=total_cost,
             tool_calls_made=tool_calls_count,
             model=last_response.model if last_response else "",
-            call_sids=call_sids,
+            call_sids=done.call_sids,
             budget_reached=budget_stop is not None and not budget_stop.check_failed,
             budget_check_failed=budget_stop is not None and budget_stop.check_failed,
             turn_text=turn_text if budget_stop is not None else "",
@@ -1816,6 +1859,29 @@ class Agent:
         text = _BUDGET_REACHED_TEXT.format(limit=self._settings.daily_budget_usd)
         return _BudgetStop(text, _BUDGET_STOPPED_MARKER, check_failed=False)
 
+    async def _ask_for_blank_reply(
+        self, session: Session, response: LLMResponse, done: _TurnProgress, *, last_step: bool
+    ) -> None:
+        """Ask the model, once a turn, for the reply it left blank: the next step sends the prompt. It is kept
+        in the session, since the next response's thinking is bound to the history it was made from; the blank
+        response itself is not saved.
+
+        Raises `LLMError` when there is no asking again: it was asked already, no step is left to send the
+        prompt (``last_step``), or a call is ringing, which is reported at once. The turn's handler then says
+        what the turn did, when it did something."""
+        give_up = done.blank_retried or last_step or bool(done.call_sids)
+        logger.warning(
+            "The reply step completed with no text (model=%s stop_reason=%s output_tokens=%d); %s",
+            response.model,
+            response.stop_reason,
+            response.output_tokens,
+            "giving up" if give_up else "asking once more",
+        )
+        if give_up:
+            raise LLMError("the reply step completed with no text")
+        done.blank_retried = True
+        await self._sessions.add_message(session, LLMMessage(role=MessageRole.USER, context=BLANK_REPLY_PROMPT))
+
     async def _record_cost(self, response: LLMResponse, session_id: str | None) -> float:
         """Record one completed request (see `record_response`) and return its cost."""
         return await record_response(self._costs, self._llm, response, self._settings.default_provider, session_id)
@@ -1907,7 +1973,6 @@ class Agent:
         circuit_broken = False
         recovery = _Recovery()
         response: LLMResponse | None = None
-        call_sids: list[str] = []
         total_cost = 0.0
         turn_usage = TokenUsage()
         turn_requests = 0
@@ -1916,11 +1981,13 @@ class Agent:
         reply = ""  # the reply: saved as the turn's final assistant message
         reply_response: LLMResponse | None = None  # the response `reply` came from, when it came whole
         step_text = ""  # what the current step streamed
+        done = _TurnProgress()
         ending: str | None = None  # no request answers the turn's last tools
         budget_stop: _BudgetStop | None = None
+        last_iteration = self._settings.max_tool_iterations - 1
         try:
             # One streamed request per step, each with the turn's tools and system prompt
-            for _iteration in range(self._settings.max_tool_iterations):
+            for iteration in range(self._settings.max_tool_iterations):
                 # Checked again after every request, as on the non-stream path
                 if turn_requests and (budget_stop := await self._budget_stop()) is not None:
                     break
@@ -1955,11 +2022,11 @@ class Agent:
                         if outcome is _PairRecovery.RETRY:
                             _resurface_after_recovery(tool_plan, tool_schemas, user_msg, recovery.view(session))
                             continue
-                        if _asks_for_resend(outcome, call_sids):
+                        if _asks_for_resend(outcome, done.unfinished_text):
                             yield StreamChunk(StreamEventType.DONE, _SESSION_CLEARED_TEXT, cost_usd=total_cost)
                             return
                         if outcome is _PairRecovery.CLEARED:
-                            # After a dial: straight to the placed-call reply (see `_asks_for_resend`)
+                            # After a tool ran: straight to the reply that says so (see `_asks_for_resend`)
                             raise
                     logger.exception("Stream failed after %d chars", len(step_text))
                     if not step_text.strip():
@@ -1985,9 +2052,8 @@ class Agent:
 
                 if not response.has_tool_calls:
                     if not step_text.strip():
-                        # An empty reply is never sent: the outer handler turns this into
-                        # the placed-call text when a call is ringing
-                        raise LLMError("the reply step completed with no text")
+                        await self._ask_for_blank_reply(session, response, done, last_step=iteration == last_iteration)
+                        continue
                     reply = step_text
                     reply_response = response
                     break
@@ -2010,6 +2076,7 @@ class Agent:
                     result = await self._execute_tool(
                         tool_call, user_id, channel, channel_user_id=channel_user_id, turn=turn
                     )
+                    sid = done.record(tool_call, result)
                     result_msg = LLMMessage(
                         role=MessageRole.TOOL_RESULT,
                         content=result.content
@@ -2018,9 +2085,6 @@ class Agent:
                         tool_call_id=result.tool_call_id,
                     )
                     await self._sessions.add_message(session, result_msg)
-                    sid = _placed_call_sid(tool_call.name, result)
-                    if sid and sid not in call_sids:
-                        call_sids.append(sid)
                     yield StreamChunk(StreamEventType.TOOL_DONE, tool_call.name, sid)
                     if result.is_error:
                         iteration_had_error = True
@@ -2081,17 +2145,17 @@ class Agent:
                 await self._save_interrupted(session, step_text)
             raise
         except Exception:
-            if not call_sids:
+            unfinished = done.unfinished_text
+            if unfinished is None:
                 raise
-            # As on the non-stream path: a call is already ringing, and an error would hide it
-            # from the channel, which then never waits for its report.
-            logger.exception("Streamed turn failed after it placed %s", call_sids)
+            # As on the non-stream path: an error would hide what the turn did
+            logger.exception("Streamed turn failed after its tools ran (placed calls: %s)", done.call_sids)
             # The client already received whatever was streamed, so the notice follows it
-            tail = ("\n\n" if full_text.strip() else "") + _CALL_PLACED_THEN_FAILED_TEXT
+            tail = ("\n\n" if full_text.strip() else "") + unfinished
             full_text += tail
             yield StreamChunk(StreamEventType.TEXT, tail)
             # The failed step's text is in no saved message: it goes with the notice
-            reply = step_text + ("\n\n" if step_text.strip() else "") + _CALL_PLACED_THEN_FAILED_TEXT
+            reply = step_text + ("\n\n" if step_text.strip() else "") + unfinished
 
         if budget_stop is not None:
             # A refusal, not a reply (PR #366 review): no streamed text, no onboarding question,
@@ -2116,7 +2180,8 @@ class Agent:
         # while it streams still leaves the user asked. The reply only: text
         # streamed before a tool call is saved with that call.
         labelled = calendar_zones.apply(reply) if reply_response is not None else reply
-        saved = await self._save_reply(
+        saved = await self._save_chat_reply(
+            done,
             session,
             onboarding,
             user_id,
@@ -2974,6 +3039,30 @@ class Agent:
         else:
             logger.info("onboarding.prompt_already_recorded user=%s channel=%s", user_id, channel)
         return text
+
+    async def _save_chat_reply(
+        self,
+        done: _TurnProgress,
+        session: Session,
+        onboarding: _Onboarding,
+        user_id: str,
+        channel: str,
+        text: str,
+        *,
+        streamed: bool,
+        response: LLMResponse | None = None,
+    ) -> str:
+        """`_save_reply` for a chat turn: when the save fails after a tool did something, the reply is sent
+        unsaved, since an error would ask the user to do it again."""
+        try:
+            return await self._save_reply(
+                session, onboarding, user_id, channel, text, streamed=streamed, response=response
+            )
+        except Exception:
+            if done.unfinished_text is None:
+                raise
+            logger.exception("Could not save the reply of a turn whose tools ran; sending it unsaved")
+            return text
 
     async def _release_onboarding_prompt(self, session: Session, user_id: str, channel: str) -> None:
         """Best-effort undo of this turn's claim after its reply failed to save.

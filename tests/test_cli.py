@@ -14,7 +14,7 @@ def _no_price_check(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests run `run` / `chat` on MagicMock settings, which name no real model to price;
     the price check has its own tests (test_pricing_entry_points)."""
     monkeypatch.setattr("pincer.cli.run.refuse_unpriced_models", lambda settings: None)
-    monkeypatch.setattr("pincer.cli.chat.refuse_unpriced_models", lambda settings: None)
+    monkeypatch.setattr("pincer.cli.chat.refuse_unpriced_models", lambda settings, **_: None)
 
 
 runner = CliRunner()
@@ -602,6 +602,58 @@ async def test_build_core_meters_the_thread_manager_s_llm(monkeypatch: pytest.Mo
     provider.complete.assert_not_awaited()
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_build_core_lets_a_connected_server_sample_through_the_agents_llm(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, enabled: bool
+) -> None:
+    """End to end over stdio: a server that opted in gets its answer from the agent's router,
+    and with sampling off it is refused (issue #350)."""
+    pytest.importorskip("mcp")
+    from unittest.mock import AsyncMock, MagicMock
+
+    from test_mcp_sampling_client import _config
+
+    from pincer.cli.run import _build_core
+    from pincer.config.pricing import load_price_table
+    from pincer.llm.base import LLMResponse
+    from pincer.llm.router import LLMRouter
+    from pincer.mcp.config import MCPSamplingConfig
+
+    settings = _mock_settings_for_build_core(tmp_path)
+    settings.default_provider = "anthropic"
+    settings.fallback_providers = []
+    settings.openai_compatible_provider = settings.anthropic_compatible_provider = ""
+    settings.tool_selection_enabled = False
+    provider = AsyncMock()
+    provider.complete.return_value = LLMResponse(
+        content="42", model="claude-a", provider="anthropic", request_model="claude-a"
+    )
+    monkeypatch.setattr("pincer.llm.router.get_settings", lambda: settings)
+    monkeypatch.setattr(LLMRouter, "_build_pool", lambda self: {"anthropic": provider})
+    monkeypatch.setattr(LLMRouter, "get_summarizer", lambda self: (provider, "claude-a"))
+    tracker = AsyncMock(prices=load_price_table())
+    tracker.budget_reached.return_value = False
+    monkeypatch.setattr("pincer.core.session.SessionManager", MagicMock(return_value=AsyncMock()))
+    monkeypatch.setattr("pincer.llm.cost_tracker.CostTracker", MagicMock(return_value=tracker))
+    monkeypatch.setattr("pincer.security.rate_limiter.get_rate_limiter", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr("pincer.tools.bootstrap.register_default_tools", MagicMock(return_value={}))
+    monkeypatch.setattr("pincer.core.agent.Agent", MagicMock(return_value=MagicMock()))
+    config = _config(tmp_path, MCPSamplingConfig(enabled=enabled, model="claude-a"))
+    monkeypatch.setattr("pincer.mcp.load_mcp_config", MagicMock(return_value=config))
+
+    core = await _build_core(settings)
+    assert core.mcp_manager is not None
+    try:
+        result = str(await core.tools.execute("sampler__ask", {"prompt": "hi"}))
+    finally:
+        await core.mcp_manager.stop()
+
+    assert ("claude-a: 42" in result) is enabled
+    # The SDK's own refusal: with sampling off the capability is not even advertised
+    assert ("Sampling not supported" in result) is not enabled
+    assert provider.complete.await_count == tracker.record.await_count == int(enabled)
+
+
 @pytest.mark.asyncio
 async def test_build_core_gives_the_compactor_the_summary_settings(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -996,6 +1048,7 @@ async def test_build_core_gives_mcp_the_workspace_uploads(monkeypatch: pytest.Mo
     mock_router = MagicMock()
     mock_router.get_llm.return_value = AsyncMock()
     mcp_cfg = MagicMock(enabled=True, servers={"ocr": MagicMock()})
+    mcp_cfg.server.sampling.enabled = False
     manager = MagicMock(start=AsyncMock(return_value={"ocr": True}), total_tool_count=MagicMock(return_value=1))
     manager_cls = MagicMock(return_value=manager)
     fetch = MagicMock()

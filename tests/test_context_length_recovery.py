@@ -10,7 +10,7 @@ from anthropic_sse import Reject, ScriptedAnthropic, text
 from support import stored_history
 from test_photos_stay import jpeg
 
-from pincer.core.agent import Agent, StreamEventType
+from pincer.core.agent import _STEPS_RAN_THEN_FAILED_TEXT, Agent, StreamEventType
 from pincer.exceptions import LLMError
 from pincer.llm.base import LLMMessage, LLMResponse, MessageRole, StreamTurnEvent, ToolCall
 from pincer.tools.registry import ToolRegistry
@@ -489,12 +489,16 @@ async def test_a_cut_that_let_a_request_through_stays_when_a_later_request_of_th
     mock_llm.stream_turn = stream_turn
     agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
 
-    with pytest.raises(LLMError, match="server error"):
-        await _turn(agent, streaming=streaming)
+    assert await _turn(agent, streaming=streaming) == _STEPS_RAN_THEN_FAILED_TEXT  # the tool had run
 
     assert requests == 3
     assert len(session.messages) < before * 0.6  # the cut stayed
-    assert [m.role for m in session.messages[-3:]] == [MessageRole.USER, MessageRole.ASSISTANT, MessageRole.TOOL_RESULT]
+    assert [m.role for m in session.messages[-4:]] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL_RESULT,
+        MessageRole.ASSISTANT,
+    ]
     row = await session_manager._store.load("test:user1", user_id="user1", channel="test", legacy_fallback=False)
     assert row is not None
     assert len(stored_history(row)) == len(session.messages)

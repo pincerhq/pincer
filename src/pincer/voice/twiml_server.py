@@ -1364,7 +1364,7 @@ async def _handle_relay_error(call_sid: str, msg: dict[str, Any]) -> None:
     voice cannot be synthesized by Twilio's ElevenLabs integration (e.g. a
     voice/language pairing Twilio doesn't carry). The caller is hearing pure
     silence while transcripts look healthy — mark the voice unusable so
-    subsequent calls build Google-fallback TwiML, and end this call with the
+    subsequent calls build TwiML with Twilio's default voice, and end this call with the
     spoken apology instead of letting it stay silent.
     """
     if not _engine or not call_sid:
@@ -1381,10 +1381,10 @@ async def _handle_relay_error(call_sid: str, msg: dict[str, Any]) -> None:
     if count < MAX_CR_TTS_ERRORS:
         return
 
-    from pincer.voice.language import voice_for
+    from pincer.voice.language import elevenlabs_voice_for
     from pincer.voice.voices import mark_voice_invalid
 
-    bad_voice = voice_for(_settings, state.language) if _settings else ""
+    bad_voice = elevenlabs_voice_for(_settings, state.language) if _settings else ""
     if bad_voice:
         mark_voice_invalid(bad_voice, _settings)
         logger.error(
@@ -1392,6 +1392,12 @@ async def _handle_relay_error(call_sid: str, msg: dict[str, Any]) -> None:
             "next calls use Twilio's default ElevenLabs voice for the language",
             call_sid,
             bad_voice,
+        )
+    else:
+        logger.error(
+            "ConversationRelay TTS failing repeatedly [%s] — no ElevenLabs voice configured for %s, ending the call",
+            call_sid,
+            state.language,
         )
     await _engine.fallback_and_end(call_sid)
 

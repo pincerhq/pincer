@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiogram import Router
 
+from pincer.channels.base import TURN_FAILED_TEXT
 from pincer.channels.telegram import TelegramChannel, split_message
 from pincer.core.approval import ApprovalOutcome
 
@@ -283,6 +284,22 @@ async def test_cmd_cost_handler_sends_response_via_send() -> None:
     await cmd_cost(_mock_message())
 
     channel.send.assert_awaited_once_with("123456789", "Today's spend: $1.23")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "sent"), [(RuntimeError("boom"), [TURN_FAILED_TEXT]), (["hi"], ["hi"]), ([""], [])]
+)
+async def test_a_text_message_is_answered(outcome, sent) -> None:
+    """A turn that raised is answered; "" (the message answered a pending question) sends nothing."""
+    channel, router = _registered_handlers()
+    channel._handler = AsyncMock(side_effect=outcome)
+    channel.send = AsyncMock()
+    message = _mock_message("thanks")
+    message.chat.type = "private"
+
+    await router.message.handlers[-1].callback(message)
+
+    assert [c.args for c in channel.send.await_args_list] == [("123456789", text) for text in sent]
 
 
 async def test_handle_voice_sends_response_via_send() -> None:

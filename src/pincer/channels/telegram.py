@@ -364,6 +364,13 @@ class TelegramChannel(BaseChannel):
                 f"TelegramChannel: invalid chat_id {user_id!r} (expected a numeric Telegram user/chat ID)"
             ) from e
 
+    async def _answer(self, incoming: IncomingMessage) -> None:
+        """Run the agent on a message and send its reply; a turn that raised is answered too."""
+        assert self._handler is not None
+        response = (await self._run_turn(self._handler, incoming)).text
+        if response:
+            await self.send(incoming.user_id, response)
+
     async def send(self, user_id: str, text: str, **kwargs: Any) -> None:
         assert self._bot is not None
         chat_id = self._chat_id(user_id)
@@ -751,8 +758,7 @@ class TelegramChannel(BaseChannel):
                 channel_type=ChannelType.TELEGRAM,
             )
 
-            response = await self._handler(incoming)
-            await self.send(str(message.from_user.id), response)
+            await self._answer(incoming)
 
         @router.message(F.photo)
         async def handle_photo(message: Message) -> None:
@@ -785,8 +791,7 @@ class TelegramChannel(BaseChannel):
                 channel_type=ChannelType.TELEGRAM,
             )
 
-            response = await self._handler(incoming)
-            await self.send(str(message.from_user.id), response)
+            await self._answer(incoming)
 
         @router.message(F.document)
         async def handle_document(message: Message) -> None:
@@ -834,8 +839,7 @@ class TelegramChannel(BaseChannel):
                     channel_type=ChannelType.TELEGRAM,
                 )
 
-            response = await self._handler(incoming)
-            await self.send(str(message.from_user.id), response)
+            await self._answer(incoming)
 
         @router.message(F.text)
         async def handle_text(message: Message) -> None:
@@ -885,5 +889,4 @@ class TelegramChannel(BaseChannel):
                 channel_type=ChannelType.TELEGRAM,
             )
 
-            response = await self._handler(incoming)
-            await self.send(user_id, response)
+            await self._answer(incoming)

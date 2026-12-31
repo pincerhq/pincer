@@ -367,10 +367,7 @@ class MicrosoftTeamsChannel(BaseChannel):
         # in-thread without hitting the proactive send API.
         self._active_reply_fns[user_id] = ctx.send
         try:
-            response = await self._handler(incoming)
-        except Exception:
-            logger.exception("Agent error for Teams user %s", user_id)
-            response = "⚠️ Something went wrong. Please try again."
+            response = (await self._run_turn(self._handler, incoming)).text
         finally:
             self._active_reply_fns.pop(user_id, None)
 

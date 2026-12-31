@@ -16,7 +16,7 @@ from anthropic_sse import ScriptedAnthropic, redacted, text, thinking, tool_use
 from PIL import Image
 from support import stored_history
 
-from pincer.core.agent import Agent, StreamEventType, _sanitize_tool_pairs
+from pincer.core.agent import _STEPS_RAN_THEN_FAILED_TEXT, Agent, StreamEventType, _sanitize_tool_pairs
 from pincer.core.session import SessionManager
 from pincer.exceptions import LLMError
 from pincer.llm.base import (
@@ -313,9 +313,9 @@ async def test_chat_turn_keeps_its_thinking_when_it_fails(settings, mock_llm, se
     mock_llm.complete.side_effect = [_thinking_tool_response(), LLMError("Anthropic API error: 500 overloaded"), _DONE]
     agent = Agent(settings, mock_llm, session_manager, cost_tracker, tools.registry)
 
-    with pytest.raises(LLMError):
-        await agent.handle_message("user1", "test", "Book the dentist", memory=False)
+    result = await agent.handle_message("user1", "test", "Book the dentist", memory=False)
 
+    assert result.text == _STEPS_RAN_THEN_FAILED_TEXT
     session = await session_manager.get_or_create("user1", "test")
     assert any(m.tool_calls for m in session.messages)  # precondition: the thinking message was saved
     assert _sent_thinking(session.messages) == _THINKING  # the failed turn's end no longer drops it (D2)

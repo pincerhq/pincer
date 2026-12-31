@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from pincer.exceptions import LLMError
+from pincer.llm.base import BaseLLMProvider, LLMMessage, LLMResponse, MessageRole
 from pincer.mcp.sampling import (
-    AgentLLMBackend,
     SamplingFailedError,
     SamplingHandler,
     SamplingRefusedError,
     SamplingReply,
     _DailyBudgetTracker,
+    build_agent_backend,
 )
 
 
@@ -158,40 +161,273 @@ async def test_sampling_llm_error_is_a_failure_not_a_refusal():
     assert raised.value.reply == "[Sampling error: the request failed]"
 
 
-# ── AgentLLMBackend ───────────────────────────────────────────────────────────
+# ── AgentLLMBackend, over a real LLMRouter (issue #350) ──────────────────────
 
 
-@pytest.mark.asyncio
-async def test_agent_llm_backend_complete():
-    mock_router = AsyncMock()
-    mock_router.complete = AsyncMock(return_value="agent response")
+class _Leaf(BaseLLMProvider):
+    """One provider of the router's pool: answers as `model` by default, or fails."""
 
-    backend = AgentLLMBackend(llm_router=mock_router)
-    result = await backend.complete([{"role": "user", "content": "hi"}])
-    assert result.text == "agent response"
+    def __init__(self, name: str, model: str, *, fails: bool = False, text: str = "sampled", stop: str = "") -> None:
+        self.name, self.model, self.fails, self.text = name, model, fails, text
+        self.stop = stop or "end_turn"
+        self.calls: list[dict] = []  # type: ignore[type-arg]
+
+    async def complete(self, messages, tools=None, model=None, **kwargs):  # type: ignore[no-untyped-def, override]
+        self.calls.append({"messages": messages, "tools": tools, "model": model, **kwargs})
+        if self.fails:
+            raise LLMError(f"{self.name} is down")
+        sent = model or self.model
+        return LLMResponse(
+            content=self.text,
+            model=f"{sent}-snapshot",
+            provider=self.name,
+            request_model=sent,
+            input_tokens=1_000,
+            output_tokens=5,
+            stop_reason=self.stop,
+        )
+
+    async def close(self) -> None: ...
 
 
-async def test_agent_llm_backend_sends_the_system_prompt_first():
-    mock_router = AsyncMock()
-    mock_router.complete = AsyncMock(return_value="agent response")
+def _router(monkeypatch, settings, *leaves):  # type: ignore[no-untyped-def]
+    """The real router over `leaves`, one per configured provider."""
+    from pincer.llm.router import LLMRouter
 
-    await AgentLLMBackend(llm_router=mock_router).complete([{"role": "user", "content": "hi"}], system="Be brief.")
+    monkeypatch.setattr("pincer.llm.router.get_settings", lambda: settings)
+    router = LLMRouter()
+    router._pool = {leaf.name: leaf for leaf in leaves}
+    return router
 
-    sent = mock_router.complete.call_args.args[0]
-    assert sent == [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]
+
+async def _agent_backend(settings, llm, model: str = "claude-a", *, opt_in: bool = True):  # type: ignore[no-untyped-def]
+    from pincer.config.pricing import load_price_table
+    from pincer.llm.cost_tracker import CostTracker
+    from pincer.mcp.config import MCPConfig, MCPSamplingConfig, MCPServerConfig, MCPServerExportConfig, MCPTransport
+
+    prices = load_price_table()
+    costs = CostTracker(settings.db_path, settings.daily_budget_usd, prices)
+    await costs.initialize()
+    config = MCPConfig(
+        servers=[MCPServerConfig(name="x", transport=MCPTransport.STDIO, command="x", sampling=opt_in)],
+        server=MCPServerExportConfig(sampling=MCPSamplingConfig(enabled=True, model=model)),
+    )
+    return build_agent_backend(config, llm, costs, settings)
 
 
-@pytest.mark.asyncio
-async def test_agent_llm_backend_fallback_to_chat():
-    """Fallback to .chat() if .complete() raises AttributeError."""
+_HI = [{"role": "user", "content": {"type": "text", "text": "hi"}}]
+_COST = (1_000 * 1 + 5 * 2) / 1_000_000  # the fixture rates
 
-    class FakeRouter:
-        async def chat(self, messages):
-            return "chat response"
 
-    backend = AgentLLMBackend(llm_router=FakeRouter())
-    result = await backend.complete([])
-    assert result.text == "chat response"
+async def test_the_agent_backend_answers_through_the_router_and_records_the_call(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    """Sent with the pinned settings of an internal call, not the operator's."""
+    settings = _settings(tmp_path, reasoning_effort="high", thinking="adaptive")
+    leaf = _Leaf("anthropic", "claude-b")
+    backend = await _agent_backend(settings, _router(monkeypatch, settings, leaf))
+
+    reply = await backend.complete(_HI, max_tokens=50, system="Be brief.")
+
+    assert reply == SamplingReply(
+        "sampled", model="claude-a-snapshot", stop_reason="endTurn", cost_usd=pytest.approx(_COST)
+    )
+    [call] = leaf.calls
+    assert call["messages"] == [LLMMessage(role=MessageRole.USER, content="hi")]
+    assert (call["model"], call["max_tokens"], call["system"]) == ("claude-a", 50, "Be brief.")
+    assert (call["reasoning_effort"], call["thinking"], call["pinned"]) == ("low", "disabled", True)
+    assert await _stored(settings) == [("claude-a", pytest.approx(_COST))]
+
+
+async def test_with_the_budget_reached_the_agent_backend_sends_nothing(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    settings = _settings(tmp_path, budget=_COST / 2)
+    leaf = _Leaf("anthropic", "claude-a")
+    handler = SamplingHandler(
+        llm_backend=await _agent_backend(settings, _router(monkeypatch, settings, leaf)), enabled=True
+    )
+
+    assert await _answer(handler, _HI) == "sampled"
+    assert await _answer(handler, _HI) == "[Sampling: daily budget reached]"
+    assert len(leaf.calls) == 1
+
+
+async def test_after_a_failover_the_provider_that_answered_is_priced(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    settings = _settings(tmp_path, openai_api_key="sk-test", openai_model="gpt-4o", fallback_providers=["openai"])
+    router = _router(monkeypatch, settings, _Leaf("anthropic", "claude-a", fails=True), _Leaf("openai", "gpt-4o"))
+    # At another price than gpt-4o, so pricing the model asked for would show
+    backend = await _agent_backend(settings, router, model="test-fixture-model")
+
+    reply = await backend.complete(_HI)
+
+    assert (reply.model, reply.cost_usd) == ("gpt-4o-snapshot", pytest.approx(_COST))
+    assert await _stored(settings) == [("gpt-4o", pytest.approx(_COST))]
+
+
+async def test_a_reply_from_an_unpriced_failover_is_kept_and_its_cost_estimated(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    settings = _settings(tmp_path, openai_api_key="sk-test", openai_model="gpt-4o", fallback_providers=["openai"])
+    router = _router(monkeypatch, settings, _Leaf("anthropic", "claude-a", fails=True), _Leaf("openai", "unpriced"))
+    handler = SamplingHandler(llm_backend=await _agent_backend(settings, router), enabled=True, budget_per_day=1.0)
+
+    assert (await handler.sample(_HI)).cost_usd is None
+    assert handler.budget_remaining < 1.0
+
+
+async def test_a_claude_model_on_an_openai_provider_becomes_its_own_model(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    """The default sampling model is a claude id, which OpenAI would reject."""
+    settings = _settings(
+        tmp_path, anthropic_api_key="", openai_api_key="sk-test", openai_model="gpt-4o", default_provider="openai"
+    )
+    leaf = _Leaf("openai", "gpt-4o", stop="stop")
+    backend = await _agent_backend(settings, _router(monkeypatch, settings, leaf))
+
+    reply = await backend.complete(_HI, model="claude-a")
+
+    assert [c["model"] for c in leaf.calls] == ["gpt-4o"]
+    assert reply.stop_reason == "endTurn"  # OpenAI's "stop", as MCP names it
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "sent"),
+    [
+        ("anthropic", "", "claude-sonnet-5-5"),
+        ("anthropic", "claude-a", "claude-a"),
+        ("kimi", "", "kimi-k2"),  # an Anthropic-compatible endpoint may serve no Claude model
+        ("kimi", "claude-a", "claude-a"),  # set by the operator: a proxy can serve it
+    ],
+)
+def test_the_model_the_agent_samples_with(tmp_path, provider, model, sent):  # type: ignore[no-untyped-def]
+    from pincer.mcp.sampling import agent_sampling_model
+
+    settings = _settings(
+        tmp_path,
+        default_provider=provider,
+        anthropic_compatible_provider="kimi",
+        anthropic_compatible_base_url="https://kimi.example/v1",
+        anthropic_compatible_model="kimi-k2",
+    )
+    assert agent_sampling_model(settings, model) == sent
+
+
+async def test_a_free_provider_samples_an_unpriced_model_at_no_cost(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    settings = _settings(
+        tmp_path,
+        default_provider="ollama",
+        openai_compatible_provider="ollama",
+        openai_compatible_base_url="http://localhost:11434/v1",
+        openai_compatible_model="llama3.2",
+    )
+    leaf = _Leaf("ollama", "llama3.2")
+    backend = await _agent_backend(settings, _router(monkeypatch, settings, leaf))
+
+    assert (await backend.complete(_HI)).cost_usd == 0.0
+    assert [c["model"] for c in leaf.calls] == ["llama3.2"]
+    assert await _stored(settings) == [("llama3.2", 0.0)]
+
+
+async def test_the_agent_backend_replaces_an_unpriced_requested_model(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    settings = _settings(tmp_path)
+    leaf = _Leaf("anthropic", "claude-b")
+    backend = await _agent_backend(settings, _router(monkeypatch, settings, leaf))
+
+    await backend.complete(_HI, model="claude-unpriced")
+
+    assert [c["model"] for c in leaf.calls] == ["claude-a"]
+
+
+async def test_with_an_unpriced_sampling_model_the_agent_refuses_every_request(tmp_path, monkeypatch, caplog):  # type: ignore[no-untyped-def]
+    settings = _settings(tmp_path)
+    leaf = _Leaf("anthropic", "claude-a")
+    backend = await _agent_backend(settings, _router(monkeypatch, settings, leaf), model="claude-unpriced")
+    handler = SamplingHandler(llm_backend=backend, enabled=True)
+
+    for _ in range(2):
+        assert "no [pricing] entry for the sampling model 'claude-unpriced'" in await _answer(handler, _HI)
+    assert leaf.calls == []
+    assert len(_errors(caplog)) == 1
+
+
+async def test_with_no_server_opted_in_an_unpriced_sampling_model_is_no_error(tmp_path, monkeypatch, caplog):  # type: ignore[no-untyped-def]
+    """No server can send a request, so there is none to refuse (PR #532 review)."""
+    settings = _settings(tmp_path)
+    router = _router(monkeypatch, settings, _Leaf("anthropic", "claude-a"))
+
+    assert await _agent_backend(settings, router, model="claude-unpriced", opt_in=False) is None
+    assert _errors(caplog) == []
+
+
+async def test_a_reply_cut_off_before_any_text_is_an_error_and_is_charged(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    """A reasoning model can spend the whole limit on reasoning: billed, with nothing to return."""
+    settings = _settings(tmp_path)
+    router = _router(monkeypatch, settings, _Leaf("anthropic", "claude-a", text="", stop="max_tokens"))
+    handler = SamplingHandler(llm_backend=await _agent_backend(settings, router), enabled=True, budget_per_day=1.0)
+
+    with pytest.raises(SamplingFailedError, match=r"max_tokens \(50\) was used up"):
+        await handler.sample(_HI, max_tokens=50)
+
+    assert handler.budget_remaining == pytest.approx(1.0 - _COST)
+
+
+class _SlowLeaf(_Leaf):
+    """Answers once `release` is set; `started` says the request is out."""
+
+    def __init__(self) -> None:
+        super().__init__("anthropic", "claude-a")
+        self.started, self.release = asyncio.Event(), asyncio.Event()
+
+    async def complete(self, messages, tools=None, model=None, **kwargs):  # type: ignore[no-untyped-def, override]
+        self.started.set()
+        await self.release.wait()
+        return await super().complete(messages, tools, model, **kwargs)
+
+
+async def _dropped_request(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    """A handler whose one request was cancelled by the server while the LLM was answering."""
+    settings = _settings(tmp_path)
+    leaf = _SlowLeaf()
+    backend = await _agent_backend(settings, _router(monkeypatch, settings, leaf))
+    handler = SamplingHandler(llm_backend=backend, enabled=True, budget_per_day=1.0)
+    request = asyncio.create_task(handler.sample(_HI))
+    await asyncio.wait_for(leaf.started.wait(), timeout=5)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    return settings, leaf, handler
+
+
+async def test_a_request_the_server_dropped_is_still_charged(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    settings, leaf, handler = await _dropped_request(tmp_path, monkeypatch)
+    following = asyncio.create_task(handler.sample(_HI))
+    await asyncio.sleep(0.05)
+    assert not following.done()  # it waits until the dropped one is charged
+    assert leaf.calls == []
+
+    leaf.release.set()
+    await following
+
+    assert handler.budget_remaining == pytest.approx(1.0 - 2 * _COST)
+    assert await _stored(settings) == [("claude-a", pytest.approx(2 * _COST))]
+
+
+async def test_a_request_cancelled_while_waiting_its_turn_is_never_sent(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    _, leaf, handler = await _dropped_request(tmp_path, monkeypatch)
+    waiting = asyncio.create_task(handler.sample(_HI))
+    await asyncio.sleep(0)
+    waiting.cancel()
+    leaf.release.set()
+    await handler.drain()
+
+    assert waiting.cancelled()
+    assert len(leaf.calls) == 1
+
+
+async def test_drain_charges_a_request_that_finishes_and_drops_one_that_does_not(tmp_path, monkeypatch, caplog):  # type: ignore[no-untyped-def]
+    _, leaf, handler = await _dropped_request(tmp_path, monkeypatch)
+    asyncio.get_running_loop().call_later(0.02, leaf.release.set)
+    await handler.drain(timeout=5)
+    assert handler.budget_remaining == pytest.approx(1.0 - _COST)
+    assert "still running at shutdown" not in caplog.text
+
+    _, _, stuck = await _dropped_request(tmp_path, monkeypatch)
+    await stuck.drain(timeout=0.01)
+    assert "still running at shutdown" in caplog.text
 
 
 # ── the daily budget and the cost log (issue #357, PR #366 review) ───────────
@@ -530,7 +766,6 @@ async def test_an_image_type_the_api_cannot_take_is_refused(tmp_path, anthropic_
 
 async def test_shutting_the_standalone_server_down_closes_the_sampling_client(tmp_path, anthropic_api, use_settings):  # type: ignore[no-untyped-def]
     """`run()` served and was stopped (the lifecycle pattern of test_mcp_standalone)."""
-    import asyncio
     from unittest.mock import patch
 
     use_settings(_settings(tmp_path))
@@ -580,7 +815,7 @@ def test_sampling_defaults_to_a_shipped_model() -> None:
     from pincer.config.pricing import load_price_table
     from pincer.mcp.config import DEFAULT_SAMPLING_MODEL, MCPSamplingConfig
 
-    assert MCPSamplingConfig().model == "claude-sonnet-5-5"
+    assert MCPSamplingConfig().model == ""  # none set
     assert DEFAULT_SAMPLING_MODEL == "claude-sonnet-5-5"
     repo_root = __import__("pathlib").Path(__file__).resolve().parents[1]
     assert "claude-sonnet-5-5" in load_price_table(repo_root)

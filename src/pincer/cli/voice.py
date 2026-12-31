@@ -546,7 +546,15 @@ def voice_test(
     from pathlib import Path
 
     from pincer.config import get_settings_relaxed
-    from pincer.voice.language import elevenlabs_model_for, resolve_call_language, voice_for
+    from pincer.voice.language import (
+        CR_PROVIDER_ATTR,
+        cr_tts_provider,
+        elevenlabs_model_for,
+        elevenlabs_voice_for,
+        is_media_streams,
+        resolve_call_language,
+        voice_for,
+    )
     from pincer.voice.voices import VoiceLookupError, synthesize_sample, ulaw_to_wav
 
     settings = get_settings_relaxed()
@@ -557,6 +565,13 @@ def voice_test(
 
     lang = resolve_call_language(settings, language)
     resolved_voice = voice_id.strip() or voice_for(settings, lang)
+    if not voice_id.strip() and not elevenlabs_voice_for(settings, lang):
+        console.print(f"[yellow]No voice configured for {lang} calls, using {resolved_voice} as a fallback.[/yellow]")
+        if not is_media_streams(settings):
+            provider = CR_PROVIDER_ATTR[cr_tts_provider(settings, lang)]
+            console.print(
+                f"[yellow]On conversation_relay, {lang} calls use the default {provider} voice instead.[/yellow]"
+            )
     model = elevenlabs_model_for(settings, lang)
     samples = {
         "en": "Hello! I'm your personal assistant. This is how I sound on the phone.",

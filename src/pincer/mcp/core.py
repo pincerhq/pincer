@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 from pincer.mcp.approval import ApprovalDecision, ApprovalRequest, classify_risk
 from pincer.mcp.prompts import PromptRegistry
 from pincer.mcp.resources import ResourceRegistry
-from pincer.mcp.sampling import SamplingHandler
+from pincer.mcp.sampling import build_sampling_handler, client_sampling_handler
 
 # Lazy imports for optional mcp package — used in start_clients() / start_server()
 try:
@@ -130,17 +130,7 @@ class MCPServiceCore:
         self.prompt_registry = PromptRegistry()
 
         # Sampling handler
-        sampling_cfg = getattr(getattr(config, "server", None), "sampling", None)
-        if sampling_cfg and getattr(sampling_cfg, "enabled", False):
-            self.sampling_handler = SamplingHandler(
-                llm_backend=llm_backend,
-                enabled=True,
-                budget_per_day=getattr(sampling_cfg, "budget_per_day", 5.0),
-                max_tokens=getattr(sampling_cfg, "max_tokens", 1024),
-                default_model=getattr(sampling_cfg, "model", None),
-            )
-        else:
-            self.sampling_handler = SamplingHandler(enabled=False)
+        self.sampling_handler = build_sampling_handler(config, llm_backend)
 
         # Runtime state
         self._client_manager: Any | None = None  # MCPClientManager
@@ -207,16 +197,12 @@ class MCPServiceCore:
         security_gate = MCPSecurityGate()
         MCPAuditLogger(self._audit_log, security_gate)
 
-        if self.sampling_handler.enabled and not self.sampling_handler.answers:
-            logger.warning("MCP sampling is enabled but has no LLM backend here; connected servers can't sample")
-        elif self.sampling_handler.answers and not any(s.enabled and s.sampling for s in self.config.servers):
-            logger.warning("MCP sampling is enabled but no [[mcp.servers]] entry sets sampling = true")
         self._client_manager = MCPClientManager(
             config=self.config,
             tool_registry=self._client_tool_registry,
             audit_logger=self._audit_log,
             security_gate=security_gate,
-            sampling_handler=self.sampling_handler if self.sampling_handler.answers else None,
+            sampling_handler=client_sampling_handler(self.config, self.sampling_handler),
         )
         return await self._client_manager.start()
 

@@ -214,3 +214,42 @@ async def test_embedded_export_keeps_file_path_params():
         assert shell.core._server_tools["pincer_email_send"].file_path_params == ("attachments",)
     finally:
         await shell.stop()
+
+
+# ── Sampling (issue #350) ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_embedded_sampling_uses_the_agents_llm(enabled, monkeypatch):
+    """A connected server's request reaches the agent's own LLM, and only when sampling is on."""
+    from types import SimpleNamespace
+
+    from pincer.config.pricing import load_price_table
+    from pincer.llm.base import LLMResponse
+    from pincer.mcp.config import MCPConfig, MCPSamplingConfig, MCPServerConfig, MCPServerExportConfig, MCPTransport
+
+    agent = _make_agent()
+    agent._settings = SimpleNamespace(
+        default_provider="anthropic", openai_compatible_provider="", anthropic_compatible_provider=""
+    )
+    agent._costs = AsyncMock(prices=load_price_table())
+    agent._costs.budget_reached.return_value = False
+    agent._llm = AsyncMock()
+    agent._llm.complete.return_value = LLMResponse(content="42", provider="anthropic", request_model="claude-a")
+    cfg = MCPConfig(
+        servers=[MCPServerConfig(name="x", transport=MCPTransport.STDIO, command="x", sampling=True)],
+        server=MCPServerExportConfig(sampling=MCPSamplingConfig(enabled=enabled, model="claude-a")),
+    )
+    monkeypatch.setattr(
+        "pincer.mcp.manager.MCPClientManager.start", AsyncMock(return_value={})
+    )  # "x" is no real server
+
+    shell = EmbeddedMCPShell(agent=agent, mcp_config=cfg)
+    await shell.start()
+    handler = shell.core.sampling_handler
+
+    assert handler.answers is enabled
+    if enabled:
+        assert (await handler.sample([{"role": "user", "content": "hi"}])).text == "42"
+        agent._llm.complete.assert_awaited_once()
+    await shell.stop()

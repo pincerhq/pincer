@@ -16,13 +16,13 @@ import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
+from pincer.voice.language import ELEVENLABS_DEFAULT_MODEL, ELEVENLABS_DEFAULT_VOICE_ID
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"  # ElevenLabs Rachel voice
-DEFAULT_MODEL = "eleven_flash_v2_5"  # multilingual + low latency
 OUTPUT_ULAW_8000 = "ulaw_8000"
 OUTPUT_PCM_16000 = "pcm_16000"
 
@@ -73,7 +73,7 @@ class ElevenLabsTTS(TTSProvider):
         self,
         api_key: str,
         voice_id: str | None = None,
-        model: str = DEFAULT_MODEL,
+        model: str = ELEVENLABS_DEFAULT_MODEL,
         base_url: str = "wss://api.elevenlabs.io",
         stability: float = 0.5,
         similarity: float = 0.75,
@@ -82,7 +82,7 @@ class ElevenLabsTTS(TTSProvider):
         output_format: str = OUTPUT_ULAW_8000,
     ) -> None:
         self._api_key = api_key
-        self._voice_id = voice_id or DEFAULT_VOICE_ID
+        self._voice_id = voice_id or ELEVENLABS_DEFAULT_VOICE_ID
         self._model = model
         self._base_url = base_url
         self._stability = stability

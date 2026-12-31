@@ -188,6 +188,8 @@ class MCPClientManager:
 
         self._sessions.clear()
         self._bridges.clear()
+        if self._sampling_handler is not None:
+            await self._sampling_handler.drain()
 
     async def get_session(self, server_name: str) -> MCPClientSession:
         """Get a connected session by name. Raises ValueError if not found."""

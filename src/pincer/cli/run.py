@@ -744,14 +744,17 @@ async def _build_core(settings: Settings) -> CoreComponents:
 
         mcp_cfg = _mcp_cfg  # already loaded above; avoids re-reading config files
         if mcp_cfg is not None and mcp_cfg.enabled and mcp_cfg.servers:
-            # No sampling_handler: `pincer run` has no sampling LLM backend yet (#350), so it doesn't
-            # advertise sampling and connected servers can't sample. `pincer mcp serve` does.
+            from pincer.mcp.sampling import build_agent_backend, build_sampling_handler, client_sampling_handler
+
+            # Servers that opted in can sample through the agent's own LLM
+            sampling = build_sampling_handler(mcp_cfg, build_agent_backend(mcp_cfg, llm, cost_tracker, settings))
             mcp_manager = MCPClientManager(
                 config=mcp_cfg,
                 tool_registry=tools,
                 audit_logger=audit_logger,
                 local_upload_root=_workspace_local(settings) / "uploads",
                 local_file_fetch=_workspace_fetch(settings),
+                sampling_handler=client_sampling_handler(mcp_cfg, sampling),
             )
             connection_results = await mcp_manager.start()
             for server_name, ok in connection_results.items():
@@ -1551,45 +1554,7 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
     # Start when either inbound (voice_enabled) or outbound (voice_outbound_enabled) is enabled
     vc = None
     if (settings.voice_enabled or settings.voice_outbound_enabled) and settings.twilio_account_sid:
-        # Sprint 4 (T4.4): validate configured ElevenLabs voice IDs once at
-        # startup — a bad ID must fail loudly here, never mid-call. Network
-        # trouble only warns; a definitively unknown ID is fatal on
-        # media_streams and falls back to the Google voice on ConversationRelay.
-        if settings.elevenlabs_api_key.get_secret_value():
-            from pincer.voice.voices import validate_configured_voices
-
-            # Sync httpx under the hood — off the event loop, so the already-
-            # running channels (Telegram polling, webhooks) keep serving.
-            bad_voices = await asyncio.to_thread(validate_configured_voices, settings)
-            if bad_voices:
-                for vid, problem in bad_voices.items():
-                    console.print(f"[bold red]ElevenLabs voice {vid}: {problem}[/bold red]")
-                if settings.voice_engine.lower().strip() == "media_streams":
-                    console.print(
-                        "[bold red]Fix PINCER_ELEVENLABS_VOICE_ID / _EN / _DE "
-                        "(find IDs with `pincer voice list`).[/bold red]"
-                    )
-                    raise typer.Exit(1)
-                console.print(
-                    "[yellow]ConversationRelay will fall back to the Google voice for affected calls.[/yellow]"
-                )
-
-            # A voice can be perfectly valid on our account and still never be
-            # heard: ConversationRelay picks its voice by the CALL language and
-            # Twilio silently swaps in its own default when the pairing is
-            # wrong. No Twilio alert, no error in our logs — the only symptom
-            # is a stranger's voice on the phone. Say so at startup.
-            if settings.voice_engine.lower().strip() == "conversation_relay":
-                from pincer.voice.voices import voice_language_mismatches
-
-                mismatched = await asyncio.to_thread(voice_language_mismatches, settings)
-                for problem in mismatched.values():
-                    console.print(f"[yellow]Voice/language mismatch: {problem}[/yellow]")
-                if mismatched:
-                    console.print(
-                        "[yellow]Set PINCER_ELEVENLABS_VOICE_ID_EN / _DE / _UK to a voice "
-                        "in each language (`pincer voice list`).[/yellow]"
-                    )
+        await _check_elevenlabs_voices(settings)
         try:
             from pincer.channels.phone_calls import VoiceChannel
             from pincer.llm.pricing_check import voice_turn_unusable
@@ -1951,6 +1916,64 @@ async def _start_agent(settings: Settings, lease: DaemonLease | None, shutdown: 
 
     announced = await _serve_api_and_announce(settings, agent, ms, router, shutdown, lease, whatsapp)
     return announced
+
+
+async def _check_elevenlabs_voices(settings: Settings) -> None:
+    """Sprint 4 (T4.4): validate the ElevenLabs voices once at startup — a bad ID
+    must show here, never mid-call.
+
+    Network trouble only warns. A definitively unusable configured ID is fatal on
+    media_streams and falls back to Twilio's default voice on ConversationRelay.
+    An unusable built-in default only warns: nobody configured it, so it must not
+    keep the other channels down.
+    """
+    if not settings.elevenlabs_api_key.get_secret_value():
+        return
+    from pincer.voice.language import is_media_streams
+    from pincer.voice.voices import (
+        FIX_VOICE_ID_HINT,
+        SET_VOICE_ID_HINT,
+        SUBSTITUTE_VOICE_HINT,
+        substitute_voice_warning,
+        uses_default_voice,
+        validate_voices_in_use,
+        voice_language_mismatches,
+    )
+
+    # Sync httpx under the hood — off the event loop, so the already-
+    # running channels (Telegram polling, webhooks) keep serving.
+    bad_voices = await asyncio.to_thread(validate_voices_in_use, settings)
+    for vid, problem in bad_voices.items():
+        console.print(f"[bold red]ElevenLabs voice {vid}: {problem}[/bold red]")
+    if bad_voices and uses_default_voice(settings):
+        console.print(
+            "[bold red]That is the default voice, and no other is configured: calls may fail. "
+            f"{SET_VOICE_ID_HINT}.[/bold red]"
+        )
+    elif bad_voices and is_media_streams(settings):
+        console.print(f"[bold red]{FIX_VOICE_ID_HINT}.[/bold red]")
+        raise typer.Exit(1)
+    elif bad_voices:
+        console.print("[yellow]ConversationRelay will use Twilio's default voice for affected calls.[/yellow]")
+
+    substituted = substitute_voice_warning(settings)
+    if substituted:
+        console.print(f"[yellow]{substituted}. {SUBSTITUTE_VOICE_HINT}.[/yellow]")
+
+    # A voice can be perfectly valid on our account and still never be
+    # heard: ConversationRelay picks its voice by the CALL language and
+    # Twilio silently swaps in its own default when the pairing is
+    # wrong. No Twilio alert, no error in our logs — the only symptom
+    # is a stranger's voice on the phone. Say so at startup.
+    if not is_media_streams(settings):
+        mismatched = await asyncio.to_thread(voice_language_mismatches, settings)
+        for problem in mismatched.values():
+            console.print(f"[yellow]Voice/language mismatch: {problem}[/yellow]")
+        if mismatched:
+            console.print(
+                "[yellow]Set PINCER_ELEVENLABS_VOICE_ID_EN / _DE / _UK to a voice "
+                "in each language (`pincer voice list`).[/yellow]"
+            )
 
 
 async def _start_whatsapp(

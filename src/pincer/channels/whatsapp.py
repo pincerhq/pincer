@@ -83,6 +83,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_REPLY_NOT_SENT_TEXT = "⚠️ I couldn't deliver my full reply. Please check the result before asking again."
+
 # The group whose message is being handled in this task: (sender_phone,
 # (group user, server)). Set by _on_message around the handler, so approval
 # prompts and progress for that message go back to the group, while sends from
@@ -671,13 +673,28 @@ class WhatsAppChannel(BaseChannel):
         except Exception:
             logger.debug("WA progress edit failed", exc_info=True)
 
-    async def _finalize_progress(self, user_id: str) -> None:
-        """Mark the status message as done once the final reply is about to land."""
+    async def _send_reply(self, client: Any, jid: Any, text: str) -> bool:
+        """Send a turn's reply to the chat it came from. When that fails the user is told once, best
+        effort, and False is returned: the turn's work is done and must not look unanswered."""
+        try:
+            for chunk in _split_whatsapp_message(text):
+                self._remember_pincer_message(await client.send_message(jid, chunk))
+            return True
+        except Exception:
+            logger.exception("WA reply could not be sent (%d chars)", len(text))
+        try:
+            self._remember_pincer_message(await client.send_message(jid, _REPLY_NOT_SENT_TEXT))
+        except Exception:
+            logger.warning("WA delivery notice could not be sent either", exc_info=True)
+        return False
+
+    async def _finalize_progress(self, user_id: str, *, failed: bool = False) -> None:
+        """Mark the status message as done, or as failed, once the turn has been answered."""
         state = self._progress.pop(user_id, None)
         if not state or not self._client:
             return
         tools = state.get("tools") or []
-        summary = f"✅ Done — {len(tools)} step(s)"
+        summary = f"⚠️ Stopped — {len(tools)} step(s)" if failed else f"✅ Done — {len(tools)} step(s)"
         try:
             new_msg = _WAMessageProto()
             new_msg.conversation = summary
@@ -1499,18 +1516,20 @@ class WhatsAppChannel(BaseChannel):
             if self._handler:
                 token = _active_group.set((sender_phone, (chat_user, chat_server))) if is_group else None
                 try:
-                    response = await self._handler(incoming)
-                    await self._finalize_progress(sender_phone)
+                    response, failed = await self._run_turn(self._handler, incoming)
                 finally:
                     if token is not None:
                         _active_group.reset(token)
                 if response:
                     reply_jid = build_jid(chat_user, source.Chat.Server)
-                    for chunk in _split_whatsapp_message(response):
-                        self._remember_pincer_message(await client.send_message(reply_jid, chunk))
-                    logger.debug("WA reply sent to %s (%d chars)", chat_jid, len(response))
+                    if await self._send_reply(client, reply_jid, response):
+                        logger.debug("WA reply sent to %s (%d chars)", chat_jid, len(response))
+                    else:
+                        failed = True
                 else:
+                    # The message answered a question an agent tool is waiting on: that turn replies
                     logger.debug("WA handler returned empty response")
+                await self._finalize_progress(sender_phone, failed=failed)
             else:
                 logger.warning("WA no handler registered")
 
