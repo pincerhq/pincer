@@ -2437,8 +2437,9 @@ class SecurityDoctor:
         )
 
     def _check_voice_elevenlabs_voices(self, cfg: Settings | None = None) -> CheckResult:
-        """Sprint 4: configured ElevenLabs voice IDs exist in the account, and
-        the configured model speaks the supported languages."""
+        """Sprint 4: the ElevenLabs voices in use (configured, or the built-in
+        default) exist in the account, the configured model speaks the supported
+        languages, and each of those has a voice. Reports every problem found."""
         cfg = self._cfg(cfg)
         if not (cfg.voice_enabled or cfg.voice_outbound_enabled):
             return CheckResult(
@@ -2448,29 +2449,40 @@ class SecurityDoctor:
                 category="voice",
             )
         api_key = cfg.elevenlabs_api_key.get_secret_value()
-        from pincer.voice.voices import VoiceLookupError, configured_voice_ids, voice_usable
+        from pincer.voice.voices import (
+            FIX_VOICE_ID_HINT,
+            SET_VOICE_ID_HINT,
+            SUBSTITUTE_VOICE_HINT,
+            VoiceLookupError,
+            substitute_voice_warning,
+            uses_default_voice,
+            voice_ids_in_use,
+            voice_usable,
+        )
 
-        voice_ids = configured_voice_ids(cfg)
+        voice_ids = voice_ids_in_use(cfg)
+        default_voice = uses_default_voice(cfg)
         if not api_key or not voice_ids:
             return CheckResult(
                 "voice_elevenlabs_voices",
                 CheckStatus.PASS,
-                "No ElevenLabs voices configured (default/Google voice in use)",
+                "No ElevenLabs voices to verify (no API key, or no voice ID configured)",
                 category="voice",
             )
 
-        # English-only models break German calls even with a valid voice ID
         from pincer.voice.language import elevenlabs_model_for, supported_languages
 
+        problems: list[tuple[str, str]] = []  # (message, fix hint)
+
+        # English-only models break German calls even with a valid voice ID
         model = elevenlabs_model_for(cfg)
         english_only_models = {"eleven_flash_v2", "eleven_turbo_v2"}
         if model in english_only_models and any(lang != "en" for lang in supported_languages(cfg)):
-            return CheckResult(
-                "voice_elevenlabs_voices",
-                CheckStatus.WARNING,
-                f"Model {model} is English-only but non-English calls are enabled",
-                fix_hint="Set PINCER_ELEVENLABS_MODEL=eleven_flash_v2_5 (multilingual, low latency)",
-                category="voice",
+            problems.append(
+                (
+                    f"Model {model} is English-only but non-English calls are enabled",
+                    "Set PINCER_ELEVENLABS_MODEL=eleven_flash_v2_5 (multilingual, low latency)",
+                )
             )
 
         missing = []
@@ -2479,18 +2491,38 @@ class SecurityDoctor:
                 if not voice_usable(api_key, voice_id):
                     missing.append(voice_id)
             except VoiceLookupError as e:
-                return CheckResult(
-                    "voice_elevenlabs_voices",
-                    CheckStatus.WARNING,
-                    f"Could not verify ElevenLabs voices: {e}",
-                    category="voice",
+                problems.append((f"Could not verify ElevenLabs voices: {e}", ""))
+                break
+        if missing and default_voice:
+            problems.append(
+                (
+                    f"No voice ID configured, and the default voice {missing[0]} "
+                    "is not usable by this ElevenLabs account",
+                    SET_VOICE_ID_HINT,
                 )
-        if missing:
+            )
+        elif missing:
+            problems.append(
+                (f"Voice ID(s) not usable by this ElevenLabs account: {', '.join(missing)}", FIX_VOICE_ID_HINT)
+            )
+        substituted = substitute_voice_warning(cfg)
+        if substituted:
+            problems.append((substituted, SUBSTITUTE_VOICE_HINT))
+
+        if problems:
             return CheckResult(
                 "voice_elevenlabs_voices",
                 CheckStatus.WARNING,
-                f"Voice ID(s) not usable by this ElevenLabs account: {', '.join(missing)}",
-                fix_hint="Run `pincer voice list` and fix PINCER_ELEVENLABS_VOICE_ID / _EN / _DE",
+                "; ".join(message for message, _ in problems),
+                fix_hint="; ".join(hint for _, hint in problems if hint),
+                category="voice",
+            )
+        if default_voice:
+            return CheckResult(
+                "voice_elevenlabs_voices",
+                CheckStatus.PASS,
+                f"No voice ID configured: the default ElevenLabs voice is usable, model {model}",
+                fix_hint="Set PINCER_ELEVENLABS_VOICE_ID to choose the voice (`pincer voice list`)",
                 category="voice",
             )
         return CheckResult(
@@ -2517,7 +2549,9 @@ class SecurityDoctor:
                 "Voice not enabled",
                 category="voice",
             )
-        if str(getattr(cfg, "voice_engine", "")).lower().strip() != "conversation_relay":
+        from pincer.voice.language import is_media_streams
+
+        if is_media_streams(cfg):
             return CheckResult(
                 "voice_language_pairing",
                 CheckStatus.SKIPPED,

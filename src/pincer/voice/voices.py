@@ -25,6 +25,18 @@ logger = logging.getLogger(__name__)
 API_BASE = "https://api.elevenlabs.io"
 REQUEST_TIMEOUT_S = 10.0
 
+# Shared by the startup messages and `pincer doctor`
+# (a refused voice may also mean a bad key, no quota left or an ElevenLabs outage)
+SET_VOICE_ID_HINT = (
+    "Check the ElevenLabs API key, plan and quota (the log has the HTTP status), "
+    "or run `pincer voice list` and set PINCER_ELEVENLABS_VOICE_ID"
+)
+FIX_VOICE_ID_HINT = "Run `pincer voice list` and fix PINCER_ELEVENLABS_VOICE_ID / _EN / _DE / _UK"
+SUBSTITUTE_VOICE_HINT = (
+    "Set PINCER_ELEVENLABS_VOICE_ID or the language's own _EN / _DE / _UK voice, "
+    "or drop the language from PINCER_VOICE_SUPPORTED_LANGUAGES"
+)
+
 
 class VoiceLookupError(Exception):
     """Network/transport failure talking to ElevenLabs — NOT proof a voice is bad."""
@@ -165,7 +177,10 @@ def probe_voice(api_key: str, voice_id: str, model: str = "eleven_flash_v2_5") -
             )
     except httpx.HTTPError as e:
         raise VoiceLookupError(f"ElevenLabs unreachable: {e}") from e
-    return resp.status_code == 200
+    if resp.status_code != 200:
+        logger.warning("ElevenLabs refused voice %s: HTTP %s %s", voice_id, resp.status_code, resp.text[:200])
+        return False
+    return True
 
 
 def voice_usable(api_key: str, voice_id: str) -> bool:
@@ -193,8 +208,8 @@ def ulaw_to_wav(ulaw_bytes: bytes, sample_rate: int = 8000) -> bytes:
 
 # ── Startup validation cache ──────────────────────────────────────────────────
 # Resolved voice IDs are validated once at startup; a definitively-bad ID is
-# remembered so the ConversationRelay TwiML builder can fall back to the
-# Google voice (T4.5) and media_streams startup can fail loudly (T4.4).
+# remembered so the ConversationRelay TwiML builder can fall back to
+# Twilio's default voice (T4.5) and media_streams startup can fail loudly (T4.4).
 
 _invalid_voice_ids: set[str] = set()
 _verified_voice_ids: set[str] = set()
@@ -254,8 +269,8 @@ def is_voice_invalid(voice_id: str, settings: Any) -> bool:
 
 def mark_voice_invalid(voice_id: str, settings: Any) -> None:
     """Runtime discovery that a voice is unusable (e.g. Twilio 64111 while
-    synthesizing on ConversationRelay) — subsequent TwiML falls back to the
-    Google voice until the configuration changes."""
+    synthesizing on ConversationRelay) — subsequent TwiML falls back to
+    Twilio's default voice for the language until the configuration changes."""
     _adopt_account(_account_fingerprint(settings))
     _invalid_voice_ids.add(voice_id)
     _verified_voice_ids.discard(voice_id)
@@ -283,15 +298,44 @@ def configured_voice_ids(settings: Any) -> set[str]:
     return ids
 
 
-def validate_configured_voices(settings: Any) -> dict[str, str]:
-    """Validate every configured voice ID against the account, once.
+def uses_default_voice(settings: Any) -> bool:
+    """Whether calls speak with our built-in default voice: media_streams with
+    no voice configured. ConversationRelay leaves an unset voice to Twilio."""
+    from pincer.voice.language import is_media_streams
+
+    return is_media_streams(settings) and not configured_voice_ids(settings)
+
+
+def voice_ids_in_use(settings: Any) -> set[str]:
+    """The voice IDs calls can really use: the configured ones, or the built-in default."""
+    from pincer.voice.language import ELEVENLABS_DEFAULT_VOICE_ID
+
+    if uses_default_voice(settings):
+        return {ELEVENLABS_DEFAULT_VOICE_ID}
+    return configured_voice_ids(settings)
+
+
+def substitute_voice_warning(settings: Any) -> str:
+    """Names the call languages media_streams speaks with another language's
+    voice, because only some languages have one configured. "" when none do."""
+    from pincer.voice.language import is_media_streams, languages_without_voice
+
+    if not is_media_streams(settings) or not configured_voice_ids(settings):
+        return ""
+    languages = ", ".join(languages_without_voice(settings))
+    return f"No voice configured for {languages} calls: they use another language's voice" if languages else ""
+
+
+def validate_voices_in_use(settings: Any) -> dict[str, str]:
+    """Validate every voice ID in use against the account, once — including the
+    built-in default when media_streams falls back to it.
 
     Returns {voice_id: problem} for IDs the account definitively does not
     have. Network failures are logged but do not condemn a voice (a flaky
     connection at startup must not disable a working configuration).
     """
     api_key = settings.elevenlabs_api_key.get_secret_value()
-    ids = configured_voice_ids(settings)
+    ids = voice_ids_in_use(settings)
     if not api_key or not ids:
         return {}
 
@@ -334,7 +378,7 @@ def voice_language_mismatches(settings: Any) -> dict[str, str]:
 
     Returns {language: description} for each mismatch, empty when fine.
     """
-    from pincer.voice.language import supported_languages, voice_for
+    from pincer.voice.language import elevenlabs_voice_for, supported_languages
 
     try:
         api_key = settings.elevenlabs_api_key.get_secret_value()
@@ -345,7 +389,7 @@ def voice_language_mismatches(settings: Any) -> dict[str, str]:
 
     mismatches: dict[str, str] = {}
     for lang in supported_languages(settings):
-        voice_id = voice_for(settings, lang)
+        voice_id = elevenlabs_voice_for(settings, lang)
         if not voice_id:
             continue
         try:

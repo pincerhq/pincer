@@ -12,6 +12,7 @@ from pincer.voice.language import (
     ELEVENLABS_DEFAULT_VOICE_ID,
     cr_tts_provider,
     elevenlabs_voice_for,
+    languages_without_voice,
     relay_voice_attr,
     voice_for,
 )
@@ -52,7 +53,7 @@ def _clean_validation_cache():
 
 
 class TestVoiceResolver:
-    """T4.3: per-call override > language-specific > global > documented default."""
+    """Per-call override > language-specific > global > another configured voice > built-in default."""
 
     def test_override_wins(self):
         s = _settings(elevenlabs_voice_id="glob", elevenlabs_voice_id_de="de-voice")
@@ -65,6 +66,22 @@ class TestVoiceResolver:
 
     def test_documented_default_when_nothing_configured(self):
         assert voice_for(_settings(), "en") == ELEVENLABS_DEFAULT_VOICE_ID
+
+    def test_default_is_not_the_removed_rachel(self):
+        """Issue #529: ElevenLabs removed Rachel and lists Janet as her replacement."""
+        assert ELEVENLABS_DEFAULT_VOICE_ID == "eLDc7xhWxG2FElT3kUTj"
+
+    def test_language_without_voice_uses_the_default_languages_voice(self):
+        s = _settings(voice_default_language="de", elevenlabs_voice_id_en="en-v", elevenlabs_voice_id_de="de-v")
+        assert voice_for(s, "uk") == "de-v"
+
+    def test_language_without_voice_uses_any_configured_voice(self):
+        s = _settings(elevenlabs_voice_id_uk="uk-v")  # default language (en) has none either
+        assert voice_for(s, "de") == "uk-v"
+
+    def test_languages_without_voice(self):
+        assert languages_without_voice(_settings(elevenlabs_voice_id_en="en-v")) == ["de", "uk"]
+        assert languages_without_voice(_settings(elevenlabs_voice_id="v1")) == []
 
     def test_elevenlabs_voice_for_stays_empty_without_config(self):
         assert elevenlabs_voice_for(_settings(), "en") == ""
@@ -89,6 +106,11 @@ class TestCRTTSProvider:
         assert relay_voice_attr(s, "en") == "v1-turbo_v2_5"
         # default model needs no suffix (Twilio default is flash_v2_5 too)
         assert relay_voice_attr(_settings(elevenlabs_voice_id="v1"), "en") == "v1"
+
+    def test_relay_voice_attr_empty_without_a_configured_voice(self):
+        """No bare "-turbo_v2_5" either: the caller omits the attribute."""
+        s = _settings(cr_tts_provider="elevenlabs", elevenlabs_model="eleven_turbo_v2_5")
+        assert relay_voice_attr(s, "en") == ""
 
 
 class TestConversationRelayTwiml:
@@ -172,6 +194,25 @@ class TestConversationRelayTwiml:
         assert "voice=" not in twiml
         assert 'language="uk-UA"' in twiml
         assert any("unusable" in r.message for r in caplog.records)
+
+    @pytest.mark.parametrize("language", ["en", "de", "uk"])
+    def test_forced_elevenlabs_without_voice_leaves_it_to_twilio(self, language, caplog):
+        """Issue #529: no hardcoded voice ID — Twilio has its own per language."""
+        s = _settings(cr_tts_provider="elevenlabs")
+        twiml = build_connect_twiml(s, direction="inbound", language=language, counterparty="+1555")
+        assert 'ttsProvider="ElevenLabs"' in twiml
+        assert "voice=" not in twiml
+        assert "<Language" not in twiml
+        assert not any("unusable" in r.message for r in caplog.records)
+
+    def test_forced_elevenlabs_never_borrows_another_languages_voice(self):
+        """Twilio replaces a mismatched voice silently, so a German call must
+        not be handed the English one."""
+        s = _settings(cr_tts_provider="elevenlabs", elevenlabs_voice_id_en="en-v")
+        twiml = build_connect_twiml(s, direction="inbound", language="de", counterparty="+49555")
+        relay = re.search(r"<ConversationRelay\b[^>]*>", twiml).group(0)
+        assert "voice=" not in relay
+        assert '<Language code="en-US" ttsProvider="ElevenLabs" voice="en-v" />' in twiml
 
     def test_no_say_preroll_on_conversation_relay(self):
         """The robotic <Say> greeting is gone on CR: the opening moves into

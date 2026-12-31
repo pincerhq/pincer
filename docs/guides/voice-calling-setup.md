@@ -123,12 +123,17 @@ By default, calls use a robotic Google voice. With an ElevenLabs voice configure
 
 ```env
 PINCER_ELEVENLABS_API_KEY=your-elevenlabs-key
-PINCER_ELEVENLABS_VOICE_ID=JBFqnCBsd6RMkjVDRZzb        # global
+PINCER_ELEVENLABS_VOICE_ID=your-voice-id               # global
 PINCER_ELEVENLABS_VOICE_ID_DE=de-tuned-voice-id        # optional, German calls
 PINCER_ELEVENLABS_VOICE_ID_EN=en-tuned-voice-id        # optional, English calls
 ```
 
-Voice resolution order: per-language setting → global setting → default ("Rachel"). A German call gets the German-tuned voice on either engine.
+A call uses its language's setting, then the global one, so a German call gets the German-tuned voice on either engine. If neither is set:
+
+- **`conversation_relay`**: calls use the Google voice. With `PINCER_CR_TTS_PROVIDER=elevenlabs`, Pincer sends no voice ID and Twilio uses [its own ElevenLabs voice for the language](https://www.twilio.com/docs/voice/conversationrelay/voice-configuration).
+- **`media_streams`**: calls use the voice of `PINCER_VOICE_DEFAULT_LANGUAGE`, or else any other configured voice. With no voice configured at all, they use Janet, ElevenLabs' [replacement](https://elevenlabs.io/docs/help-center/product/voices/my-voices/what-are-legacy-voices) for the removed "Rachel".
+
+> **Check older voice IDs.** ElevenLabs' Default voices (George, Sarah, Brian and others) stop working after December 31, 2026. If your configuration uses one, pick another voice; ElevenLabs lists [suggested replacements](https://elevenlabs.io/docs/help-center/product/voices/my-voices/what-are-default-voices).
 
 Find and audition voices:
 
@@ -144,7 +149,7 @@ Judge the **mu-law file** — at telephony quality some voices sound very differ
 - **`conversation_relay`** (default engine): Pincer sets `ttsProvider="ElevenLabs"` and your voice ID in the TwiML. Twilio synthesizes using its ElevenLabs integration, so this works with voices from the **public ElevenLabs voice library** without an ElevenLabs API key. One-time Console step: accept the AI/ML terms under **Console → Voice → Settings → Predictive and Generative AI/ML Features Addendum**. As of this writing, Twilio does not document a way to bring your own ElevenLabs API key to ConversationRelay — **custom/cloned voices from your own account need the `media_streams` engine**. Force a provider with `PINCER_CR_TTS_PROVIDER=google|amazon|elevenlabs` (empty = auto).
 - **`media_streams`**: Pincer talks to ElevenLabs directly with your API key — any voice in your account works, including Professional/Instant clones. Audio is requested as native `ulaw_8000` telephony format (lower latency than the old PCM resample path). Tune with `PINCER_ELEVENLABS_MODEL` (default `eleven_flash_v2_5`, multilingual + low latency), `PINCER_ELEVENLABS_STABILITY`, `_SIMILARITY`, `_SPEED`, `_STYLE`. The caller's audio goes to Deepgram in Twilio's own μ-law 8 kHz format, with no conversion. `PINCER_VOICE_STT_ENCODING=linear16` brings back the old in-process conversion to linear PCM. It is a temporary escape hatch and will be removed in the next release.
 
-A misconfigured voice ID fails at startup (`media_streams`) or falls back to the Google voice with a warning (`conversation_relay`) — never mid-call. If ElevenLabs goes down mid-call, the utterance is retried once, then the agent apologizes via Twilio's own voice and ends the call cleanly.
+A misconfigured voice ID fails at startup (`media_streams`) or falls back to Twilio's default voice for the language with a warning (`conversation_relay`) — never mid-call. If ElevenLabs goes down mid-call, the utterance is retried once, then the agent apologizes via Twilio's own voice and ends the call cleanly.
 
 **Cost:** ElevenLabs Flash is ~$0.05 per 1,000 characters — roughly $0.05–0.10 of TTS on a 3-minute call, on top of Twilio. Per-call character counts are logged in the call metrics.
 

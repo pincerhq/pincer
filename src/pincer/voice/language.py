@@ -30,9 +30,11 @@ RELAY_VOICE = {
 }
 
 # ElevenLabs defaults (Sprint 4): one multilingual low-latency model for every
-# language, and a documented default voice ("Rachel") when nothing is configured.
+# language, and a default voice when nothing is configured. The default is Janet,
+# the replacement ElevenLabs lists for the removed "Rachel" (issue #529):
+# https://elevenlabs.io/docs/help-center/product/voices/my-voices/what-are-legacy-voices
 ELEVENLABS_DEFAULT_MODEL = "eleven_flash_v2_5"
-ELEVENLABS_DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
+ELEVENLABS_DEFAULT_VOICE_ID = "eLDc7xhWxG2FElT3kUTj"
 
 CR_TTS_PROVIDERS = ("google", "amazon", "elevenlabs")
 
@@ -107,8 +109,9 @@ def _clean(value: Any) -> str:
 def elevenlabs_voice_for(settings: Any, language: str, override: str = "") -> str:
     """Configured ElevenLabs voice: per-call override > language-specific > global.
 
-    Returns "" when no voice is configured (callers decide the default —
-    see `voice_for` for the resolver both engines use).
+    Returns "" when no voice is configured for the language. ConversationRelay
+    then leaves the voice to Twilio; `voice_for` adds the fallbacks needed where
+    we call ElevenLabs ourselves.
     """
     if _clean(override):
         return _clean(override)
@@ -120,12 +123,34 @@ def elevenlabs_voice_for(settings: Any, language: str, override: str = "") -> st
 
 
 def voice_for(settings: Any, language: str, override: str = "") -> str:
-    """The ElevenLabs voice both engines speak with for this call.
+    """The voice for direct ElevenLabs synthesis (media_streams, `pincer voice test`),
+    which always needs an ID.
 
-    Resolution order (T4.3): per-call override > language-specific setting >
-    global setting > documented default (Rachel).
+    Resolution order: per-call override > language-specific setting > global
+    setting > the default call language's voice > any configured voice (the
+    default model is multilingual) > ELEVENLABS_DEFAULT_VOICE_ID.
+
+    Not for ConversationRelay: Twilio has its own default voice per language,
+    see `relay_voice_attr`.
     """
-    return elevenlabs_voice_for(settings, language, override) or ELEVENLABS_DEFAULT_VOICE_ID
+    voice = elevenlabs_voice_for(settings, language, override)
+    if voice:
+        return voice
+    for lang in (resolve_call_language(settings), *KNOWN_LANGUAGES):
+        voice = elevenlabs_voice_for(settings, lang)
+        if voice:
+            return voice
+    return ELEVENLABS_DEFAULT_VOICE_ID
+
+
+def is_media_streams(settings: Any) -> bool:
+    """Whether calls run on media_streams, where we call ElevenLabs ourselves."""
+    return _clean(getattr(settings, "voice_engine", "")).lower() == "media_streams"
+
+
+def languages_without_voice(settings: Any) -> list[str]:
+    """Supported call languages with neither their own nor a global voice."""
+    return [lang for lang in supported_languages(settings) if not elevenlabs_voice_for(settings, lang)]
 
 
 def elevenlabs_model_for(settings: Any, language: str = "") -> str:
@@ -150,12 +175,16 @@ def relay_voice_attr(settings: Any, language: str, provider: str = "") -> str:
     """Value for the ConversationRelay `voice` attribute.
 
     ElevenLabs: `voiceId[-model]` per Twilio's documented format (bare ID
-    means Twilio's default model, flash_v2_5 — same as ours). Otherwise the
-    per-language Google voice string.
+    means Twilio's default model, flash_v2_5 — same as ours), or "" when no
+    voice is configured: the caller then omits the attribute and Twilio uses
+    its own default for the language. Otherwise the per-language Google voice
+    string.
     """
     provider = provider or cr_tts_provider(settings, language)
     if provider == "elevenlabs":
-        voice = voice_for(settings, language)
+        voice = elevenlabs_voice_for(settings, language)
+        if not voice:
+            return ""
         suffix = CR_ELEVENLABS_MODEL_SUFFIX.get(elevenlabs_model_for(settings, language))
         return f"{voice}-{suffix}" if suffix else voice
     return relay_voice(language)

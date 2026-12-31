@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while the LLM was answering, e.g. by a tool timeout, was billed but counted
   against neither budget. A reply that used up `max_tokens` with no text is now
   an error, not an empty answer.
+- **Default ElevenLabs voice (#529).** ElevenLabs removed "Rachel", the voice
+  used when none is configured. On `media_streams` the default is now Janet, the
+  replacement ElevenLabs lists, and a language without a voice uses another
+  configured voice first. With `PINCER_CR_TTS_PROVIDER=elevenlabs` and no voice
+  ID, ConversationRelay calls now use Twilio's own voice for the language.
+  On `media_streams`, `pincer doctor` and startup check the default voice too,
+  and warn when only some call languages have a voice.
 - A chat turn whose model ends with no text is asked for its reply once more;
   before, WhatsApp sent nothing (or only the cost) and web chat an error (#345).
 - A chat turn that fails after a tool already ran says so and asks the user to

@@ -9,6 +9,7 @@ import types
 
 import pytest
 
+from pincer.voice.language import ELEVENLABS_DEFAULT_VOICE_ID
 from pincer.voice.tts import (
     OUTPUT_PCM_16000,
     OUTPUT_ULAW_8000,
@@ -95,6 +96,13 @@ class TestUlawPath:
         _ = [c async for c in tts.synthesize_stream("Hi.", voice="de-v", model="eleven_multilingual_v2")]
         assert "/de-v/stream-input" in capture["url"]
         assert "model_id=eleven_multilingual_v2" in capture["url"]
+
+    async def test_default_voice_without_configuration(self, monkeypatch):
+        capture: dict = {}
+        _install_fake_websockets(monkeypatch, FakeWS([json.dumps({"isFinal": True})]), capture)
+
+        _ = [c async for c in ElevenLabsTTS(api_key="k").synthesize_stream("Hi.")]
+        assert f"/{ELEVENLABS_DEFAULT_VOICE_ID}/stream-input" in capture["url"]
 
 
 class TestVoiceSettings:

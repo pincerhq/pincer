@@ -267,7 +267,7 @@ PINCER_VOICE_WEBHOOK_BASE_URL=https://pincer.yourdomain.com
 PINCER_VOICE_ENGINE=media_streams
 PINCER_DEEPGRAM_API_KEY=your-deepgram-key
 PINCER_ELEVENLABS_API_KEY=your-elevenlabs-key
-PINCER_ELEVENLABS_VOICE_ID=pNInz6...    # Optional: specific voice
+PINCER_ELEVENLABS_VOICE_ID=your-voice-id    # Optional: specific voice
 ```
 
 ### 5. Set Up Webhook URL
@@ -1051,7 +1051,7 @@ The `phone_contacts` bundled skill provides tools for managing a contact directo
 | `PINCER_DEEPGRAM_API_KEY` | Phase 2 | — | Deepgram STT key |
 | `PINCER_VOICE_STT_ENCODING` | No | `mulaw` | Deepgram wire format: `mulaw` (Twilio native) or `linear16` (legacy in-process upsample; removed next release) |
 | `PINCER_ELEVENLABS_API_KEY` | Phase 2 | — | ElevenLabs TTS key |
-| `PINCER_ELEVENLABS_VOICE_ID` | No | default | Voice selection (global fallback) |
+| `PINCER_ELEVENLABS_VOICE_ID` | No | — | Voice for every language without its own ([when unset](../guides/voice-calling-setup.md#7-elevenlabs-voices-optional)) |
 | `PINCER_LISTEN_IN_ENABLED` | No | `false` | Live listen-in: add the rx-only `<Start><Stream>` fork to every call |
 | `PINCER_LISTEN_IN_MAX_LISTENERS` | No | `2` | Max concurrent dashboard listeners per call |
 | `PINCER_LISTEN_IN_ANNOUNCE` | No | `true` | Add the monitoring notice to the call opening (doctor FAIL if off without two-party recording) |
