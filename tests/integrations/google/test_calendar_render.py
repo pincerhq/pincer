@@ -19,7 +19,7 @@ from googleapiclient.errors import HttpError
 
 from integrations.google.fake_calendar import FakeCalendarService
 from pincer.integrations.google import tools_calendar
-from pincer.integrations.google.calendar_render import EDIT_HINT
+from pincer.integrations.google.calendar_render import EDIT_HINT, CalendarReplyZones
 from pincer.integrations.google.calendar_tz import INVALID_DATE_MESSAGE, INVALID_DATE_TIME_MESSAGE, is_date_only
 from pincer.integrations.google.calendar_writer import CalendarWriteNotConfirmedError
 from pincer.integrations.google.tools_calendar import (
@@ -87,6 +87,58 @@ def _seed_day(fake: FakeCalendarService) -> None:
 
 
 # ── Reads ────────────────────────────────────────────────────────────────────
+
+
+def test_calendar_reply_ignores_notes_in_event_text_and_already_named_zones():
+    zones = CalendarReplyZones()
+    zones.record("google__list_events", f"1 event(s), times in Europe/Kiev:\n{KIEV_NOTE}")
+    reply = "Moved to 17:00 (Europe/Kiev)."
+    assert zones.apply(reply) == reply
+    zones = CalendarReplyZones()
+    zones.record("google__list_events", f"1 event(s), times in Europe/Berlin:\n  Meeting\n{KIEV_NOTE}")
+    assert zones.apply("Done.") == "Done."
+
+
+@pytest.mark.parametrize("tool", ["google__create_event", "google__update_event", "google__move_event"])
+async def test_calendar_overlap_names_the_display_zone(fake_registry, fake, tool):
+    fake.seed_event("primary", "Standup", "2026-11-12T17:00:00+02:00", "2026-11-12T18:00:00+02:00")
+    args = {"summary": "Dentist", "start": "2026-11-12T17:00:00", "end": "2026-11-12T18:00:00"}
+    if tool == "google__update_event":
+        event = fake.seed_event("primary", "Dentist", "2026-11-12T09:00:00+02:00", "2026-11-12T10:00:00+02:00")
+        args = {"event_id": event, "start": args["start"]}
+    elif tool == "google__move_event":
+        fake.add_calendar("other", "Europe/Kiev")
+        event = fake.seed_event("other", "Dentist", "2026-11-12T17:00:00+02:00", "2026-11-12T18:00:00+02:00")
+        args = {"event_id": event, "source_calendar_id": "other", "destination_calendar_id": "primary"}
+    result = await fake_registry.execute(tool, args, context={"timezone": "Europe/Berlin"})
+    assert "Standup" in result and KIEV_NOTE in result
+    zones = CalendarReplyZones()
+    assert "next to each time" in zones.record(tool, result)
+    assert zones.apply("Standup 17:00–18:00. Keep both?").endswith("Timezone: Europe/Kiev")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "",
+        "  ",
+        "09:00 your time",
+        "17:00 your time",
+        "17:00 Kyiv time",
+        "17:00 Europe/Kyiv",
+        "16:00 Europe/Berlin",
+        "16:00 CET",
+        "16:00 UTC+1",
+        "16:00 Ortszeit",
+        "Done.",
+        "At 16:00",
+    ],
+)
+async def test_calendar_reply_preserves_explicit_or_unmatched_times(fake_factory, fake, reply):
+    fake.seed_event("primary", "Standup", "2026-11-12T17:00:00+02:00", "2026-11-12T18:00:00+02:00")
+    zones = CalendarReplyZones()
+    zones.record("google__list_events", await google__list_events(fake_factory, time_min="2026-11-12"))
+    assert zones.apply(reply) == reply
 
 
 async def test_list_shows_local_times_zone_header_all_day_ids_and_note(fake_factory, fake):

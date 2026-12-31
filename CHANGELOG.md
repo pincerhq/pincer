@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Calendar replies now include the displayed timezone when it differs from the user’s clock (#320).
+
 - **MCP servers can sample through the agent's LLM under `pincer run` (#350).**
   Only `pincer mcp serve` answered sampling requests before. With
   `[mcp.server.sampling]` enabled, a server with `sampling = true` now gets its

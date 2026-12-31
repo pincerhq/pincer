@@ -587,6 +587,60 @@ def _steps_from(complete: AsyncMock):
     return stream_turn
 
 
+@pytest.mark.parametrize("mode", ["stream", "chat", "headless"])
+async def test_calendar_reply_uses_only_successful_calendar_results(
+    settings, mock_llm, session_manager, cost_tracker, tool_registry, mode
+):
+    agent = Agent(settings, mock_llm, session_manager, cost_tracker, tool_registry)
+    results = [
+        ("google__list_events", "Europe/Kiev", False),
+        ("google__search_events", "America/New_York", False),
+        ("google__list_events", "Europe/Berlin", False),
+        ("google__list_events", "Europe/Kiev", False),
+        ("google__search_events", "Asia/Tokyo", True),
+        ("google__list_files", "Australia/Sydney", False),
+    ]
+    calls = [ToolCall(id=str(i), name=name, arguments={}) for i, (name, _, _) in enumerate(results)]
+    tools = LLMResponse(tool_calls=calls, model="test", input_tokens=1, output_tokens=1, stop_reason="tool_use")
+    reply = "Dentist 10:00, Lunch 12:00, Standup 17:00.  \n "
+    expected = (
+        reply + "\nStandup 17:00–18:00 (Europe/Kiev)"
+        "\nLunch 12:00–13:00 (America/New_York)\nDentist 10:00–11:00 (Europe/Berlin)"
+    )
+    final = LLMResponse(content=reply, model="test", input_tokens=1, output_tokens=1, stop_reason="end_turn")
+    mock_llm.complete.side_effect = [tools, final]
+    mock_llm.stream_turn = _steps_from(mock_llm.complete)
+    answers = []
+    for call, (_, zone, error), hour in zip(calls, results, [17, 12, 10, 17, 17, 17], strict=True):
+        result = f"Found 1 event(s), times in {zone}:\n"
+        if zone != "Europe/Berlin":
+            result += (
+                f"Note: times are in this calendar's timezone ({zone}), "
+                "which differs from your clock timezone (Europe/Berlin).\n"
+            )
+        title = {17: "Standup", 12: "Lunch", 10: "Dentist"}[hour]
+        offset = {"Europe/Berlin": "+01:00", "America/New_York": "-05:00"}.get(zone, "+02:00")
+        result += f"  2026-11-12T{hour}:00:00{offset} → 2026-11-12T{hour + 1}:00:00{offset} — {title}"
+        answers.append(ToolResult(tool_call_id=call.id, content=result, is_error=error))
+    with patch.object(agent, "_execute_tool", side_effect=answers):
+        if mode == "headless":
+            assert await agent.run_headless("calendar", user_id="user1", channel="scheduled") == expected
+            return
+        if mode == "stream":
+            chunks = [c async for c in agent.handle_message_stream("user1", "test", "calendar", memory=False)]
+            assert "".join(c.content for c in chunks if c.type == StreamEventType.TEXT) == expected
+            assert chunks[-1].type == StreamEventType.DONE
+            assert chunks[-1].content == expected
+        else:
+            assert (await agent.handle_message("user1", "test", "calendar", memory=False)).text == expected
+    session = await session_manager.get_or_create("user1", "test")
+    await session_manager.evict(session.session_id)
+    reloaded = await session_manager.get_or_create("user1", "test")
+    assert reloaded is not session
+    assert reloaded.messages[-1].role == MessageRole.ASSISTANT
+    assert reloaded.messages[-1].content == expected
+
+
 def _steps(*streams):
     """A `stream_turn` whose n-th request is the n-th of `streams`."""
     pending = iter(streams)

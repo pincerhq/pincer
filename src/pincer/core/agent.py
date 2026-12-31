@@ -53,6 +53,7 @@ from pincer.exceptions import (
     ToolNotFoundError,
     ToolReportedError,
 )
+from pincer.integrations.google.calendar_render import CalendarReplyZones
 from pincer.llm.base import (
     BaseLLMProvider,
     ImageContent,
@@ -1424,6 +1425,7 @@ class Agent:
         last_response: LLMResponse | None = None
         reply_response: LLMResponse | None = None  # the response whose text is the final answer
         done = _TurnProgress(on_call=call_gate is not None or (channel_name or channel) == "voice")
+        calendar_zones = CalendarReplyZones()
         consecutive_errors = 0
         recovery = _Recovery()
         repeats = _RepeatedCallGuard(call_gate) if call_gate is not None else None
@@ -1513,7 +1515,9 @@ class Agent:
                         done.record(tool_call, result)
                         result_msg = LLMMessage(
                             role=MessageRole.TOOL_RESULT,
-                            content=result.content,
+                            content=result.content
+                            if result.is_error
+                            else calendar_zones.record(tool_call.name, result.content),
                             tool_call_id=result.tool_call_id,
                         )
                         await self._sessions.add_message(session, result_msg)
@@ -1568,8 +1572,8 @@ class Agent:
                     continue
 
                 # No tool calls — we have the final answer
-                final_text = response.content
-                reply_response = response
+                final_text = calendar_zones.apply(response.content)
+                reply_response = response if final_text == response.content else None
                 break
             else:
                 # Loop exhausted
@@ -1670,6 +1674,7 @@ class Agent:
 
         final_text = ""
         last_response: LLMResponse | None = None
+        calendar_zones = CalendarReplyZones()
         consecutive_errors = 0
         iterations = max_iterations or self._settings.max_tool_iterations
 
@@ -1715,7 +1720,9 @@ class Agent:
                     messages.append(
                         LLMMessage(
                             role=MessageRole.TOOL_RESULT,
-                            content=result.content,
+                            content=result.content
+                            if result.is_error
+                            else calendar_zones.record(tool_call.name, result.content),
                             tool_call_id=result.tool_call_id,
                         )
                     )
@@ -1753,7 +1760,7 @@ class Agent:
 
                 continue
 
-            final_text = response.content
+            final_text = calendar_zones.apply(response.content)
             break
         else:
             final_text = (
@@ -1961,6 +1968,7 @@ class Agent:
             )
 
         system_prompt = await build_prompt(_prompt_tools(tool_plan, tool_schemas), language)
+        calendar_zones = CalendarReplyZones()
         consecutive_errors = 0
         circuit_broken = False
         recovery = _Recovery()
@@ -2071,7 +2079,9 @@ class Agent:
                     sid = done.record(tool_call, result)
                     result_msg = LLMMessage(
                         role=MessageRole.TOOL_RESULT,
-                        content=result.content,
+                        content=result.content
+                        if result.is_error
+                        else calendar_zones.record(tool_call.name, result.content),
                         tool_call_id=result.tool_call_id,
                     )
                     await self._sessions.add_message(session, result_msg)
@@ -2169,8 +2179,16 @@ class Agent:
         # Saved and recorded before the client sees the question: a disconnect
         # while it streams still leaves the user asked. The reply only: text
         # streamed before a tool call is saved with that call.
+        labelled = calendar_zones.apply(reply) if reply_response is not None else reply
         saved = await self._save_chat_reply(
-            done, session, onboarding, user_id, channel, reply, streamed=True, response=reply_response
+            done,
+            session,
+            onboarding,
+            user_id,
+            channel,
+            labelled,
+            streamed=True,
+            response=reply_response if labelled == reply else None,
         )
         if saved != reply:
             tail = saved[len(reply) :]

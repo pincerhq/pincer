@@ -45,7 +45,7 @@ from calendar_support import BUILTIN_CALENDAR_TOOLS
 from integrations.google.fake_calendar import FakeCalendarFactory, FakeCalendarService
 from pincer.config import Settings
 from pincer.config.pricing import load_price_table
-from pincer.core.agent import _STEPS_RAN_THEN_FAILED_TEXT, Agent
+from pincer.core.agent import _STEPS_RAN_THEN_FAILED_TEXT, Agent, StreamEventType
 from pincer.core.session import SessionManager
 from pincer.llm.base import BaseLLMProvider, LLMMessage, LLMResponse, MessageRole, ToolCall
 from pincer.llm.cost_tracker import CostTracker
@@ -293,6 +293,60 @@ async def test_a_move_answered_with_blank_text_still_gets_a_reply(
     assert fake.start_of("primary", event["id"]) == _kyiv(day, "16:00")
 
 
+async def test_calendar_replies_follow_the_display_zone_across_dst(tmp_path, fake, berlin_settings, registry, costs):
+    sessions = await _sessions(tmp_path)
+    try:
+
+        async def ask(tool, args, prompt, reply, *, stream=False):
+            llm = _OneCallLLM(tool, args)
+            llm.reply = reply
+            agent = _agent(berlin_settings, llm, sessions, costs, registry)
+            expected = reply + "\nTimezone: Europe/Kyiv"
+            if stream:
+                chunks = [c async for c in agent.handle_message_stream(OWNER, "web", prompt, memory=False)]
+                assert "".join(c.content for c in chunks if c.type == StreamEventType.TEXT) == expected
+                assert chunks[-1].content == expected
+            else:
+                assert (await agent.handle_message(OWNER, "web", prompt, memory=False)).text == expected
+            assert "Europe/Kyiv" in llm.results[0]
+
+        await ask(
+            "google__create_event",
+            {"summary": "Standup", "start": "2027-03-26T10:00", "end": "2027-03-26T11:00"},
+            "Create Standup at 10:00",
+            "Created at 10:00.",
+        )
+        (event,) = fake.events_on("primary")
+        event_id = event["id"]
+        assert event["start"]["dateTime"] == "2027-03-26T10:00:00+02:00"
+        await ask(
+            "google__update_event",
+            {"event_id": event_id, "start": "2027-03-29T17:00"},
+            "Move it to Monday at 17:00",
+            "Moved to 17:00–18:00.",
+        )
+        await ask(
+            "google__update_event",
+            {"event_id": event_id, "summary": "Besprechung"},
+            "Benenne den Termin in Besprechung um",
+            "Besprechung um 17:00 Uhr.  ",
+            stream=True,
+        )
+        await ask(
+            "google__list_events",
+            {"time_min": "2027-03-29", "time_max": "2027-03-29"},
+            "List Monday's events",
+            "Besprechung 17:00–18:00",
+            stream=True,
+        )
+        (updated,) = fake.events_on("primary")
+        assert (updated["id"], updated["summary"]) == (event_id, "Besprechung")
+        assert updated["start"]["dateTime"] == "2027-03-29T17:00:00+03:00"
+        assert updated["end"]["dateTime"] == "2027-03-29T18:00:00+03:00"
+    finally:
+        await sessions.close()
+
+
 async def test_rename_from_another_channel_renames_the_event(tmp_path, fake, berlin_settings, registry, costs) -> None:
     """The screenshot: created in WhatsApp, renamed from Telegram (ID not in context)."""
     llm = ScriptedLLM()
@@ -347,6 +401,7 @@ class _OneCallLLM(BaseLLMProvider):
     """Emits one tool call (offset-less times, no ``timezone``, as the voice prompt asks), then "Done."."""
 
     def __init__(self, name: str, arguments: dict[str, Any]) -> None:
+        self.reply = "Done."
         self._call = ToolCall(id="call_voice_1", name=name, arguments=arguments)
         self.offered: list[set[str]] = []
         self.results: list[str] = []
@@ -368,7 +423,7 @@ class _OneCallLLM(BaseLLMProvider):
         if results := [m.content for m in messages[last_user:] if m.role == MessageRole.TOOL_RESULT]:
             self.results = results
             return LLMResponse(
-                content="Done.", model="scripted", input_tokens=1, output_tokens=1, stop_reason="end_turn"
+                content=self.reply, model="scripted", input_tokens=1, output_tokens=1, stop_reason="end_turn"
             )
         return LLMResponse(
             tool_calls=[self._call], model="scripted", input_tokens=1, output_tokens=1, stop_reason="tool_use"
