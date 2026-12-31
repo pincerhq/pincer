@@ -1482,7 +1482,9 @@ class Agent:
 
                     result_msg = LLMMessage(
                         role=MessageRole.TOOL_RESULT,
-                        content=result.content,
+                        content=result.content
+                        if result.is_error
+                        else calendar_zones.record(tool_call.name, result.content),
                         tool_call_id=result.tool_call_id,
                     )
                     await self._sessions.add_message(session, result_msg)
@@ -1492,7 +1494,6 @@ class Agent:
                     if result.is_error:
                         iteration_had_error = True
                     else:
-                        calendar_zones.record(tool_call.name, result.content)
                         _note_reselection(tool_call, result, skills_loaded, found)
 
                 # A batch that also ran a new call goes back to the model, which
@@ -1676,14 +1677,15 @@ class Agent:
                     messages.append(
                         LLMMessage(
                             role=MessageRole.TOOL_RESULT,
-                            content=result.content,
+                            content=result.content
+                            if result.is_error
+                            else calendar_zones.record(tool_call.name, result.content),
                             tool_call_id=result.tool_call_id,
                         )
                     )
                     if result.is_error:
                         iteration_had_error = True
                     else:
-                        calendar_zones.record(tool_call.name, result.content)
                         _note_reselection(tool_call, result, skills_loaded, found)
 
                 if (skills_loaded or found) and candidates is not None:
@@ -2010,7 +2012,9 @@ class Agent:
                     )
                     result_msg = LLMMessage(
                         role=MessageRole.TOOL_RESULT,
-                        content=result.content,
+                        content=result.content
+                        if result.is_error
+                        else calendar_zones.record(tool_call.name, result.content),
                         tool_call_id=result.tool_call_id,
                     )
                     await self._sessions.add_message(session, result_msg)
@@ -2021,7 +2025,6 @@ class Agent:
                     if result.is_error:
                         iteration_had_error = True
                     else:
-                        calendar_zones.record(tool_call.name, result.content)
                         _note_reselection(tool_call, result, skills_loaded, found)
                 if skills_loaded or found:
                     reselected = await self._reselect_mid_turn(

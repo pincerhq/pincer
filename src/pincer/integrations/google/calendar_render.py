@@ -25,12 +25,10 @@ import math
 import re
 from datetime import UTC, date, datetime, timedelta
 from importlib import resources
-from typing import TYPE_CHECKING, Any
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from pincer.core.clock import load_zone
-
-if TYPE_CHECKING:
-    from zoneinfo import ZoneInfo
 
 ALL_DAY = "all day"
 NO_TITLE = "(no title)"
@@ -86,40 +84,90 @@ _ZONE_NOTE = re.compile(
 )
 
 
+_REPLY_ZONE = re.compile(
+    r"\b[\w-]+\s+time\b|\b(?:Ortszeit|deiner Zeit|[A-Za-z]+er Zeit)\b"
+    r"|\b[A-Za-z_]+/[\w/+.-]+|\b(?:UTC|GMT|(?-i:[A-Z]{2,5}T))\b|[+-]\d\d:\d\d\b",
+    re.IGNORECASE,
+)
+_CLOCK = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d\b")
+_ZONE_HINT = "Name the displayed timezone next to each time in your reply. Label any converted time with its own zone."
+
+
 class CalendarReplyZones:
-    """Collect display zones from successful calendar results for one turn."""
+    """Track rendered wall times, including the user's own zone, for one turn."""
 
     def __init__(self) -> None:
-        self._zones: dict[str, None] = {}
+        self._slots: dict[str, dict[tuple[str, str, str], None]] = {}
+        self._mismatch = False
 
-    def record(self, name: str, result: str) -> None:
-        # Only the renderer's note next to its time header counts. Event titles,
-        # locations and descriptions can themselves contain note-like text.
-        if name in {"google__list_events", "google__search_events"}:
+    def record(self, name: str, result: str) -> str:
+        """Add a model hint only to recognized timed results from successful calendar tools."""
+        reads = {"google__list_events", "google__search_events"}
+        writes = {"google__create_event", "google__update_event", "google__move_event"}
+        if name not in reads | writes | {"google__get_event"}:
+            return result
+        lines = result.splitlines()
+        if not lines:
+            return result
+        if name in reads or (name in writes and lines[0].startswith("NOT SAVED")):
+            header = re.search(r", times in ([\w/+.-]+):$", lines[0])
             index = 1
-        elif name == "google__get_event":
+            spans = [(m[1], m[2], m[3]) for line in lines if (m := EVENT_LINE_RE.fullmatch(line))]
+        elif name == "google__get_event" and len(lines) >= 4:
+            header = re.fullmatch(r"Times shown in: ([\w/+.-]+)", lines[3])
             index = 4
-        elif name in {"google__create_event", "google__update_event"}:
+            spans = [
+                (
+                    lines[1].removeprefix("Start:").strip(),
+                    lines[2].removeprefix("End:").strip(),
+                    lines[0].removeprefix("Title:").strip(),
+                )
+            ]
+        elif name in writes and len(lines) >= 2:
+            header = re.fullmatch(r"Start: (\S+) \| End: (\S+) \(([\w/+.-]+)\)", lines[1])
             index = 2
+            spans = [(header[1], header[2], lines[0].partition(": ")[2].strip("'"))] if header else []
         else:
-            return
-        lines = result.split("\n", index + 2)
-        if len(lines) <= index:
-            return
-        header = lines[index - 1]
-        if lines[index].startswith("Event's own timezone: "):
+            return result
+        if not header or (zone := load_zone(header.groups()[-1])) is None:
+            return result
+        slots = []
+        for start, end, title in spans:
+            try:
+                first, last = datetime.fromisoformat(start), datetime.fromisoformat(end)
+            except ValueError:
+                continue
+            if first.tzinfo and last.tzinfo:
+                slots.append((first.strftime(CLOCK_FORMAT), last.strftime(CLOCK_FORMAT), title))
+        if not slots:
+            return result
+        if index > 1 and index < len(lines) and lines[index].startswith("Event's own timezone: "):
             index += 1
-        if len(lines) <= index or not (note := _ZONE_NOTE.fullmatch(lines[index])):
-            return
-        zone, clock = note.groups()
-        if zone == clock or not header.endswith((f", times in {zone}:", f"Times shown in: {zone}", f" ({zone})")):
-            return
-        if load_zone(zone) is not None:
-            self._zones[zone] = None
+        if index < len(lines) and (note := _ZONE_NOTE.fullmatch(lines[index])) and note[1] == zone.key:
+            self._mismatch |= note[1] != note[2]
+        key = next((k for k in self._slots if same_zone(ZoneInfo(k), zone)), zone.key)
+        self._slots.setdefault(key, {}).update(dict.fromkeys(slots))
+        return f"{result}\n{_ZONE_HINT}"
 
     def apply(self, reply: str) -> str:
-        """Keep the exact prefix already sent to streaming clients."""
-        return reply + "".join(f"\nTimezone: {zone}" for zone in self._zones if zone not in reply)
+        """Append only to unlabelled replies quoting the tool's wall times."""
+        if not self._mismatch or not reply.strip() or _REPLY_ZONE.search(reply):
+            return reply
+        quoted = {m[0].zfill(5) for m in _CLOCK.finditer(reply)}
+        known = {time for slots in self._slots.values() for start, end, _ in slots for time in (start, end)}
+        if not quoted or not quoted <= known:
+            return reply
+        if len(self._slots) == 1:
+            return f"{reply}\nTimezone: {next(iter(self._slots))}"
+        # Repeat only titles the user has already seen in the reply. A tool
+        # result may include other private event titles or arbitrary text.
+        labels = []
+        for zone, slots in self._slots.items():
+            for start, end, title in slots:
+                if start in quoted or end in quoted:
+                    prefix = f"{title} " if title and title in reply else ""
+                    labels.append(f"\n{prefix}{start}–{end} ({zone})")
+        return reply + "".join(dict.fromkeys(labels))
 
 
 def _instant(field: dict[str, Any]) -> datetime | None:
