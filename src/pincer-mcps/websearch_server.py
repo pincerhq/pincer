@@ -1,8 +1,8 @@
 """
 websearch_mcp — Web search MCP server built with the fastmcp library.
 
-Primary: Tavily API (rich results, free tier 1000/month)
-Fallback: DuckDuckGo via the ddgs package (no API key)
+Primary: Keenable API when KEENABLE_API_KEY is set, otherwise Tavily API
+Fallback: Tavily (if configured), then DuckDuckGo via the ddgs package (no API key)
 
 Transports:
     stdio (default):  python server.py --transport stdio
@@ -15,6 +15,8 @@ Transports:
 Environment:
     API_KEY   Your Tavily API key (optional — falls back to DuckDuckGo if unset).
                   Get a free key at https://app.tavily.com
+    KEENABLE_API_KEY  Your Keenable API key (optional). Used first when set.
+    WEB_SEARCH_PROVIDER  Set to "tavily" to keep using Tavily when both keys are set.
 """
 
 from __future__ import annotations
@@ -60,9 +62,9 @@ mcp = FastMCP(
         """
         Web Search MCP Server
 
-        This server provides web search with Tavily as the primary provider
-        and DuckDuckGo as an automatic fallback when Tavily is unavailable,
-        unconfigured, or rate limited.
+        This server provides web search with Keenable as the primary provider
+        when configured, then Tavily, and DuckDuckGo as an automatic fallback
+        when the configured providers are unavailable or unconfigured.
 
         Available tools:
         - search: search the web for a query and return a short answer
@@ -132,6 +134,38 @@ async def _search_tavily(query: str, num_results: int) -> dict[str, Any]:
         for r in response.get("results", [])
     ]
     return {"answer": response.get("answer"), "results": results}
+
+
+async def _search_keenable(query: str, num_results: int, api_key: str) -> dict[str, Any]:
+    """Search using the keyed Keenable API."""
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        response = await client.post(
+            "https://api.keenable.ai/v1/search",
+            headers={"X-API-Key": api_key},
+            json={
+                "query": query,
+                "mode": "realtime",
+                "max_results": num_results,
+                "snippet_max_length": 300,
+                "disable_cards": True,
+            },
+        )
+        response.raise_for_status()
+        data = response.json()
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError("Keenable response does not contain a results list")
+    results = []
+    for r in data["results"]:
+        if not isinstance(r, dict):
+            raise ValueError("Keenable returned an invalid search result")
+        results.append(
+            {
+                "title": r.get("title") or "No title",
+                "url": r.get("url") or "",
+                "snippet": (r.get("snippet") or "")[:300],
+            }
+        )
+    return {"answer": None, "results": results}
 
 
 def _sync_ddg_search(query: str, num_results: int) -> list[dict[str, str]]:
@@ -210,7 +244,7 @@ async def health_check(request: Request) -> JSONResponse:
 
 @mcp.tool(
     name="search",
-    description="Search the web for a query. Tries Tavily first (if configured), falls back to DuckDuckGo.",
+    description="Search the web for a query. Tries Keenable, then Tavily (if configured), falls back to DuckDuckGo.",
     tags={"search", "web"},
 )
 async def search(params: SearchInput) -> str:
@@ -226,6 +260,16 @@ async def search(params: SearchInput) -> str:
     """
     logger.info("tool: search")
     try:
+        keenable_key = os.environ.get("KEENABLE_API_KEY", "").strip()
+        provider = os.environ.get("WEB_SEARCH_PROVIDER", "").strip().lower()
+        data = None
+        if keenable_key and not keenable_key.startswith("${") and provider != "tavily":
+            try:
+                data = await _search_keenable(params.query, params.num_results, keenable_key)
+            except Exception as exc:
+                logger.warning("Keenable search failed: %s, using fallback", type(exc).__name__)
+        if data is not None:
+            return json.dumps(data, indent=2)
         if API_KEY:
             try:
                 data = await _search_tavily(params.query, params.num_results)

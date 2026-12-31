@@ -191,7 +191,7 @@ name      = "websearch"
 transport = "stdio"
 command = "python"
 args = ["${PINCER_SRC_DIR:-$PWD}/src/pincer-mcps/websearch_server.py"]
-env = { API_KEY="${PINCER_TAVILY_API_KEY}" }
+env = { API_KEY="${PINCER_TAVILY_API_KEY}", KEENABLE_API_KEY="${KEENABLE_API_KEY}", WEB_SEARCH_PROVIDER="${WEB_SEARCH_PROVIDER}" }
 approval_required = ["*"]
 
 [[mcp.servers]]

@@ -333,7 +333,7 @@ name      = "websearch"
 transport = "stdio"
 command   = "python"
 args      = ["src/pincer-mcps/websearch_server.py"]
-env       = { API_KEY = "${PINCER_TAVILY_API_KEY}" }
+env       = { API_KEY = "${PINCER_TAVILY_API_KEY}", KEENABLE_API_KEY = "${KEENABLE_API_KEY}", WEB_SEARCH_PROVIDER = "${WEB_SEARCH_PROVIDER}" }
 ```
 
 Now the orchestrator on machine A can say "search for recent papers on MCP security" and delegate the web search to the specialist on machine B. Each instance maintains its own memory, budget, and audit trail.

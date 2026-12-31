@@ -65,3 +65,5 @@ services:
     environment:
       <<: *env-base
       API_KEY: ${PINCER_TAVILY_API_KEY:-}
+      KEENABLE_API_KEY: ${KEENABLE_API_KEY:-}
+      WEB_SEARCH_PROVIDER: ${WEB_SEARCH_PROVIDER:-}
