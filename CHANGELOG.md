@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Web search MCP server uses Keenable when `KEENABLE_API_KEY` is set, with Tavily and DuckDuckGo as fallbacks. `WEB_SEARCH_PROVIDER=tavily` keeps Tavily as the primary provider.
+
 ### Security
 
 - **docutils 0.22.4 → 0.23.2** in `uv.lock`, clearing CVE-2026-144963 and

@@ -448,6 +448,8 @@ Server-specific variables:
 | `pincer-mcps` (`newsapi`) | `API_KEY` | — | NewsAPI.org API key |
 | `pincer-mcps` (`translate`) | `LIBRETRANSLATE_URL` | — | LibreTranslate instance URL |
 | `pincer-mcps` (`websearch`) | `API_KEY` | — | Tavily API key (optional — falls back to DuckDuckGo if unset) |
+| `pincer-mcps` (`websearch`) | `KEENABLE_API_KEY` | — | Keenable API key (optional — tried first when set; falls back to Tavily, then DuckDuckGo) |
+| `pincer-mcps` (`websearch`) | `WEB_SEARCH_PROVIDER` | — | Set to `tavily` to use Tavily even when a Keenable key is set |
 | `doctr-mcp` | `TRANSPORT` | `http` | Overrides the `stdio` default above — heavy-model servers default to HTTP |
 | `doctr-mcp` | `DOCTR_DEVICE` | `cpu` | `cpu` or `cuda` — never auto-detected |
 | `doctr-mcp` | `DOCTR_MAX_WORKERS` | `1` | Max concurrent doctr inferences process-wide |
